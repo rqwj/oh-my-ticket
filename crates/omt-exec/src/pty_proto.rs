@@ -294,6 +294,26 @@ impl serde::Serialize for ExitFrame {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for ExitFrame {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            code: Option<i32>,
+            #[serde(default)]
+            signal: Option<i32>,
+            #[serde(default)]
+            kill_reason: Option<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(ExitFrame {
+            code: raw.code,
+            signal: raw.signal,
+            kill_reason: raw.kill_reason,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

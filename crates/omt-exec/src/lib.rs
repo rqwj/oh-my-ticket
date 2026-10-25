@@ -14,6 +14,7 @@ pub mod local;
 pub mod mcp_injection;
 pub mod migrate;
 pub mod policy;
+pub mod pty_client;
 pub mod pty_host;
 pub mod pty_proto;
 pub mod shim;
