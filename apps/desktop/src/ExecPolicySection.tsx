@@ -2,14 +2,18 @@
  * A8 设置页「派发策略」（设计 §3.6 / KD-E5）：exec/policy.json 的界面编辑入口
  * （同一用户的进程也能直接改这个文件——见计划「威胁模型」）。只约束 CLI / MCP
  * 发起的派发；桌面端派发不受影响（Q-4）。
+ *
+ * U3（KTD5）：时长上限三项同页展示——CLI / MCP 上限在 policy.json；交互式
+ * 终端与桌面端派发的上限在桌面端自有的 exec/desktop.json（损坏回落默认值并
+ * 警告，绝不阻塞）。修改只对新 exec 生效。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { execPolicyGet, execPolicySet } from './bridge'
-import type { ExecPolicy, ExecPolicyView } from './types'
+import { desktopSettingsGet, desktopSettingsSet, execPolicyGet, execPolicySet } from './bridge'
+import type { DesktopSettings, DesktopSettingsView, ExecPolicy, ExecPolicyView } from './types'
 
 const HARNESS_IDS = ['pi', 'omp', 'opencode'] as const
 
-type FieldError = { field: 'maxConcurrent' | 'maxDurationSec'; text: string }
+type FieldError = { field: 'maxConcurrent' | 'maxDurationSec' | 'desktopMaxDurationSec' | 'interactiveMaxDurationSec'; text: string }
 
 function validate(p: ExecPolicy): FieldError | null {
   if (!Number.isInteger(p.maxConcurrent) || p.maxConcurrent < 1 || p.maxConcurrent > 32) {
@@ -21,12 +25,29 @@ function validate(p: ExecPolicy): FieldError | null {
   return null
 }
 
+/** desktop.json 的两项时长：null = 不限时；数值须为 ≥60 的整数秒。 */
+function validateDesktop(d: DesktopSettings): FieldError | null {
+  for (const [field, value] of [
+    ['desktopMaxDurationSec', d.desktopMaxDurationSec],
+    ['interactiveMaxDurationSec', d.interactiveMaxDurationSec],
+  ] as const) {
+    if (value !== null && (!Number.isInteger(value) || value < 60)) {
+      return { field, text: '时长上限不得小于 60 秒（勾选「不限时」或填 ≥60 的整数秒）' }
+    }
+  }
+  return null
+}
+
 /** 空输入保持空串让校验报错，而不是被 Number('') 变成 0 */
 const numberOrNaN = (raw: string) => (raw.trim() === '' ? Number.NaN : Number(raw))
 
+const DESKTOP_DEFAULTS: DesktopSettings = { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: false }
+
 export function ExecPolicySection() {
   const [view, setView] = useState<ExecPolicyView | null>(null)
+  const [desktopView, setDesktopView] = useState<DesktopSettingsView | null>(null)
   const [draft, setDraft] = useState<ExecPolicy | null>(null)
+  const [desktopDraft, setDesktopDraft] = useState<DesktopSettings | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [fieldError, setFieldError] = useState<FieldError | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -35,11 +56,13 @@ export function ExecPolicySection() {
 
   const load = useCallback(() => {
     setLoadError(null)
-    void execPolicyGet()
-      .then(v => {
+    void Promise.all([execPolicyGet(), desktopSettingsGet()])
+      .then(([v, d]) => {
         setView(v)
         // 文件无效时预填文档默认值（不是「全部拒绝」）——保存即修复成默认策略
         setDraft(v.policy ?? v.defaults)
+        setDesktopView(d)
+        setDesktopDraft(d.settings)
       })
       .catch(error => setLoadError(String(error)))
   }, [])
@@ -54,26 +77,42 @@ export function ExecPolicySection() {
       </div>
     )
   }
-  if (!view || !draft) return <p className="muted">读取派发策略…</p>
+  if (!view || !draft || !desktopView || !desktopDraft) return <p className="muted">读取派发策略…</p>
 
   const policy = draft
+  const desktop = desktopDraft
   const update = (patch: Partial<ExecPolicy>) => {
     setFieldError(null)
     setSaveError(null)
     setSaved(false)
     setDraft({ ...policy, ...patch })
   }
+  const updateDesktop = (patch: Partial<DesktopSettings>) => {
+    setFieldError(null)
+    setSaveError(null)
+    setSaved(false)
+    setDesktopDraft({ ...desktop, ...patch })
+  }
   const save = async () => {
-    const problem = validate(policy)
+    const problem = validate(policy) ?? validateDesktop(desktop)
     if (problem) {
       setFieldError(problem)
       return
     }
     setSaving(true)
     try {
-      const next = await execPolicySet(policy)
-      setView(next)
-      setDraft(next.policy ?? policy)
+      // 两份文件先后保存：policy 失败即停（desktop 单独成功也无需回滚——
+      // 两边都是独立可编辑的文件，界面如实显示保存错误即可）
+      const nextPolicy = await execPolicySet(policy)
+      setView(nextPolicy)
+      setDraft(nextPolicy.policy ?? policy)
+      const nextDesktop = await desktopSettingsSet({
+        desktopMaxDurationSec: desktop.desktopMaxDurationSec,
+        interactiveMaxDurationSec: desktop.interactiveMaxDurationSec,
+        terminalMasterDispatch: desktop.terminalMasterDispatch,
+      })
+      setDesktopView(nextDesktop)
+      setDesktopDraft(nextDesktop.settings)
       setSaved(true)
     } catch (error) {
       setSaveError(String(error))
@@ -82,6 +121,32 @@ export function ExecPolicySection() {
     }
   }
   const invalid = (field: FieldError['field']) => fieldError?.field === field
+
+  const durationField = (
+    field: 'desktopMaxDurationSec' | 'interactiveMaxDurationSec',
+    limitLabel: string,
+    unlimitedLabel: string,
+  ) => {
+    const value = desktop[field]
+    const unlimited = value === null
+    return (
+      <div className="duration-limit">
+        <label>
+          {limitLabel}
+          <input type="number" min={60} disabled={unlimited}
+            value={unlimited || Number.isNaN(value) ? '' : (value as number)}
+            aria-invalid={invalid(field)}
+            aria-describedby={invalid(field) ? 'exec-policy-error' : undefined}
+            onChange={e => updateDesktop({ [field]: numberOrNaN(e.target.value) } as Partial<DesktopSettings>)} />
+        </label>
+        <label className="unlimited">
+          <input type="checkbox" checked={unlimited}
+            onChange={e => updateDesktop({ [field]: e.target.checked ? null : DESKTOP_DEFAULTS[field] } as Partial<DesktopSettings>)} />
+          {unlimitedLabel}
+        </label>
+      </div>
+    )
+  }
 
   return (
     <section className="exec-policy">
@@ -97,6 +162,11 @@ export function ExecPolicySection() {
       {view.error && (
         <p className="error" role="alert">
           策略文件无效：{view.error}。在修复前 CLI 和 MCP 派发已全部拒绝；下面已填入默认值，保存将用它覆盖文件。
+        </p>
+      )}
+      {desktopView.warning && (
+        <p className="warning">
+          桌面端设置文件（{desktopView.path}）无法读取：{desktopView.warning}——时长上限已回落默认值，保存将覆盖该文件。
         </p>
       )}
       <label>
@@ -134,15 +204,21 @@ export function ExecPolicySection() {
           aria-describedby={invalid('maxConcurrent') ? 'exec-policy-error' : undefined}
           onChange={e => update({ maxConcurrent: numberOrNaN(e.target.value) })} />
       </label>
-      <label>
-        最长时长（秒）
-        <input type="number" min={60} value={Number.isNaN(policy.maxDurationSec) ? '' : policy.maxDurationSec}
-          aria-invalid={invalid('maxDurationSec')}
-          aria-describedby={invalid('maxDurationSec') ? 'exec-policy-error' : undefined}
-          onChange={e => update({ maxDurationSec: numberOrNaN(e.target.value) })} />
-      </label>
+      <fieldset>
+        <legend>时长上限（秒，按总运行时长计算，到期终止 exec）</legend>
+        {durationField('interactiveMaxDurationSec', '交互式终端时长上限（秒）', '交互式终端不限时')}
+        {durationField('desktopMaxDurationSec', '桌面端派发时长上限（秒）', '桌面端派发不限时')}
+        <label>
+          CLI / MCP 最长时长（秒）
+          <input type="number" min={60} value={Number.isNaN(policy.maxDurationSec) ? '' : policy.maxDurationSec}
+            aria-invalid={invalid('maxDurationSec')}
+            aria-describedby={invalid('maxDurationSec') ? 'exec-policy-error' : undefined}
+            onChange={e => update({ maxDurationSec: numberOrNaN(e.target.value) })} />
+        </label>
+        <p className="muted">时长上限的修改只对之后新启动的 exec 生效。</p>
+      </fieldset>
       <button onClick={() => void save()} disabled={saving}>{saving ? '保存中…' : '保存'}</button>
-      <button className="chip" onClick={() => update(view.defaults)} disabled={saving}>恢复默认值</button>
+      <button className="chip" onClick={() => { update(view.defaults); updateDesktop(desktopView.defaults) }} disabled={saving}>恢复默认值</button>
       {(fieldError || saveError) && (
         <p id="exec-policy-error" className="error" role="alert">{fieldError?.text ?? saveError}</p>
       )}

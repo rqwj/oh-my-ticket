@@ -225,6 +225,24 @@ export interface ExecPolicyView {
   error?: string
 }
 
+// ── U3 桌面端自有设置（exec/desktop.json，KTD5；与 policy.json 分开）──────
+
+/** null = 不限时（interactiveMaxDurationSec 的默认）。 */
+export interface DesktopSettings {
+  desktopMaxDurationSec: number | null
+  interactiveMaxDurationSec: number | null
+  terminalMasterDispatch: boolean
+}
+
+export interface DesktopSettingsView {
+  settings: DesktopSettings
+  defaults: DesktopSettings
+  source?: 'file' | 'default'
+  path: string
+  /** 文件损坏回落默认值时的警告（不阻塞使用） */
+  warning?: string | null
+}
+
 /** §47 release-results-hidden：强制删除时释放失败（被放弃）的租约——全局
  * 通知列表的一条，按被删 agent 键控，直到用户关闭。 */
 export interface LeaseNotice {

@@ -89,7 +89,7 @@ fn request<'a>(
         resume_session: None,
         target_agent_id: None,
         parent_agent_id: None,
-        max_duration: Duration::from_secs(60),
+        max_duration: Some(Duration::from_secs(60)),
     }
 }
 

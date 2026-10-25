@@ -271,7 +271,8 @@ pub fn exec_start(ctx: &Ctx, origin: LaunchOrigin, args: &Value) -> Result<Value
         resume_session: None,
         target_agent_id: opt_str(args, "agentId"),
         parent_agent_id: opt_str(args, "parentAgentId"),
-        max_duration: crate::policy::effective_max_duration(&policy, requested),
+        // CLI / MCP 总有 policy 上限（effective_max_duration 恒 Some）
+        max_duration: Some(crate::policy::effective_max_duration(&policy, requested)),
     };
     let resume_session = match request.target_agent_id {
         Some(agent_id) => {

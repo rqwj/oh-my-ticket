@@ -54,13 +54,12 @@ pub fn omt_sidecar_path() -> Result<PathBuf, String> {
 }
 
 /// The shared per-user runtime dir (same resolution rule as every other
-/// surface — see docs/runtime/config.md).
+/// surface — see docs/runtime/config.md). CF7：与 `omt` CLI / shim 共用
+/// `omt_client::runtime_dir::resolve` 的同一实现——此前的本地副本把空白
+/// `OMT_RUNTIME_DIR` 当已设置、缺 `HOME` 回退 `/tmp`，会让 `<rt>` 键控的
+/// 产物（daemon socket、exec/desktop.json、pty/*.sock）解析到不同目录。
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("OMT_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".omt").join("run")
+    omt_client::runtime_dir::resolve(None)
 }
 
 /// Live descriptor = pid alive AND endpoint connectable.
@@ -480,5 +479,49 @@ mod tests {
     fn runtime_dir_prefers_env_then_home_default() {
         let dir = runtime_dir();
         assert!(dir.ends_with(".omt/run") || std::env::var("OMT_RUNTIME_DIR").is_ok());
+    }
+
+    /// CF7：桌面端与 CLI 解析规则完全一致（同一实现），此前桌面端副本把空白
+    /// `OMT_RUNTIME_DIR` 当已设置、缺 `HOME` 回退 `/tmp`。env 是进程全局的，
+    /// 用例串行并恢复原值。
+    #[test]
+    fn runtime_dir_matches_the_shared_resolution_contract() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap();
+        let saved_rt = std::env::var("OMT_RUNTIME_DIR").ok();
+        let saved_home = std::env::var("HOME").ok();
+
+        let restore = || {
+            match saved_rt.clone() {
+                Some(v) => std::env::set_var("OMT_RUNTIME_DIR", v),
+                None => std::env::remove_var("OMT_RUNTIME_DIR"),
+            }
+            match saved_home.clone() {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        };
+
+        // 空白 env = 未设置：走 HOME 默认
+        std::env::set_var("OMT_RUNTIME_DIR", "  ");
+        std::env::set_var("HOME", "/users/parity");
+        assert_eq!(
+            runtime_dir(),
+            std::path::PathBuf::from("/users/parity/.omt/run"),
+            "空白 OMT_RUNTIME_DIR 必须视为未设置"
+        );
+
+        // 缺 HOME：回退 `.`（与 paths.rs 一致），不再是 /tmp
+        std::env::remove_var("OMT_RUNTIME_DIR");
+        std::env::remove_var("HOME");
+        assert_eq!(
+            runtime_dir(),
+            std::path::PathBuf::from("./.omt/run"),
+            "缺 HOME 时回退 cwd，与 omt CLI 同规则"
+        );
+
+        restore();
+        // 任意 env 形态下与共享实现逐字节一致
+        assert_eq!(runtime_dir(), omt_client::runtime_dir::resolve(None));
     }
 }

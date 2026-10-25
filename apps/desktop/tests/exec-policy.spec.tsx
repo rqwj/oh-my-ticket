@@ -51,15 +51,25 @@ const defaults = {
   workspaces: 'homeWorkspaceOnly', maxConcurrent: 4, maxDurationSec: 1800, approvalMode: 'inherit',
 }
 const ok = (extra: object = {}) => ({ policy: defaults, defaults, source: 'default', path: '/p', ...extra })
+const desktopDefaults = { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: false }
+const desktopOk = (extra: object = {}) => ({ settings: { ...desktopDefaults }, defaults: { ...desktopDefaults }, source: 'default', path: '/d.json', warning: null, ...extra })
+
+/** 两个命令各回各的视图；desktop_settings_set 回读入参里的 patch。 */
+function bothMocks(overrides: { policy?: object; desktop?: object } = {}) {
+  return (cmd: string, args?: { policy?: typeof defaults; patch?: Record<string, unknown> }) => {
+    if (cmd === 'exec_policy_get') return Promise.resolve(overrides.policy ?? ok())
+    if (cmd === 'desktop_settings_get') return Promise.resolve(overrides.desktop ?? desktopOk())
+    if (cmd === 'exec_policy_set') return Promise.resolve(ok({ policy: args!.policy, source: 'file' }))
+    if (cmd === 'desktop_settings_set') return Promise.resolve(desktopOk({ settings: { ...desktopDefaults, ...args!.patch }, source: 'file' }))
+    return cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined)
+  }
+}
 
 describe('ExecPolicySection', () => {
   beforeEach(() => invokeMock.mockReset())
 
   it('shows the effective policy, its source and the unattended/CLI warnings', async () => {
-    // 注：`cmd ?` 守卫——vitest 收尾时会以零参调一次实现（其他 spec 的兜底
-    // mock 全是 resolve 所以从未显现）；拒掉未知命令的语义保持不变。
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === 'exec_policy_get' ? Promise.resolve(ok()) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined))
+    invokeMock.mockImplementation(bothMocks())
     render(<ExecPolicySection />)
     expect(await screen.findByLabelText('允许经 MCP 派发')).not.toBeChecked()
     expect(screen.getByLabelText('允许经 CLI 派发')).toBeChecked()
@@ -72,19 +82,14 @@ describe('ExecPolicySection', () => {
   })
 
   it('§49 source=file 时不显示「出厂默认」提示', async () => {
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === 'exec_policy_get' ? Promise.resolve(ok({ source: 'file' })) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined))
+    invokeMock.mockImplementation(bothMocks({ policy: ok({ source: 'file' }) }))
     render(<ExecPolicySection />)
     expect(await screen.findByLabelText('允许经 MCP 派发')).not.toBeChecked()
     expect(screen.queryByText(/出厂默认/)).toBeNull()
   })
 
   it('saves toggles and numeric limits through exec_policy_set', async () => {
-    invokeMock.mockImplementation((cmd: string, args?: { policy: typeof defaults }) => {
-      if (cmd === 'exec_policy_get') return Promise.resolve(ok())
-      if (cmd === 'exec_policy_set') return Promise.resolve(ok({ policy: args!.policy, source: 'file' }))
-      return cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined)
-    })
+    invokeMock.mockImplementation(bothMocks())
     render(<ExecPolicySection />)
     fireEvent.click(await screen.findByLabelText('允许经 MCP 派发'))
     fireEvent.change(screen.getByLabelText('最大并发'), { target: { value: '2' } })
@@ -96,8 +101,7 @@ describe('ExecPolicySection', () => {
   })
 
   it('reports validation errors as an alert tied to the field, without invoking', async () => {
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === 'exec_policy_get' ? Promise.resolve(ok()) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined))
+    invokeMock.mockImplementation(bothMocks())
     render(<ExecPolicySection />)
     const field = await screen.findByLabelText('最大并发')
     fireEvent.change(field, { target: { value: '0' } })
@@ -108,15 +112,13 @@ describe('ExecPolicySection', () => {
   })
 
   it('warns inline when no harness is allowed', async () => {
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === 'exec_policy_get' ? Promise.resolve(ok({ policy: { ...defaults, harnesses: [] } })) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined))
+    invokeMock.mockImplementation(bothMocks({ policy: ok({ policy: { ...defaults, harnesses: [] } }) }))
     render(<ExecPolicySection />)
     expect(await screen.findByText(/一个 harness 都没选/)).toBeInTheDocument()
   })
 
   it('prefills documented defaults when the file is invalid and offers restore-defaults', async () => {
-    invokeMock.mockImplementation((cmd: string) =>
-      cmd === 'exec_policy_get' ? Promise.resolve({ error: 'POLICY_INVALID: 无法解析', defaults, path: '/p' }) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined))
+    invokeMock.mockImplementation(bothMocks({ policy: { error: 'POLICY_INVALID: 无法解析', defaults, path: '/p' } }))
     render(<ExecPolicySection />)
     expect(await screen.findByText(/策略文件无效/)).toBeInTheDocument()
     expect(screen.getByText(/CLI 和 MCP 派发已全部拒绝/)).toBeInTheDocument()
@@ -128,10 +130,73 @@ describe('ExecPolicySection', () => {
   })
 
   it('shows the load error with a retry button instead of loading forever', async () => {
-    invokeMock.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(ok())
+    invokeMock.mockReset()
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockImplementationOnce((cmd: string) => (cmd === 'exec_policy_get' ? Promise.resolve(ok()) : cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined)))
+      .mockImplementation(bothMocks())
     render(<ExecPolicySection />)
     expect(await screen.findByRole('alert')).toHaveTextContent(/读取派发策略失败/)
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByLabelText('允许经 MCP 派发')).toBeInTheDocument()
+  })
+
+  // ── U3（KTD5）：三项时长上限 ─────────────────────────────────────────────
+
+  it('shows the three duration caps with the only-new-execs note and desktop.json defaults', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    // 默认：交互式不限时（勾选、数值禁用）、桌面端 7200、CLI/MCP 1800
+    expect(await screen.findByLabelText('交互式终端不限时')).toBeChecked()
+    expect(screen.getByLabelText('交互式终端时长上限（秒）')).toBeDisabled()
+    expect((screen.getByLabelText('桌面端派发时长上限（秒）') as HTMLInputElement).value).toBe('7200')
+    expect((screen.getByLabelText('CLI / MCP 最长时长（秒）') as HTMLInputElement).value).toBe('1800')
+    expect(screen.getByText(/时长上限的修改只对之后新启动的 exec 生效/)).toBeInTheDocument()
+  })
+
+  it('saves duration caps through desktop_settings_set with null meaning unlimited', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    // 交互式从「不限时」切到具体值；桌面端改 3600
+    fireEvent.click(await screen.findByLabelText('交互式终端不限时'))
+    fireEvent.change(screen.getByLabelText('交互式终端时长上限（秒）'), { target: { value: '3600' } })
+    fireEvent.change(screen.getByLabelText('桌面端派发时长上限（秒）'), { target: { value: '3600' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('desktop_settings_set', {
+      patch: { desktopMaxDurationSec: 3600, interactiveMaxDurationSec: 3600, terminalMasterDispatch: false },
+    }))
+    expect(await screen.findByRole('status')).toHaveTextContent('已保存')
+  })
+
+  it('rejects sub-minute desktop caps client-side without invoking', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    fireEvent.click(await screen.findByLabelText('交互式终端不限时'))
+    fireEvent.change(screen.getByLabelText('交互式终端时长上限（秒）'), { target: { value: '30' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/不得小于 60 秒/)
+    expect(invokeMock).not.toHaveBeenCalledWith('desktop_settings_set', expect.anything())
+  })
+
+  it('surfaces the INVALID_INPUT text error from the server', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'exec_policy_get') return Promise.resolve(ok())
+      if (cmd === 'desktop_settings_get') return Promise.resolve(desktopOk())
+      if (cmd === 'exec_policy_set') return Promise.resolve(ok({ source: 'file' }))
+      if (cmd === 'desktop_settings_set') return Promise.reject('INVALID_INPUT：desktopMaxDurationSec 不得小于 60 秒')
+      return cmd ? Promise.reject(new Error(cmd)) : Promise.resolve(undefined)
+    })
+    render(<ExecPolicySection />)
+    fireEvent.click(await screen.findByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/INVALID_INPUT：desktopMaxDurationSec/)
+  })
+
+  it('shows the desktop.json fallback warning when the file is corrupt', async () => {
+    invokeMock.mockImplementation(bothMocks({
+      desktop: desktopOk({ warning: '/d.json 无法解析：expected value，已回落默认值' }),
+    }))
+    render(<ExecPolicySection />)
+    expect(await screen.findByText(/无法读取/)).toBeInTheDocument()
+    expect(screen.getByText(/已回落默认值/)).toBeInTheDocument()
+    expect((screen.getByLabelText('桌面端派发时长上限（秒）') as HTMLInputElement).value).toBe('7200')
   })
 })

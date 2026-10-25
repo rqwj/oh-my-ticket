@@ -37,7 +37,8 @@ pub struct LaunchRequest<'a> {
     pub target_agent_id: Option<&'a str>,
     /// Q-7：父 agent（仅新建 agent 时写入）
     pub parent_agent_id: Option<&'a str>,
-    pub max_duration: Duration,
+    /// KTD5：`None` = 不限时（desktop.json 里对应项为 null 时）
+    pub max_duration: Option<Duration>,
 }
 
 enum Ready {
@@ -96,7 +97,11 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         }
     };
     let max_duration = match &policy {
-        Some(p) => crate::policy::effective_max_duration(p, Some(req.max_duration)),
+        // CLI / MCP：policy.maxDurationSec 恒有值，结果恒为 Some（policy
+        // 上限不放大请求值）
+        Some(p) => Some(crate::policy::effective_max_duration(p, req.max_duration)),
+        // 桌面端：desktop.json 的 desktopMaxDurationSec（null = 不限时），
+        // 调用方已读好放进来
         None => req.max_duration,
     };
     // Q-6：跨进程派发锁——并发计数与登记、spawn_shim、身份记录同在锁内；
@@ -158,7 +163,7 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         model: req.model.map(str::to_string),
         resume_session: req.resume_session.map(str::to_string),
         prompt: plan.prompt,
-        max_duration_secs: max_duration.as_secs(),
+        max_duration_secs: max_duration.map(|d| d.as_secs()),
         omt_path: req.omt_bin.to_path_buf(),
     };
     if let Err(err) = spec.write(&layout::exec_file(
@@ -610,7 +615,7 @@ mod policy_gate_tests {
             resume_session: None,
             target_agent_id: None,
             parent_agent_id: None,
-            max_duration: crate::executor::DEFAULT_MAX_DURATION,
+            max_duration: Some(crate::executor::DEFAULT_MAX_DURATION),
         }
     }
 

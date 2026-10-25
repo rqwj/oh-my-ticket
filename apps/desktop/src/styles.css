@@ -681,3 +681,14 @@ body {
 .lease-notices .lease-notice + .lease-notice {
   margin-top: 8px;
 }
+/* U3（KTD5）：时长上限条目——数值输入与「不限时」勾选同行 */
+.duration-limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.duration-limit .unlimited {
+  margin: 0;
+  font-weight: 400;
+}

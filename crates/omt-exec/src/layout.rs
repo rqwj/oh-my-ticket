@@ -115,6 +115,12 @@ pub fn policy_file(runtime_dir: &Path) -> PathBuf {
     exec_dir(runtime_dir).join("policy.json")
 }
 
+/// KTD5：桌面端自有设置 `<runtime>/exec/desktop.json`（与 policy.json 分开，
+/// 见 desktop_settings.rs）。
+pub fn desktop_settings_file(runtime_dir: &Path) -> PathBuf {
+    exec_dir(runtime_dir).join("desktop.json")
+}
+
 /// Q-6：跨进程派发锁的目标路径（`atomic_json::lock_exclusive` 在其 `.lock` 上加 flock）。
 pub fn launch_lock_file(runtime_dir: &Path) -> PathBuf {
     exec_dir(runtime_dir).join("launch")

@@ -23,7 +23,8 @@ pub struct LaunchSpec {
     pub resume_session: Option<String>,
     /// 渲染后的派发 prompt（模板 + run_id，非敏感）
     pub prompt: String,
-    pub max_duration_secs: u64,
+    /// KTD5：`None` = 不限时（交互式终端默认；watchdog 不启动）
+    pub max_duration_secs: Option<u64>,
     /// MCP 桥二进制（omt）
     pub omt_path: PathBuf,
 }
@@ -63,7 +64,7 @@ pub(crate) fn sample(home_path: &Path, omt_path: &Path) -> LaunchSpec {
         model: None,
         resume_session: None,
         prompt: "do it".into(),
-        max_duration_secs: 60,
+        max_duration_secs: Some(60),
         omt_path: omt_path.to_path_buf(),
     }
 }

@@ -7,7 +7,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { AgentsListResult, BindingsGcResult, BindingsResult, ExecPolicy, ExecPolicyView } from './types'
+import type { AgentsListResult, BindingsGcResult, BindingsResult, DesktopSettings, DesktopSettingsView, ExecPolicy, ExecPolicyView } from './types'
 
 export interface DaemonStatus {
   running: boolean
@@ -539,4 +539,17 @@ export async function execPolicyGet(): Promise<ExecPolicyView> {
 /** 保存策略（Rust 侧校验 + 原子落盘），返回保存后的 exec_policy_get 结果。 */
 export async function execPolicySet(policy: ExecPolicy): Promise<ExecPolicyView> {
   return invoke<ExecPolicyView>('exec_policy_set', { policy })
+}
+
+// ── U3 桌面端自有设置（exec/desktop.json，KTD5）──────────────────────────
+
+/** 读桌面端设置视图：文件缺失/损坏回落默认值（损坏带 warning，不阻塞）。 */
+export async function desktopSettingsGet(): Promise<DesktopSettingsView> {
+  return invoke<DesktopSettingsView>('desktop_settings_get')
+}
+
+/** merge 语义保存（只覆盖 patch 里出现的键），返回保存后的视图。
+ * 无效值返回 `INVALID_INPUT：…` 文本错误。 */
+export async function desktopSettingsSet(patch: Partial<DesktopSettings>): Promise<DesktopSettingsView> {
+  return invoke<DesktopSettingsView>('desktop_settings_set', { patch })
 }

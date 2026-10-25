@@ -63,7 +63,7 @@ fn exec_completes_after_launcher_is_killed() {
         model: None,
         resume_session: None,
         prompt: "go".into(),
-        max_duration_secs: 60,
+        max_duration_secs: Some(60),
         omt_path: omt.clone(),
     }
     .write(&omt_exec::layout::exec_file(

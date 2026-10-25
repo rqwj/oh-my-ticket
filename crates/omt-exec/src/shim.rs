@@ -331,7 +331,9 @@ fn run_inner(
         }
     }
 
-    let manager = ExecutionManager::with_max_duration(Duration::from_secs(spec.max_duration_secs));
+    // KTD5：spec.maxDurationSecs 为 null（交互式不限时）时 watchdog 不启动
+    let manager =
+        ExecutionManager::with_max_duration(spec.max_duration_secs.map(Duration::from_secs));
     manager.set_lease_release(lease_releaser(
         runtime_dir.to_path_buf(),
         spec.home_path.clone(),

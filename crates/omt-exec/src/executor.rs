@@ -273,12 +273,21 @@ pub fn workspace_root_of(home_path: &Path) -> PathBuf {
     }
 }
 
-#[derive(Default)]
 pub struct ExecutionManager {
     sessions: Mutex<HashMap<String, Arc<ExecSession>>>,
     lease_release: Mutex<Option<LeaseRelease>>,
     startup_window: Option<Duration>,
+    /// KTD5：上限以 `Option<Duration>` 传递——`None` 是**不限时**（交互式
+    /// 终端默认），watchdog 不启动。禁止用 `Duration::MAX` 当哨兵：waiter
+    /// 兜底臂的 `Instant + Duration` 会 panic。`Default` 手写为设计默认
+    /// （120 分钟），不会意外构造出不限时的 manager。
     max_duration: Option<Duration>,
+}
+
+impl Default for ExecutionManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ExecutionManager {
@@ -287,9 +296,10 @@ impl ExecutionManager {
         Self::with_limits(STARTUP_WINDOW, DEFAULT_MAX_DURATION)
     }
 
-    /// shim 用：每 exec 一个 manager，maxDuration 来自 launch spec。
-    pub fn with_max_duration(max_duration: Duration) -> Self {
-        Self::with_limits(STARTUP_WINDOW, max_duration)
+    /// shim 用：每 exec 一个 manager，maxDuration 来自 launch spec；
+    /// `None` = 不限时（KTD5：interactive 上限为 null 时 spec 落 None）。
+    pub fn with_max_duration(max_duration: Option<Duration>) -> Self {
+        Self::with_optional_limits(STARTUP_WINDOW, max_duration)
     }
 
     /// 注入租约释放回调（shim 用：按需连接 + 临时授权，见 daemon_link；
@@ -303,11 +313,15 @@ impl ExecutionManager {
 
     /// 构造（不碰磁盘）。测试注入更短的起动窗/最大时长。
     fn with_limits(startup_window: Duration, max_duration: Duration) -> Self {
+        Self::with_optional_limits(startup_window, Some(max_duration))
+    }
+
+    fn with_optional_limits(startup_window: Duration, max_duration: Option<Duration>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             lease_release: Mutex::new(None),
             startup_window: Some(startup_window),
-            max_duration: Some(max_duration),
+            max_duration,
         }
     }
 
@@ -315,8 +329,10 @@ impl ExecutionManager {
         self.startup_window.unwrap_or(STARTUP_WINDOW)
     }
 
-    fn max_duration(&self) -> Duration {
-        self.max_duration.unwrap_or(DEFAULT_MAX_DURATION)
+    /// 生效的时长上限：`None` = 不限时（watchdog 不启动、waiter 不设
+    /// deadline），只能来自显式的 `with_max_duration(None)`。
+    fn max_duration(&self) -> Option<Duration> {
+        self.max_duration
     }
 
     /// spawn 一个 harness 会话并接入事件泵。`runtime_dir` 用于 OMT_RUNTIME_DIR
@@ -534,9 +550,12 @@ impl ExecutionManager {
             let mut term_sig: Option<i32> = None;
             let mut kill_at: Option<Instant> = None;
             loop {
-                // 终止原因：exec_stop=User、watchdog=MaxDuration
+                // 终止原因：exec_stop=User、watchdog=MaxDuration（None 上限
+                // 不设 watchdog——KTD5 不限时只能来自显式配置）
                 let kill_reason = waiter_session.stop_reason().or_else(|| {
-                    (started.elapsed() >= max_duration).then_some(KillReason::MaxDuration)
+                    max_duration
+                        .filter(|md| started.elapsed() >= *md)
+                        .map(|_| KillReason::MaxDuration)
                 });
                 if kill_reason.is_some() {
                     if term_sig.is_none() {
@@ -586,11 +605,13 @@ impl ExecutionManager {
                         finish_terminal(&waiter_session, &terminal);
                         break;
                     }
+                    // 兜底：升级 KILL 后仍未收割（极端）——强制按 Killed 收口。
+                    // 仅在有上限时可达；None 上限时 watchdog 不会发信号。
                     Ok(None)
-                        if Instant::now()
-                            >= started + max_duration + KILL_GRACE + Duration::from_secs(15) =>
+                        if max_duration.is_some_and(|md| {
+                            Instant::now() >= started + md + KILL_GRACE + Duration::from_secs(15)
+                        }) =>
                     {
-                        // 兜底：升级 KILL 后仍未收割（极端）——强制按 Killed 收口
                         waiter_session.kill_tree(libc::SIGKILL);
                         drain_readers(&mut readers, READER_DRAIN_TIMEOUT, &waiter_session.exec_id);
                         let terminal =
@@ -3532,6 +3553,63 @@ mod tests {
         );
     }
 
+    /// KTD5 / U3：maxDurationSecs=null（交互式默认）——watchdog 不启动、
+    /// waiter 的兜底 deadline 计算不 panic，进程活过「上限 + KILL_GRACE +
+    /// 15s 兜底窗」之后仍在运行（若误用 Duration::MAX 哨兵，waiter 首个
+    /// tick 的 `Instant + Duration` 即 panic；若 watchdog 误启动，15s 内
+    /// 就会被杀）。
+    #[test]
+    fn unlimited_duration_keeps_exec_alive_and_waiter_sane() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let manager = ExecutionManager::with_max_duration(None);
+        let script = write_script(dir.path(), "sleeper", "sleep 60\n");
+        let (tx, _rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |v| {
+            let _ = tx.send(v);
+        });
+        let session = manager
+            .spawn(
+                &runtime,
+                SpawnRequest {
+                    exec_id: "exec-unlimited".into(),
+                    agent_id: "agent-unlimited".into(),
+                    home_id: "h_test".into(),
+                    home_path: home_path.clone(),
+                    harness: "fake".into(),
+                    node_id: None,
+                    run_id: None,
+                    program: script,
+                    args: vec![],
+                    env_additions: BTreeMap::new(),
+                    mcp: McpInjection::None,
+                    transcript_dir: runtime
+                        .join("agents")
+                        .join("h_test")
+                        .join("agent-unlimited"),
+                },
+                sink,
+            )
+            .unwrap();
+        // 兜底臂窗口 = max_duration + KILL_GRACE + 15s；None 上限时该臂
+        // 不可达。等满 16s 证明既没被杀、waiter 也没 panic（panic 会让
+        // 进程失去收割者，进程退出码丢失，这里显式检查 terminal 仍空）。
+        std::thread::sleep(Duration::from_secs(16));
+        assert!(
+            session.terminal().is_none(),
+            "None 上限的 exec 不得在 16s 内进入终态（实际 {:?}）",
+            session.terminal()
+        );
+        let _ = manager.exec_stop("exec-unlimited");
+        let terminal = wait_for(|| session.terminal(), Duration::from_secs(30));
+        assert!(
+            matches!(&terminal, Some(Terminal::Killed(KillReason::User))),
+            "{terminal:?}"
+        );
+    }
+
     #[test]
     fn workspace_root_strips_omt_suffix() {
         assert_eq!(
@@ -4118,7 +4196,7 @@ mod tests {
                 resume_session: None,
                 target_agent_id: None,
                 parent_agent_id: None,
-                max_duration: DEFAULT_MAX_DURATION,
+                max_duration: Some(DEFAULT_MAX_DURATION),
             },
         )
         .expect_err("shim 拉起失败应使 launch 失败");
@@ -4186,7 +4264,7 @@ mod tests {
                 resume_session: None,
                 target_agent_id: None,
                 parent_agent_id: None,
-                max_duration: DEFAULT_MAX_DURATION,
+                max_duration: Some(DEFAULT_MAX_DURATION),
             },
         )
         .expect_err("shim 退出且未标 Failed 应使 launch 同步失败");

@@ -17,6 +17,8 @@ use std::time::Duration;
 use omt_domain::error::Problem;
 use serde::{Deserialize, Serialize};
 
+pub mod runtime_dir;
+
 /// Wire descriptor as published by the daemon under
 /// `<runtime-dir>/descriptor.json` (schema additive; unknown fields ignored
 /// per docs/runtime/config.md).

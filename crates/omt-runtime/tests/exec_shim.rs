@@ -76,7 +76,7 @@ fn rig_at(tmp: tempfile::TempDir, home_id: &str, harness_body: &str) -> Rig {
         model: None,
         resume_session: None,
         prompt: "go".into(),
-        max_duration_secs: 60,
+        max_duration_secs: Some(60),
         omt_path: omt(),
     };
     let dir = omt_exec::layout::agent_dir(&runtime, home_id, &agent.id).unwrap();

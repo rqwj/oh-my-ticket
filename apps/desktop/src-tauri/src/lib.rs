@@ -337,6 +337,8 @@ pub fn run() {
             executor::exec_attach,
             executor::exec_policy_get,
             executor::exec_policy_set,
+            executor::desktop_settings_get,
+            executor::desktop_settings_set,
             workspace::workspace_reveal,
             workspace::workspace_session_counts,
         ])
