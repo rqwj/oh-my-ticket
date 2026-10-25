@@ -699,3 +699,307 @@ while [ $i -lt 9000 ]; do printf 'flood-%06d-0123456789abcdef\n' $i; i=$((i+1));
     let _ = &mut slow;
     wait_socket_gone(&runtime, &outcome.exec_id);
 }
+
+fn claude_setup(tmp: &Path, body: &str) -> (PathBuf, PathBuf) {
+    let runtime = deep_runtime(tmp);
+    let home_path = tmp.join("ws").join(".omt");
+    std::fs::create_dir_all(&home_path).unwrap();
+    let fake = write_script(tmp, "fake-claude", body);
+    omt_harness::harness::upsert_config(
+        &runtime,
+        "claude",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: fake.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    (runtime, home_path)
+}
+
+fn claude_request<'a>(
+    runtime: &'a Path,
+    home_path: &'a Path,
+    omt_bin: &'a Path,
+    resume: Option<&'a str>,
+    target_agent: Option<&'a str>,
+) -> omt_exec::launch::LaunchRequest<'a> {
+    omt_exec::launch::LaunchRequest {
+        runtime_dir: runtime,
+        omt_bin,
+        home_id: "h_test",
+        home_path,
+        target: omt_exec::executor::LaunchTarget::Workspace,
+        origin: omt_exec::policy::LaunchOrigin::Desktop,
+        harness: "claude",
+        unattended: false,
+        model: None,
+        resume_session: resume,
+        target_agent_id: target_agent,
+        parent_agent_id: None,
+        max_duration: None,
+        mode: omt_exec::spec::LaunchMode::Interactive {
+            cols: 100,
+            rows: 30,
+        },
+        role: omt_exec::agents::ExecRole::Master,
+    }
+}
+
+const CLAUDE_ARGV_SCRIPT: &str =
+    "printf 'ARGV-BEGIN\n'; printf '%s\n' \"$@\"; printf 'ARGV-END\n'; sleep 5";
+
+#[test]
+fn claude_interactive_master_argv_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), CLAUDE_ARGV_SCRIPT);
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("claude 交互启动");
+
+    let mut client = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let text = client.collect_until(|t| t.contains("ARGV-END"), "argv 输出");
+    let lines: Vec<&str> = text.lines().collect();
+    let begin = lines
+        .iter()
+        .position(|l| *l == "ARGV-BEGIN")
+        .expect("ARGV-BEGIN");
+    let end = lines
+        .iter()
+        .position(|l| *l == "ARGV-END")
+        .expect("ARGV-END");
+    let argv: Vec<&str> = lines[begin + 1..end]
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let flag = |name: &str| argv.iter().position(|a| *a == name);
+
+    // 预分配会话 ID（UUID 形态）
+    let sid = flag("--session-id").expect("--session-id 应在 argv");
+    assert!(
+        argv[sid + 1]
+            .split('-')
+            .map(str::len)
+            .eq(vec![8, 4, 4, 4, 12]),
+        "UUID 形态：{}",
+        argv[sid + 1]
+    );
+    // 注入参数
+    let mcp = flag("--mcp-config").expect("--mcp-config");
+    assert!(argv[mcp + 1].contains("claude-mcp"));
+    assert!(flag("--settings").is_some());
+    // KTD21：主 agent 上下文（argv 最后一项，内部含换行——printf 按行拆开，
+    // 整段拼回）
+    let ctx = flag("--append-system-prompt").expect("--append-system-prompt");
+    let context = lines[begin + 1 + ctx + 1..end].join("\n");
+    assert!(context.contains("h_test"), "homeId：{context}");
+    assert!(context.contains("exec__start"), "{context}");
+    assert!(context.contains("POLICY_DENIED"), "{context}");
+    assert!(
+        !context.contains(&outcome.agent_id),
+        "不含 agentId：{context}"
+    );
+    assert!(context.contains("ws"), "工作区路径：{context}");
+    // R26：交互不带无人值守参数与 headless/json flag
+    assert!(!argv.contains(&"-p"), "{argv:?}");
+    assert!(!argv.iter().any(|a| a.contains("stream-json")), "{argv:?}");
+    assert!(
+        !argv.iter().any(|a| a.contains("dangerously-skip")),
+        "{argv:?}"
+    );
+
+    // 注入文件在场（0600，server omt-exec，actor master:）
+    let cfg_path = runtime
+        .join("harness/claude-mcp")
+        .join(format!("{}.mcp.json", outcome.exec_id));
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["mcpServers"]["omt-exec"]["args"],
+        serde_json::json!(["--actor", format!("master:{}", outcome.exec_id), "mcp"])
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // 停止收尾 → 注入文件删除
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+    assert!(!cfg_path.exists(), "exec 结束后注入文件应删除");
+}
+
+/// KTD11：恢复形态——`--resume <最新会话引用>`，不再带 `--session-id`，
+/// mcp-config 与 settings 重新带上。
+#[test]
+fn claude_resume_argv_uses_latest_session_ref() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), CLAUDE_ARGV_SCRIPT);
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let first = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("首个会话");
+    // 模拟 hook 上报的会话引用
+    omt_exec::agents::set_harness_session_ref(
+        &runtime,
+        "h_test",
+        &first.agent_id,
+        &first.exec_id,
+        "ses-latest-123",
+    )
+    .unwrap();
+    let _ = omt_exec::control::stop_exec(&runtime, &first.exec_id);
+    wait_status(
+        &runtime,
+        &first.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &first.exec_id);
+
+    // 在同一 agent 上恢复（resume 传最新引用）
+    let second = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(
+            &runtime,
+            &home_path,
+            &omt,
+            Some("ses-latest-123"),
+            Some(&first.agent_id),
+        ),
+    )
+    .expect("恢复会话");
+    let mut client = TestClient::connect(&runtime, &second.exec_id, 0);
+    let text = client.collect_until(|t| t.contains("ARGV-END"), "恢复 argv");
+    let argv: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("--") || l.contains("ses-latest") || l.contains("claude-mcp"))
+        .collect();
+    assert!(argv.contains(&"--resume"), "{argv:?}");
+    assert!(argv.contains(&"ses-latest-123"), "{argv:?}");
+    assert!(!argv.contains(&"--session-id"), "{argv:?}");
+    assert!(argv.contains(&"--mcp-config"), "{argv:?}");
+    assert!(argv.contains(&"--settings"), "{argv:?}");
+
+    let _ = omt_exec::control::stop_exec(&runtime, &second.exec_id);
+    wait_status(
+        &runtime,
+        &second.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &second.exec_id);
+}
+
+/// KTD11：`omt exec-hook session-start`——stdin 事件 JSON 的 session_id 写回
+/// 环境指向的那一个 exec；指向别的 exec / 环境缺失都拒绝。
+#[test]
+fn exec_hook_session_start_records_the_session_ref() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), "sleep 5");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("启动");
+
+    // 正确目标：OMT_MASTER_EXEC
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(&omt)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .args(["exec-hook", "session-start"])
+        .env(
+            "OMT_MASTER_EXEC",
+            format!("h_test/{}/{}", outcome.agent_id, outcome.exec_id),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"session_id":"S2","hook_event_name":"SessionStart"}"#)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "hook 应成功：{status:?}");
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    assert_eq!(
+        agent.execs[0].harness_session_ref.as_deref(),
+        Some("S2"),
+        "session_id 应写入 harnessSessionRef"
+    );
+
+    // 指向不存在的 exec：拒绝且不写
+    let mut child = std::process::Command::new(&omt)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .args(["exec-hook", "session-start"])
+        .env("OMT_MASTER_EXEC", "h_test/agent-gone/exec-gone")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"session_id":"S3"}"#)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "不存在的 exec 必须拒绝：{status:?}");
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    assert_eq!(agent.execs[0].harness_session_ref.as_deref(), Some("S2"));
+
+    // 环境缺失：拒绝
+    let mut child = std::process::Command::new(&omt)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .args(["exec-hook", "session-start"])
+        .env_remove("OMT_MASTER_EXEC")
+        .env_remove("OMT_EXEC_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"session_id":"S4"}"#)
+        .unwrap();
+    assert!(!child.wait().unwrap().success());
+
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}

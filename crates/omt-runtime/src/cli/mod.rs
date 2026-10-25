@@ -20,7 +20,7 @@ use omt_storage::{Problem, Result};
 
 const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 2;
-const EXIT_PROBLEM: i32 = 3;
+pub const EXIT_PROBLEM: i32 = 3;
 const EXIT_CANCELED: i32 = 130;
 
 static CANCELED: AtomicBool = AtomicBool::new(false);
@@ -194,6 +194,37 @@ pub fn parse_exec_shim(args: &[String]) -> ExecShimParse {
             exec_id: exec_id.clone(),
         }),
         _ => ExecShimParse::Usage,
+    }
+}
+
+/// `omt [--runtime-dir <d>] exec-hook session-start`（KTD11，隐藏动词）：
+/// claude 的 SessionStart hook 调用，从 stdin 读事件 JSON 的 session_id，
+/// 写回 OMT_MASTER_EXEC / OMT_EXEC_ID 指向的那一个 exec 的
+/// `harnessSessionRef`。只做解析——omt_exec 的接线在 cli_main.rs（KD-E9）。
+pub struct ExecHookTarget {
+    pub runtime_dir: std::path::PathBuf,
+    pub hook: String,
+}
+
+pub enum ExecHookParse {
+    NotExecHook,
+    Usage,
+    Target(ExecHookTarget),
+}
+
+pub fn parse_exec_hook(args: &[String]) -> ExecHookParse {
+    let Ok(split) = split_globals(args) else {
+        return ExecHookParse::NotExecHook;
+    };
+    if split.rest.first().map(String::as_str) != Some("exec-hook") {
+        return ExecHookParse::NotExecHook;
+    }
+    match &split.rest[1..] {
+        [hook] => ExecHookParse::Target(ExecHookTarget {
+            runtime_dir: crate::paths::resolve(split.globals.runtime_dir.as_deref()),
+            hook: hook.clone(),
+        }),
+        _ => ExecHookParse::Usage,
     }
 }
 

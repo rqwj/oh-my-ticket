@@ -264,6 +264,26 @@ pub fn agent_seq(runtime_dir: &Path, home_id: &str) -> Result<u64, String> {
     )
 }
 
+/// KTD11：更新 exec 的 harness 会话引用（TUI 内 `/clear`、`/resume` 切换
+/// 会话时由 `omt exec-hook session-start` 调用；R13/R22 恢复使用最新值）。
+/// 只写目标 exec 本身，不镜像 last_session_id（那是终态归档字段）。
+pub fn set_harness_session_ref(
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+    session_ref: &str,
+) -> Result<bool, String> {
+    if session_ref.trim().is_empty() {
+        return Err("session ref 不能为空".into());
+    }
+    update_exec(runtime_dir, home_id, agent_id, exec_id, |exec| {
+        if exec.exec_id == exec_id {
+            exec.harness_session_ref = Some(session_ref.to_string());
+        }
+    })
+}
+
 /// 在某 home 内按 exec id 找 (agent, exec)。
 pub fn find_exec_in_home(
     runtime_dir: &Path,

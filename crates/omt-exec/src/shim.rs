@@ -298,6 +298,43 @@ fn run_inner(
         return Err("spec 与命令行参数不一致".into());
     }
     let plan = omt_harness::harness::resolve_launch(runtime_dir, &spec.harness)?;
+    // §41：launcher 的 SIGTERM（身份落档失败）可能在这里之前就到了——不做
+    // MCP 注入、不拉起 harness
+    if opts.stop.load(Ordering::SeqCst) {
+        finish_stopped_before_spawn(runtime_dir, home_id, agent_id, exec_id);
+        return Ok(());
+    }
+    let cwd = crate::executor::workspace_root_of(&spec.home_path);
+
+    // KTD4：交互式 spec 走 PTY 宿主（KTD1–KTD3），不经管道执行内核；没有
+    // run 可认领，也不落 prompt 文件——argv 由 run_interactive 自行组装
+    //（KTD11：注入的附加参数要追加进 argv，故先 prepare 再 compose）
+    if let crate::spec::LaunchMode::Interactive { cols, rows } = spec.mode {
+        let mcp = crate::mcp_injection::prepare_with_role(
+            &spec.omt_path,
+            runtime_dir,
+            &cwd,
+            &spec.harness,
+            exec_id,
+            false,
+            spec.role == crate::agents::ExecRole::Master,
+        )?;
+        return run_interactive(
+            runtime_dir,
+            home_id,
+            agent_id,
+            exec_id,
+            &spec,
+            &plan,
+            mcp,
+            cwd,
+            cols,
+            rows,
+            keepalive,
+            opts,
+        );
+    }
+
     let prompt_file =
         omt_harness::harness::prompt_file_path(&agent_dir, exec_id, plan.prompt_channel);
     let args = omt_harness::harness::compose_launch_args(
@@ -309,13 +346,6 @@ fn run_inner(
         spec.resume_session.as_deref(),
     );
     let env_additions = plan.sanitized_env();
-    // §41：launcher 的 SIGTERM（身份落档失败）可能在这里之前就到了——不做
-    // MCP 注入、不拉起 harness
-    if opts.stop.load(Ordering::SeqCst) {
-        finish_stopped_before_spawn(runtime_dir, home_id, agent_id, exec_id);
-        return Ok(());
-    }
-    let cwd = crate::executor::workspace_root_of(&spec.home_path);
     let mcp = crate::mcp_injection::prepare(
         &spec.omt_path,
         runtime_dir,
@@ -324,28 +354,6 @@ fn run_inner(
         exec_id,
         false,
     )?;
-
-    // KTD4：交互式 spec 走 PTY 宿主（KTD1–KTD3），不经管道执行内核；没有
-    // run 可认领，也不落 prompt 文件（主 agent 上下文由 harness 参数注入，
-    // KTD21 在 U7 落地）
-    if let crate::spec::LaunchMode::Interactive { cols, rows } = spec.mode {
-        return run_interactive(
-            runtime_dir,
-            home_id,
-            agent_id,
-            exec_id,
-            &spec,
-            &plan,
-            args,
-            env_additions,
-            mcp,
-            cwd,
-            cols,
-            rows,
-            keepalive,
-            opts,
-        );
-    }
     if let Some(path) = &prompt_file {
         if let Err(e) = std::fs::write(path, &spec.prompt) {
             let _ = crate::mcp_injection::release(runtime_dir, &mcp);
@@ -456,8 +464,6 @@ fn run_interactive(
     exec_id: &str,
     spec: &LaunchSpec,
     plan: &omt_harness::harness::LaunchPlan,
-    args: Vec<String>,
-    env_additions: std::collections::BTreeMap<String, String>,
     mcp: crate::mcp_injection::McpInjection,
     cwd: PathBuf,
     cols: u16,
@@ -466,6 +472,30 @@ fn run_interactive(
     opts: &ShimOptions<'_>,
 ) -> Result<(), String> {
     use std::collections::BTreeMap;
+
+    // KTD11/KTD21：交互 argv——不带无人值守/headless/json flag；恢复用
+    // spec.resume_session（U10 的恢复流程传最新 harnessSessionRef），全新
+    // 启动且 harness 支持时预分配会话 ID；主 agent 上下文按 KTD21 注入。
+    let prealloc = if spec.resume_session.is_none()
+        && !plan.session_prealloc_args.is_empty()
+        && spec.role == crate::agents::ExecRole::Master
+    {
+        Some(omt_harness::harness::new_session_uuid())
+    } else {
+        None
+    };
+    let system_prompt = (!plan.system_prompt_args.is_empty()
+        && spec.role == crate::agents::ExecRole::Master)
+        .then(|| omt_harness::harness::master_context_prompt(&cwd, home_id));
+    let args = omt_harness::harness::compose_interactive_args(
+        plan,
+        spec.model.as_deref(),
+        spec.resume_session.as_deref(),
+        prealloc.as_deref(),
+        mcp.spawn_args(),
+        system_prompt.as_deref(),
+    );
+    let env_additions = plan.sanitized_env();
 
     // jsonl 事件日志（与管道路径同构；argv 脱敏）
     let events_log = layout::exec_file(
@@ -498,13 +528,15 @@ fn run_interactive(
     }
 
     // KTD10：环境现场组装——TERM/COLORTERM/LANG 兜底、执行面注入键、MCP
-    // 注入条目；不伪装 TERM_PROGRAM。值不进 spec/记录/日志。
+    // 注入条目、descriptor 的交互 env（KTD11：claude 的 NO_FLICKER）；不伪
+    // 装 TERM_PROGRAM。值不进 spec/记录/日志。
     let mut env: BTreeMap<String, String> = env_additions;
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     if !env.contains_key("LANG") {
         env.insert("LANG".into(), "en_US.UTF-8".into());
     }
+    env.extend(plan.interactive_env.clone());
     env.insert("OMT_RUNTIME_DIR".into(), runtime_dir.display().to_string());
     // Q-12：交互式 exec 同样带嵌套标记（master 的独立身份在 U11 落地）
     env.insert("OMT_EXEC_ID".into(), exec_id.to_string());

@@ -145,6 +145,17 @@ pub enum McpInjection {
         launcher_id: String,
         spec: ProjectSpec,
     },
+    /// KTD11：附加参数注入（claude）。per-exec 写出 mcp-config 与 settings
+    /// 两个 0600 文件，argv 以 `spawn_args` 追加（`--mcp-config <f>` /
+    /// `--settings <f>`）；release 与启动 sweep 删除文件。server 名用
+    /// `omt-exec`，避开用户自己配置的 `omt`；不用 `--strict-mcp-config`，
+    /// 保留用户自己的 MCP。
+    AdditionalArgs {
+        exec_id: String,
+        spawn_args: Vec<String>,
+        config_path: PathBuf,
+        settings_path: PathBuf,
+    },
 }
 
 impl McpInjection {
@@ -155,6 +166,89 @@ impl McpInjection {
             _ => None,
         }
     }
+
+    /// KTD11：交互模式追加到 harness argv 的参数（AdditionalArgs 专用，
+    /// 其余形态为空）。
+    pub fn spawn_args(&self) -> &[String] {
+        match self {
+            McpInjection::AdditionalArgs { spawn_args, .. } => spawn_args,
+            _ => &[],
+        }
+    }
+}
+
+/// KTD11：claude 的 per-exec 注入目录 `<rt>/harness/claude-mcp/`。
+fn claude_mcp_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("harness").join("claude-mcp")
+}
+
+/// claude 注入：mcp-config（server `omt-exec`，actor 按角色）+ settings
+/// （SessionStart hook 上报会话 ID，KTD11）。两个文件 0600，随 release /
+/// 启动 sweep 删除。
+fn prepare_claude(
+    omt_path: &Path,
+    runtime_dir: &Path,
+    exec_id: &str,
+    master: bool,
+) -> Result<McpInjection, String> {
+    let dir = claude_mcp_dir(runtime_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create claude-mcp dir: {e}"))?;
+    let config_path = dir.join(format!("{exec_id}.mcp.json"));
+    let settings_path = dir.join(format!("{exec_id}.settings.json"));
+    // actor：master 角色（KTD6）用 `master:<execId>`；接管/worker 用
+    // `exec:<execId>`（照常被嵌套闸门约束）
+    let actor = if master {
+        format!("master:{exec_id}")
+    } else {
+        format!("exec:{exec_id}")
+    };
+    let config = serde_json::json!({
+        "mcpServers": {
+            "omt-exec": {
+                "command": omt_path.display().to_string(),
+                "args": ["--actor", actor, "mcp"],
+            }
+        }
+    });
+    let settings = serde_json::json!({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{} exec-hook session-start", omt_path.display()),
+                }]
+            }]
+        }
+    });
+    write_private_json(&config_path, &config)?;
+    write_private_json(&settings_path, &settings)?;
+    let spawn_args = vec![
+        "--mcp-config".to_string(),
+        config_path.display().to_string(),
+        "--settings".to_string(),
+        settings_path.display().to_string(),
+    ];
+    Ok(McpInjection::AdditionalArgs {
+        exec_id: exec_id.to_string(),
+        spawn_args,
+        config_path,
+        settings_path,
+    })
+}
+
+fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// 进程内串行化项目级注入（omp/pi）的 prepare/release/refcount
@@ -589,6 +683,28 @@ pub fn prepare(
     exec_id: &str,
     persistent: bool,
 ) -> Result<McpInjection, String> {
+    prepare_with_role(
+        omt_path,
+        runtime_dir,
+        workspace_root,
+        provider_id,
+        exec_id,
+        persistent,
+        false,
+    )
+}
+
+/// KTD6/KTD11：带角色的注入入口——claude 的 MCP actor 由此决定（master 用
+/// `master:<execId>`，其余 `exec:<execId>`）；omp/pi/opencode 无差。
+pub fn prepare_with_role(
+    omt_path: &Path,
+    runtime_dir: &Path,
+    workspace_root: &Path,
+    provider_id: &str,
+    exec_id: &str,
+    persistent: bool,
+    master: bool,
+) -> Result<McpInjection, String> {
     if !omt_path.is_file() {
         return Err(format!(
             "omt CLI sidecar 缺失：{}（无法建立 MCP 桥，拒绝派发）",
@@ -596,6 +712,7 @@ pub fn prepare(
         ));
     }
     match provider_id {
+        "claude" => prepare_claude(omt_path, runtime_dir, exec_id, master),
         "opencode" => {
             let value = serde_json::json!({
                 "mcp": {
@@ -653,6 +770,15 @@ pub fn release(runtime_dir: &Path, injection: &McpInjection) -> Result<(), Strin
             }
             release_project(runtime_dir, workspace_root, *spec)
         }
+        McpInjection::AdditionalArgs {
+            config_path,
+            settings_path,
+            ..
+        } => {
+            let _ = std::fs::remove_file(config_path);
+            let _ = std::fs::remove_file(settings_path);
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -675,7 +801,37 @@ pub fn sweep_crash_residue(
     for spec in [OMP_SPEC, PI_SPEC] {
         swept_total += sweep_spec_crash_residue(runtime_dir, spec, is_exec_live)?;
     }
+    swept_total += sweep_claude_residue(runtime_dir, is_exec_live)?;
     Ok(swept_total)
+}
+
+/// KTD11：claude 注入残留——shim 崩溃后 `<execId>.mcp.json` / `.settings.json`
+/// 遗留在 `harness/claude-mcp/`。exec 仍在运行的一律保留（P-9 同款判定）。
+fn sweep_claude_residue(
+    runtime_dir: &Path,
+    is_exec_live: &dyn Fn(&str) -> bool,
+) -> Result<usize, String> {
+    let dir = claude_mcp_dir(runtime_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(exec_id) = name
+            .strip_suffix(".mcp.json")
+            .or_else(|| name.strip_suffix(".settings.json"))
+        else {
+            continue;
+        };
+        if is_exec_live(exec_id) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            swept += 1;
+        }
+    }
+    Ok(swept)
 }
 
 fn sweep_spec_crash_residue(
@@ -752,6 +908,159 @@ fn sweep_spec_crash_residue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KTD11：claude 注入——mcp-config 与 settings 均 0600；server 名
+    /// `omt-exec`；actor 随角色（master / worker）；spawn_args 追加
+    /// `--mcp-config` / `--settings`；release 删除两文件。
+    #[test]
+    fn claude_injection_writes_private_configs_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let fake_omt = tmp.path().join("omt");
+        std::fs::write(&fake_omt, "#!/bin/sh\n").unwrap();
+
+        let master = prepare_with_role(
+            &fake_omt,
+            runtime,
+            Path::new("/ws"),
+            "claude",
+            "exec-cl",
+            false,
+            true,
+        )
+        .unwrap();
+        let McpInjection::AdditionalArgs {
+            ref config_path,
+            ref settings_path,
+            ref spawn_args,
+            ..
+        } = master
+        else {
+            panic!("claude 应是 AdditionalArgs 注入：{master:?}")
+        };
+        use std::os::unix::fs::PermissionsExt;
+        for path in [config_path, settings_path] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{} 应为 0600", path.display());
+        }
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        let server = &config["mcpServers"]["omt-exec"];
+        assert!(server["command"].as_str().unwrap().ends_with("/omt"));
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["--actor", "master:exec-cl", "mcp"]),
+            "server 名 omt-exec，actor=master:<execId>"
+        );
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap()).unwrap();
+        let hook_command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            hook_command.contains("exec-hook session-start"),
+            "{hook_command}"
+        );
+        // argv 追加参数（shim 的 compose_interactive_args 消费）
+        assert_eq!(
+            spawn_args,
+            &vec![
+                "--mcp-config".to_string(),
+                config_path.display().to_string(),
+                "--settings".to_string(),
+                settings_path.display().to_string(),
+            ]
+        );
+        // env_entry 为空（附加参数形态不注入 env）
+        assert!(master.env_entry().is_none());
+
+        // worker 角色的 actor
+        let worker = prepare_with_role(
+            &fake_omt,
+            runtime,
+            Path::new("/ws"),
+            "claude",
+            "exec-cl2",
+            false,
+            false,
+        )
+        .unwrap();
+        let McpInjection::AdditionalArgs {
+            config_path: worker_config,
+            ..
+        } = &worker
+        else {
+            panic!()
+        };
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(worker_config).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["omt-exec"]["args"],
+            serde_json::json!(["--actor", "exec:exec-cl2", "mcp"])
+        );
+
+        // release 删除
+        release(runtime, &master).unwrap();
+        assert!(!config_path.exists() && !settings_path.exists());
+        release(runtime, &worker).unwrap();
+    }
+
+    /// KTD11：shim 崩溃残留——sweep 删除已死 exec 的文件、保留存活 exec 的。
+    #[test]
+    fn claude_sweep_keeps_live_exec_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let fake_omt = tmp.path().join("omt");
+        std::fs::write(&fake_omt, "#!/bin/sh\n").unwrap();
+        let live = prepare_with_role(
+            &fake_omt,
+            runtime,
+            Path::new("/ws"),
+            "claude",
+            "exec-live",
+            false,
+            true,
+        )
+        .unwrap();
+        let dead = prepare_with_role(
+            &fake_omt,
+            runtime,
+            Path::new("/ws"),
+            "claude",
+            "exec-dead",
+            false,
+            true,
+        )
+        .unwrap();
+        // 模拟 shim 崩溃：直接丢弃注入句柄（不 release）
+        let McpInjection::AdditionalArgs {
+            config_path: dead_cfg,
+            settings_path: dead_settings,
+            ..
+        } = &dead
+        else {
+            panic!()
+        };
+        let McpInjection::AdditionalArgs {
+            config_path: live_cfg,
+            settings_path: live_settings,
+            ..
+        } = &live
+        else {
+            panic!()
+        };
+
+        let swept = sweep_crash_residue(runtime, &|exec| exec == "exec-live").unwrap();
+        assert!(swept >= 2, "死 exec 的两个文件都应清：{swept}");
+        assert!(!dead_cfg.exists() && !dead_settings.exists());
+        assert!(
+            live_cfg.exists() && live_settings.exists(),
+            "存活 exec 的文件保留"
+        );
+        // 收尾
+        release(runtime, &live).unwrap();
+    }
 
     struct Rig {
         _dir: tempfile::TempDir,

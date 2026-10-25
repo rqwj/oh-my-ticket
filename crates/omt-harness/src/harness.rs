@@ -192,6 +192,16 @@ pub struct HarnessDescriptor {
     /// pi 里怎么调 omt 工具、3 轮挖 homeId，158s 里 2/3 耗在发现上）。
     /// 拼进 DISPATCH_PROMPT 尾部，按各 harness 实测调用形态书写。
     pub tool_hint: &'static str,
+    /// KTD11：会话 ID 预分配参数（值接一个 UUID；空 = 不支持——交互式主
+    /// agent 靠它把 exec 与 harness 会话的对应关系在启动前钉死）。实测：
+    /// claude `--session-id`（2.1.310）。
+    pub session_prealloc_args: &'static [&'static str],
+    /// KTD21：主 agent 上下文注入 flag（值接一段补充系统提示；空 = 不支持，
+    /// U15 为其余 harness 找等价方式）。实测：claude `--append-system-prompt`。
+    pub system_prompt_args: &'static [&'static str],
+    /// KTD11/R15：交互（TUI）模式的额外 env（值非敏感——静态字面量，可进
+    /// descriptor）。claude：DOM 渲染器 + NO_FLICKER（spike 实测闪烁最少）。
+    pub interactive_env: &'static [(&'static str, &'static str)],
 }
 
 /// dispatch prompt 的传递渠道（provider 适配差异，注册表静态声明）。
@@ -219,6 +229,9 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         json_args: &["--format", "json"],
         resume_args: &["-s"],
         tool_hint: "MCP tools appear as `omt_run__claim`-style tools in your toolset — call them directly as tools.",
+        session_prealloc_args: &[],
+        system_prompt_args: &[],
+        interactive_env: &[],
     },
     HarnessDescriptor {
         id: "omp",
@@ -237,6 +250,9 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         json_args: &["--mode", "json"],
         resume_args: &["--resume"],
         tool_hint: "MCP tools are callable via the codemode tool, e.g. `await tools.mcp__omt__run__claim({homeId, runId})`; use run__list / run__get to inspect, mcp__omt__ prefixed names for all omt tools.",
+        session_prealloc_args: &[],
+        system_prompt_args: &[],
+        interactive_env: &[],
     },
     HarnessDescriptor {
         id: "pi",
@@ -259,6 +275,32 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         // F-EXPOSE：注入的 omt server 带 exposure:direct（pi ≥1.0）——工具
         // 已像内置工具一样声明给模型，直接调用即可
         tool_hint: "The omt tools (run__claim, run__report, ...) are declared directly in your toolset (named mcp__omt__run__claim etc.) — call them directly as tools.",
+        session_prealloc_args: &[],
+        system_prompt_args: &[],
+        interactive_env: &[],
+    },
+    HarnessDescriptor {
+        id: "claude",
+        label: "Claude Code",
+        binary_name: "claude",
+        probe_args: &["--version"],
+        // U14 落地 headless 子 agent 时以真机验证回填；交互式（U7）不消费
+        unattended_flag: &["--dangerously-skip-permissions"],
+        prompt_channel: PromptChannel::Argv,
+        argv_prefix: &[],
+        headless_flags: &["-p"],
+        login_args: &[],
+        model_args: &["--model"],
+        // claude 的模型列表经 `claude model list`（3.x）——U14 接入子 agent 时
+        // 真机核对；空 = 暂不列模型
+        model_list_args: &[],
+        json_args: &["--output-format", "stream-json", "--verbose"],
+        resume_args: &["--resume"],
+        // F-PROMPT 同源：MCP 工具以 omt-exec server 名直声明
+        tool_hint: "The omt tools (exec__start, run__claim, ...) are declared by the omt-exec MCP server — call them directly as tools.",
+        session_prealloc_args: &["--session-id"],
+        system_prompt_args: &["--append-system-prompt"],
+        interactive_env: &[("CLAUDE_CODE_NO_FLICKER", "1")],
     },
 ];
 
@@ -296,7 +338,14 @@ pub struct HarnessUserConfig {
 /// 保留键：用户设了会破坏探测/MCP 连接（§3.1 spawn env 合并规则——进程 env →
 /// augmented PATH → 用户 env → 强制 OMT_RUNTIME_DIR / OMT_EXEC_ID，用户值绝不
 /// 覆盖这些）。`OMT_EXEC_ID` 是 Q-12 的嵌套派发标记，由执行面注入。
-const RESERVED_ENV_KEYS: &[&str] = &["OMT_RUNTIME_DIR", "OMT_HOME", "PATH", "OMT_EXEC_ID"];
+const RESERVED_ENV_KEYS: &[&str] = &[
+    "OMT_RUNTIME_DIR",
+    "OMT_HOME",
+    "PATH",
+    "OMT_EXEC_ID",
+    // KTD6：主 agent 的独立身份（U11 注入；先占住保留键，用户配置不得覆盖）
+    "OMT_MASTER_EXEC",
+];
 
 pub fn validate_env(env: &BTreeMap<String, String>) -> Result<(), String> {
     for key in env.keys() {
@@ -415,6 +464,12 @@ pub struct LaunchPlan {
     pub json_args: Vec<String>,
     /// 续跑 flag（descriptor 静态值；空 = 不支持）
     pub resume_args: Vec<String>,
+    /// 会话 ID 预分配 flag（KTD11；空 = 不支持）
+    pub session_prealloc_args: Vec<String>,
+    /// 主 agent 上下文注入 flag（KTD21；空 = 不支持）
+    pub system_prompt_args: Vec<String>,
+    /// 交互（TUI）模式的额外 env（KTD11/R15；静态字面量，非 secrets）
+    pub interactive_env: std::collections::BTreeMap<String, String>,
 }
 
 impl LaunchPlan {
@@ -480,6 +535,21 @@ pub fn resolve_launch(runtime_dir: &Path, provider_id: &str) -> Result<LaunchPla
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        session_prealloc_args: descriptor
+            .session_prealloc_args
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        system_prompt_args: descriptor
+            .system_prompt_args
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        interactive_env: descriptor
+            .interactive_env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
     })
 }
 
@@ -541,6 +611,88 @@ pub fn compose_launch_args(
         _ => args.push(prompt.to_string()),
     }
     args
+}
+
+/// KTD4/R26：交互（TUI）模式的 argv——不带 headless/json flag、不带
+/// prompt（主 agent 上下文经 `system_prompt_args` 注入，KTD21）、不带无人
+/// 值守参数（harness 自身的交互审批模式）。注入的附加参数（claude 的
+/// `--mcp-config` / `--settings`）由调用方经 `injection_args` 传入。
+pub fn compose_interactive_args(
+    plan: &LaunchPlan,
+    model: Option<&str>,
+    resume_session: Option<&str>,
+    prealloc_session: Option<&str>,
+    injection_args: &[String],
+    system_prompt: Option<&str>,
+) -> Vec<String> {
+    let mut args = plan.argv_prefix.clone();
+    args.extend(plan.extra_args.iter().cloned());
+    if let Some(model) = model {
+        args.extend(plan.model_args.iter().map(|s| (*s).to_string()));
+        args.push(model.to_string());
+    }
+    // KTD11：恢复用 `--resume <最新会话引用>`，且不再带预分配参数
+    if let Some(session) = resume_session {
+        args.extend(plan.resume_args.iter().map(|s| (*s).to_string()));
+        args.push(session.to_string());
+    } else if let Some(prealloc) = prealloc_session {
+        args.extend(plan.session_prealloc_args.iter().map(|s| (*s).to_string()));
+        args.push(prealloc.to_string());
+    }
+    args.extend(injection_args.iter().cloned());
+    if let Some(context) = system_prompt {
+        args.extend(plan.system_prompt_args.iter().map(|s| (*s).to_string()));
+        args.push(context.to_string());
+    }
+    args
+}
+
+/// KTD21：TUI 主 agent 不会收到 prompt.md，单独告诉它所在的工作区与派发
+/// 约定。不含它自己的 agentId（父子关联由服务端写入，KTD8），不含任何
+/// 环境变量值（secrets 纪律）。
+pub fn master_context_prompt(workspace_root: &Path, home_id: &str) -> String {
+    format!(
+        "You are running inside an OMT workspace.\n\
+Workspace root: {root}\n\
+homeId: \"{home_id}\" — pass it as the homeId argument to every omt tool call.\n\
+Tickets are referenced by ID (e.g. TICKET-0084). To dispatch a ticket to a sub-agent, \
+call the omt tool exec__start with homeId and the ticket's nodeId.\n\
+If exec__start is rejected with POLICY_DENIED, terminal master dispatch is disabled — \
+tell the user to enable it in the desktop app under Settings → 派发策略 (terminal master dispatch).\n",
+        root = workspace_root.display(),
+    )
+}
+
+/// KTD11：预分配会话 ID（UUID v4）。claude 的 `--session-id` 要求 UUID 形态。
+pub fn new_session_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut bytes);
+        }
+    }
+    if bytes == [0u8; 16] {
+        // /dev/urandom 不可用（极端）：时间 + pid + 计数兜底，仍保持 UUID 形态
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..].copy_from_slice(&(std::process::id() as u128).to_le_bytes()[..8]);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 /// 弹窗「详情」预览投影：program/args（用户 extra_args）/env 只回键名/
@@ -828,6 +980,140 @@ pub fn models_value(runtime_dir: &Path, harness: &str) -> Result<serde_json::Val
 mod tests {
     use super::*;
 
+    /// KTD11：claude 进入注册表，会话预分配 / 系统提示注入 / 交互 env 就位。
+    #[test]
+    fn claude_descriptor_registered_with_ktd11_fields() {
+        let d = descriptor_of("claude").expect("claude 应在 REGISTRY");
+        assert_eq!(d.binary_name, "claude");
+        assert_eq!(d.resume_args, &["--resume"]);
+        assert_eq!(d.session_prealloc_args, &["--session-id"]);
+        assert_eq!(d.system_prompt_args, &["--append-system-prompt"]);
+        assert!(d.interactive_env.contains(&("CLAUDE_CODE_NO_FLICKER", "1")));
+        // 交互模式不消费 headless/json flag，但 descriptor 如实声明（U14 用）
+        assert!(d.headless_flags.contains(&"-p"));
+    }
+
+    /// KTD4/R26/KTD11：交互 argv——全新启动带预分配会话；恢复带 --resume 且
+    /// 不带 --session-id；注入参数追加；系统提示在尾部；无 headless/json。
+    #[test]
+    fn compose_interactive_args_full_and_resume_shapes() {
+        let plan = resolve_launch_shape_of("claude");
+        let injection = vec![
+            "--mcp-config".to_string(),
+            "/rt/harness/claude-mcp/e.mcp.json".to_string(),
+            "--settings".to_string(),
+            "/rt/harness/claude-mcp/e.settings.json".to_string(),
+        ];
+        let context = master_context_prompt(Path::new("/ws"), "h_abc");
+        let full = compose_interactive_args(
+            &plan,
+            Some("sonnet"),
+            None,
+            Some("11111111-2222-4333-8444-555555555555"),
+            &injection,
+            Some(&context),
+        );
+        assert!(!full.contains(&"-p".to_string()), "交互不带 -p：{full:?}");
+        assert!(
+            !full.iter().any(|a| a.contains("stream-json")),
+            "交互不带 stream-json：{full:?}"
+        );
+        let flag = |name: &str| full.iter().position(|a| a == name).unwrap();
+        let session_id = flag("--session-id");
+        assert_eq!(full[session_id + 1], "11111111-2222-4333-8444-555555555555");
+        let mcp = flag("--mcp-config");
+        assert!(full[mcp + 1].ends_with("e.mcp.json"));
+        assert!(full.contains(&"--settings".to_string()));
+        let ctx = flag("--append-system-prompt");
+        assert!(full[ctx + 1].contains("exec__start"));
+
+        // 恢复形态：--resume <id>，无 --session-id
+        let resumed = compose_interactive_args(
+            &plan,
+            None,
+            Some("ses-latest"),
+            None,
+            &injection,
+            Some(&context),
+        );
+        assert!(resumed.contains(&"--resume".to_string()));
+        let resume_at = resumed.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(resumed[resume_at + 1], "ses-latest");
+        assert!(!resumed.contains(&"--session-id".to_string()));
+        // mcp-config / settings 重新带上（claude 的 --resume 不会继承它们）
+        assert!(resumed.contains(&"--mcp-config".to_string()));
+        assert!(resumed.contains(&"--settings".to_string()));
+    }
+
+    /// KTD21：主 agent 上下文——工作区路径 / homeId / exec__start 约定 /
+    /// POLICY_DENIED 指引；不含 agentId，不含环境变量值。
+    #[test]
+    fn master_context_prompt_contents() {
+        let context = master_context_prompt(Path::new("/Users/x/work/ws"), "h_1a2b");
+        assert!(context.contains("/Users/x/work/ws"));
+        assert!(context.contains("h_1a2b"));
+        assert!(context.contains("exec__start"));
+        assert!(context.contains("POLICY_DENIED"));
+        assert!(context.contains("TICKET-"), "引用格式示例");
+        assert!(!context.contains("agent-"), "不含 agentId：{context}");
+    }
+
+    /// KTD11：预分配会话 ID 是 UUID v4 形态且互不相同。
+    #[test]
+    fn session_uuid_is_v4_shaped_and_unique() {
+        let first = new_session_uuid();
+        let second = new_session_uuid();
+        assert_ne!(first, second);
+        let parts: Vec<&str> = first.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12],
+            "{first}"
+        );
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+        assert!(parts[2].starts_with('4'), "version 4：{first}");
+        assert!(
+            parts[3].starts_with('8')
+                || parts[3].starts_with('9')
+                || parts[3].starts_with('a')
+                || parts[3].starts_with('b'),
+            "variant：{first}"
+        );
+    }
+
+    /// 测试形状器：绕过用户配置（resolve_launch 要求已启用配置）直接从
+    /// descriptor 构造 LaunchPlan 的字段面。
+    fn resolve_launch_shape_of(id: &str) -> LaunchPlan {
+        let d = descriptor_of(id).expect("descriptor");
+        LaunchPlan {
+            program: PathBuf::from("/usr/local/bin/omt-fake"),
+            extra_args: vec![],
+            unattended_flag: d.unattended_flag.iter().map(|s| (*s).to_string()).collect(),
+            env: Default::default(),
+            prompt_channel: d.prompt_channel,
+            argv_prefix: d.argv_prefix.iter().map(|s| (*s).to_string()).collect(),
+            headless_flags: d.headless_flags.iter().map(|s| (*s).to_string()).collect(),
+            model_args: d.model_args.iter().map(|s| (*s).to_string()).collect(),
+            json_args: d.json_args.iter().map(|s| (*s).to_string()).collect(),
+            resume_args: d.resume_args.iter().map(|s| (*s).to_string()).collect(),
+            session_prealloc_args: d
+                .session_prealloc_args
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            system_prompt_args: d
+                .system_prompt_args
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            interactive_env: d
+                .interactive_env
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
     /// F-BENCH-25：三家并行——顺序执行 ≥ 3×600ms，并行 ≈ 600ms。纯线程
     /// sleep（无进程 spawn），不受 exec 评估停顿影响
     #[test]
@@ -1110,6 +1396,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec![],
             resume_args: vec![],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         // SpawnRequest doc 契约：用户 extra_args 在前、desktop 注入 flag 在后
         //（覆盖用户同名 flag）、prompt 收尾
@@ -1196,6 +1485,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec![],
             resume_args: vec![],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         assert_eq!(
             compose_launch_args(&plan, true, "PROMPT", None, Some("k3"), None),
@@ -1218,6 +1510,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec!["--mode".to_string(), "json".to_string()],
             resume_args: vec!["--session".to_string()],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         assert_eq!(
             compose_launch_args(&plan, true, "LONG PROMPT", None, None, None),
@@ -1289,6 +1584,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec![],
             resume_args: vec![],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         let long_prompt = "You are executing tickets…\nrule 1\nrule 2";
         let args = compose_launch_args(
@@ -1388,6 +1686,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec![],
             resume_args: vec![],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         let filtered = plan.sanitized_env();
         assert_eq!(filtered.len(), 1, "{filtered:?}");
@@ -1410,6 +1711,9 @@ mod tests {
             model_args: vec!["--model".to_string()],
             json_args: vec![],
             resume_args: vec![],
+            session_prealloc_args: vec![],
+            system_prompt_args: vec![],
+            interactive_env: Default::default(),
         };
         let value = launch_preview_value(&plan);
         let keys: Vec<&str> = value["envKeys"]
