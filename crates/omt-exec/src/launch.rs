@@ -260,6 +260,85 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     })
 }
 
+/// U10 / R13 / AE5：恢复会话——旧 exec 的 shim 仍存活时先停掉（等待
+/// finalize，任何时刻不出现两个活着的 exec），再以 interactive/master 在
+/// **同一个 agent** 上追加一个 exec，resume 用最新的会话引用
+/// （harnessSessionRef 优先，回落 last_session_id）。
+#[allow(clippy::too_many_arguments)]
+pub fn resume_terminal(
+    rpc: DaemonRpc<'_>,
+    runtime_dir: &Path,
+    omt_bin: &Path,
+    home_id: &str,
+    home_path: &Path,
+    agent_id: &str,
+    exec_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<ExecStartOutcome, String> {
+    let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+        .ok_or_else(|| format!("agent {agent_id} 不存在（可能已被清理）"))?;
+    let exec = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == exec_id)
+        .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+    let session_ref = exec
+        .harness_session_ref
+        .clone()
+        .or_else(|| agent.last_session_id.clone());
+    // shim 仍存活 → 先停止并等 finalize（快路径：已终态直接跳过）
+    if crate::control::shim_alive(exec) {
+        let _ = crate::control::stop_exec_signaled(runtime_dir, exec_id)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+                .ok_or_else(|| format!("agent {agent_id} 不存在"))?;
+            // finalize 判定 = 记录进入终态（shim 收尾先落终态再退出；「不出现
+            // 两个活着的 exec」以记录口径成立——进程级的重叠是停止路径固有
+            // 的收尾窗口）
+            let settled = matches!(
+                agent.status,
+                agents::AgentRecordStatus::Exited
+                    | agents::AgentRecordStatus::Failed
+                    | agents::AgentRecordStatus::Killed
+            );
+            if settled {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("旧 exec {exec_id} 未在 30s 内停止，恢复中止"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    start(
+        rpc,
+        &LaunchRequest {
+            runtime_dir,
+            omt_bin,
+            home_id,
+            home_path,
+            target: crate::executor::LaunchTarget::Workspace,
+            origin: crate::policy::LaunchOrigin::Desktop,
+            harness: &agent.harness,
+            // R26：恢复的交互会话同样不带无人值守参数
+            unattended: false,
+            model: None,
+            resume_session: session_ref.as_deref(),
+            target_agent_id: Some(agent_id),
+            parent_agent_id: None,
+            // KTD5：恢复沿用交互式上限（null = 不限时）
+            max_duration: None,
+            mode: crate::spec::LaunchMode::Interactive {
+                cols: cols.max(1),
+                rows: rows.max(1),
+            },
+            role: crate::agents::ExecRole::Master,
+        },
+    )
+}
+
 /// ⑧ 后半（F-EXEC-2 / §41）：记录 shim 身份。读取起始身份失败（重试一次，
 /// 覆盖 spawn 与 exec 之间的瞬时窗口）或写不进记录，都 SIGTERM 刚拉起的
 /// shim 并返回 Err，由调用方走补偿表。`update_exec` 得 Ok(false) 有两种

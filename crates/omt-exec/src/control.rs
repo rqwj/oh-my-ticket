@@ -192,8 +192,8 @@ pub fn stop_exec(runtime_dir: &Path, exec_id: &str) -> Result<(), String> {
 /// stop_exec 的内芯：Ok(true) = 已向目标的 shim 发出停止（含 ESRCH 竞态——
 /// 目标在存活检查与信号之间消失，同样算已停止）；Ok(false) = 无需发信号
 /// （未知 exec / 非活跃或非最新 / shim 已死走对账收尾——没有信号发出，
-/// 不计入 stop_all 的 signaled_count）。
-fn stop_exec_signaled(runtime_dir: &Path, exec_id: &str) -> Result<bool, String> {
+/// 不计入 stop_all 的 signaled_count）。U10 的 resume_terminal 复用。
+pub(crate) fn stop_exec_signaled(runtime_dir: &Path, exec_id: &str) -> Result<bool, String> {
     let Some(loc) = find_exec(runtime_dir, exec_id)? else {
         return Ok(false);
     };

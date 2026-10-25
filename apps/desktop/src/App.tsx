@@ -380,6 +380,7 @@ export function App() {
                     terminalSessions={state.terminalSessions}
                     onOpenTerminal={store.openTerminal}
                     onTerminalConn={store.setTerminalConn}
+                    onResumeTerminalSession={store.resumeTerminalSession}
                   />
                 </>
               )}

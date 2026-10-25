@@ -55,7 +55,10 @@ import {
   execStop,
   execStopAll,
   execTranscriptTail,
+  terminalAttach,
   terminalOpen,
+  terminalResume,
+  type TerminalChannelMessage,
   agentsDelete,
   omtCall,
   subscribeEvents,
@@ -683,6 +686,8 @@ export function useTreeStore() {
   // 派发结束（成功或失败）后补接——此前失败路径不重拉列表，被跳过的 live
   // agent 要等下一次列表重拉才接上
   const deferredAttachRef = useRef<Map<string, string>>(new Map())
+  // R13/F2：交互式 exec 自动接回（refreshAgents 定义在前——经 ref 调用）
+  const reconnectSessionsRef = useRef<((agents: AgentRecord[]) => void) | null>(null)
 
   const bumpTranscriptVersion = useCallback(() => {
     setState(s => ({ ...s, transcriptVersion: s.transcriptVersion + 1 }))
@@ -773,6 +778,8 @@ export function useTreeStore() {
           .map(a => a.id),
         ...(opts?.silent ? {} : { error: null }),
       }))
+      // R13/F2：活动的交互式 exec 自动接回（启动后的首次拉取即覆盖重启场景）
+      reconnectSessionsRef.current?.(agents)
     } catch {
       /* agents 面是补充面——拉取失败不打断主流程 */
     }
@@ -887,6 +894,96 @@ export function useTreeStore() {
     },
     [scheduleAgentsRepull],
   )
+
+  /** R13/F2：重启后自动接回——refreshAgents 见到活动的交互式 exec 且尚无
+   * 会话条目时登记「重连中」并 attach（attach 的通道只维护会话状态；面板
+   * 选中时 TerminalPane 自己的 attach 会接管同一连接）。 */
+  const reconnectTerminalSessions = useCallback(
+    (agents: AgentRecord[]) => {
+      for (const agent of agents) {
+        if (
+          agent.attachment !== 'live' ||
+          (agent.status !== 'running' && agent.status !== 'starting')
+        ) {
+          continue
+        }
+        const exec = agent.execs.find(e => e.execId === agent.lastExecId) ?? agent.execs[0]
+        if (!exec || exec.mode !== 'interactive') continue
+        setState(s => {
+          if (s.terminalSessions[exec.execId]) return s
+          return {
+            ...s,
+            terminalSessions: {
+              ...s.terminalSessions,
+              [exec.execId]: {
+                execId: exec.execId,
+                agentId: agent.id,
+                conn: 'reconnecting',
+              },
+            },
+          }
+        })
+        const channel = new Channel<TerminalChannelMessage>()
+        channel.onmessage = () => {/* 状态通道：exit/evicted 由面板的 attach
+          上报——这里只保住连接与重连语义 */}
+        void terminalAttach({
+          execId: exec.execId,
+          cols: 80,
+          rows: 24,
+          lastOffset: 0,
+          channel,
+        })
+          .then(result => {
+            setTerminalConn(
+              exec.execId,
+              result.status === 'attached'
+                ? 'attached'
+                : result.status === 'stale'
+                  ? 'unrecoverable'
+                  : 'unrecoverable',
+            )
+          })
+          .catch(() => setTerminalConn(exec.execId, 'reconnecting'))
+      }
+    },
+    [setTerminalConn],
+  )
+
+  reconnectSessionsRef.current = reconnectTerminalSessions
+
+  /** U10/R13：恢复会话（面板「恢复会话」按钮）——terminal_resume 在服务端
+   * 停旧 exec、同 agent 追加 interactive exec；成功后登记新会话并选中。 */
+  const resumeTerminalSession = useCallback(
+    async (execId: string): Promise<boolean> => {
+      try {
+        const outcome = await terminalResume({ execId, cols: 80, rows: 24 })
+        setState(s => {
+          const previous = s.terminalSessions[execId]
+          const sessions = { ...s.terminalSessions }
+          if (previous) delete sessions[execId]
+          return {
+            ...s,
+            terminalSessions: {
+              ...sessions,
+              [outcome.execId]: {
+                execId: outcome.execId,
+                agentId: outcome.agentId,
+                conn: 'starting',
+              },
+            },
+            selectedAgentId: outcome.agentId,
+          }
+        })
+        scheduleAgentsRepull()
+        return true
+      } catch (error) {
+        applyError(error)
+        return false
+      }
+    },
+    [applyError, scheduleAgentsRepull],
+  )
+
 
   // exit 事件的本地联动：更新对应 agent 的 status/attachment（乐观），
   // Failed 计入未查看 badge。
@@ -2009,6 +2106,8 @@ export function useTreeStore() {
     // ── U8：内嵌终端 ─────────────────────────────────────────────────
     openTerminal,
     setTerminalConn,
+    reconnectTerminalSessions,
+    resumeTerminalSession,
     fetchRun,
     updateNode: async (id: string, patch: Record<string, unknown>, revision?: number) => {
       const home = activeHomeRef.current

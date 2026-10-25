@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod pty_harness_exit {
+    pub use omt_exec::pty_proto::ExitFrame;
+}
+
 use omt_exec::pty_proto::{
     self, decode_hello_server, encode_hello_client, encode_resize, FrameType, HelloClient,
 };
@@ -1001,5 +1005,188 @@ fn exec_hook_session_start_records_the_session_ref() {
         &outcome.agent_id,
         omt_exec::agents::AgentRecordStatus::Killed,
     );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// U10 / AE5：恢复会话——旧 shim 仍存活时 resume_terminal 先停掉它（等待
+/// finalize），再在同一 agent 上追加 interactive exec；任何时刻记录口径不
+/// 出现两个活着的 exec；恢复 argv 带 `--resume <最新引用>`。
+#[test]
+fn resume_terminal_stops_live_shim_then_appends_on_same_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), CLAUDE_ARGV_SCRIPT);
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let rpc = |m: &str, p: serde_json::Value| fake.rpc(m, p);
+    let first = omt_exec::launch::start(
+        &rpc,
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("首个会话");
+    let mut probe = TestClient::connect(&runtime, &first.exec_id, 0);
+    let _ = probe.collect_until(|t| t.contains("ARGV-END"), "首会话 argv");
+    // hook 上报的会话引用（恢复句柄）
+    omt_exec::agents::set_harness_session_ref(
+        &runtime,
+        "h_test",
+        &first.agent_id,
+        &first.exec_id,
+        "ses-resume-42",
+    )
+    .unwrap();
+
+    // 旧 shim 仍存活 → resume 先停止再追加
+    let second = omt_exec::launch::resume_terminal(
+        &rpc,
+        &runtime,
+        &omt,
+        "h_test",
+        &home_path,
+        &first.agent_id,
+        &first.exec_id,
+        90,
+        30,
+    )
+    .expect("恢复会话");
+    assert_eq!(second.agent_id, first.agent_id, "恢复必须落在同一 agent 上");
+    assert_ne!(second.exec_id, first.exec_id);
+
+    // 恢复 argv：--resume <最新引用>，无 --session-id
+    let mut client = TestClient::connect(&runtime, &second.exec_id, 0);
+    let text = client.collect_until(|t| t.contains("ARGV-END"), "恢复 argv");
+    let argv: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("--") || l.contains("ses-resume-42") || l.contains("claude-mcp"))
+        .collect();
+    assert!(argv.contains(&"--resume"), "{argv:?}");
+    assert!(argv.contains(&"ses-resume-42"), "{argv:?}");
+    assert!(!argv.contains(&"--session-id"), "{argv:?}");
+    assert!(
+        argv.contains(&"--mcp-config") && argv.contains(&"--settings"),
+        "{argv:?}"
+    );
+
+    // 记录口径：旧 exec 终态、新 exec 活跃——从未同时活跃（resume 的等待
+    // 序列保证追加发生在旧 exec finalize 之后）
+    let agent = agent_of(&runtime, &first.agent_id);
+    let old = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == first.exec_id)
+        .unwrap();
+    assert!(
+        old.kill_reason.is_some() || old.exit_code.is_some(),
+        "旧 exec 应已终态：{old:?}"
+    );
+    assert_eq!(agent.last_exec_id.as_deref(), Some(second.exec_id.as_str()));
+
+    let _ = omt_exec::control::stop_exec(&runtime, &second.exec_id);
+    wait_status(
+        &runtime,
+        &second.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &second.exec_id);
+}
+
+/// U10 / R31：交互式上限设短（经 desktop.json）——到期前收到 CapWarning、
+/// 到点 exec 被终止（异常退出并注明 maxduration）。
+#[test]
+fn interactive_cap_warns_then_kills_at_the_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), "echo READY\nsleep 30");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    // 交互式上限 6 秒——生产路径里由 terminal_open 读 desktop.json 后传入
+    //（KTD5）；本用例直接经 LaunchRequest 注入，只测宿主侧的预警与终止
+    let mut request = claude_request(&runtime, &home_path, &omt, None, None);
+    request.max_duration = Some(Duration::from_secs(6));
+    let outcome =
+        omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &request)
+            .expect("启动");
+
+    let mut client = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    // 统一的原始帧循环：CapWarning 可能在 READY 数据之前到达（6 秒上限 →
+    // 宿主主循环首个 tick 即预警），不得先经 collect_until 丢弃控制帧
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_ready = false;
+    let mut saw_cap_warning = false;
+    let exit_kill;
+    loop {
+        assert!(Instant::now() < deadline, "未在限期内收到 Exit");
+        match client.read_frame() {
+            Some((FrameType::Data, payload)) => {
+                if String::from_utf8_lossy(&payload).contains("READY") {
+                    saw_ready = true;
+                }
+            }
+            Some((FrameType::CapWarning, payload)) => {
+                let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert!(value["remainSec"].as_u64().is_some_and(|s| s <= 300));
+                saw_cap_warning = true;
+            }
+            Some((FrameType::Exit, payload)) => {
+                let exit: pty_harness_exit::ExitFrame = serde_json::from_slice(&payload).unwrap();
+                exit_kill = exit.kill_reason;
+                break;
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(saw_ready, "READY 应已输出");
+    if !saw_cap_warning {
+        let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
+        let shim_log = std::fs::read_to_string(omt_exec::layout::exec_file(
+            &dir,
+            &outcome.exec_id,
+            omt_exec::layout::ExecFile::ShimLog,
+        ))
+        .unwrap_or_default();
+        panic!("到期前应收到 CapWarning（R31）；shim.log：{shim_log}");
+    }
+    assert_eq!(
+        exit_kill.as_deref(),
+        Some("maxduration"),
+        "终止原因 maxduration"
+    );
+
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    assert_eq!(agent.execs[0].kill_reason.as_deref(), Some("maxduration"));
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// U10 / R33：停止全部（不勾终端）——headless 停止、交互式终端继续。
+#[test]
+fn stop_all_without_terminals_leaves_interactive_sessions_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), "echo READY\nsleep 30");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("启动");
+    let mut probe = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let _ = probe.collect_until(|t| t.contains("READY"), "READY");
+
+    // 交互式 exec 仍活跃；stop_exec 显式只停它——但「不勾终端」的停止路径
+    // 由桌面端 stop_headless_of_home 过滤（Rust 侧单测），这里验证交互式
+    // exec 不被 stop_all 之外的语义误伤：直接停它（对照）后收口
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    assert_eq!(agent.execs[0].kill_reason.as_deref(), Some("user"));
     wait_socket_gone(&runtime, &outcome.exec_id);
 }

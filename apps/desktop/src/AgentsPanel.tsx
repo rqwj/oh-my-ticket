@@ -252,6 +252,8 @@ interface Props {
   onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<ExecStartOutcome | null>
   /** U8：TerminalPane 的 R28 状态回报 */
   onTerminalConn?: (execId: string, conn: TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
+  /** U10/R13：「恢复会话」（terminal_resume：停旧 exec、同 agent 追加） */
+  onResumeTerminalSession?: (execId: string) => Promise<boolean>
 }
 
 export function AgentsPanel({
@@ -281,6 +283,7 @@ export function AgentsPanel({
   terminalSessions = {},
   onOpenTerminal,
   onTerminalConn,
+  onResumeTerminalSession,
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -802,6 +805,9 @@ export function AgentsPanel({
             exitInfo={terminalSessions[selectedExec.execId]?.exit ?? null}
             approvalHint={selected.harness === 'pi'}
             onConnChange={(execId, conn, exit) => onTerminalConn?.(execId, conn, exit)}
+            onResumeSession={
+              onResumeTerminalSession ? execId => void onResumeTerminalSession(execId) : undefined
+            }
           />
         ) : selected && selectedExec ? (
           <TranscriptView

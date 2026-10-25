@@ -218,6 +218,51 @@ pub async fn terminal_resize(exec_id: String, cols: u16, rows: u16) -> Result<()
     .map_err(|err| format!("terminal resize task failed: {err}"))?
 }
 
+/// U10 / R13 / AE5：恢复会话——读 exec 记录定位 home/agent，shim 仍存活时
+/// 先停止并等 finalize，再以 interactive/master 在同一 agent 上追加 exec
+/// （resume 用最新 harnessSessionRef）。homePath 由 daemon 握手的已开 home
+/// 解析（Q-3 同款）。
+#[tauri::command(async)]
+pub async fn terminal_resume(
+    shared: State<'_, SharedSession>,
+    exec_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<omt_exec::executor::ExecStartOutcome, String> {
+    let shared = shared.inner().clone();
+    shared
+        .in_blocking_scope(move |scope| {
+            let runtime_dir = daemon::runtime_dir();
+            let loc = omt_exec::control::find_exec(&runtime_dir, &exec_id)?
+                .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+            let home_path = scope.with_session(|session| {
+                session
+                    .handshake_homes()?
+                    .as_array()
+                    .and_then(|homes| {
+                        homes
+                            .iter()
+                            .find(|h| h["homeId"].as_str() == Some(loc.home_id.as_str()))
+                            .and_then(|h| h["path"].as_str().map(str::to_string))
+                    })
+                    .ok_or_else(|| format!("home {} 不在 daemon 已开列表中", loc.home_id))
+            })?;
+            let omt_bin = daemon::omt_sidecar_path()?;
+            omt_exec::launch::resume_terminal(
+                &scope.rpc(),
+                &runtime_dir,
+                &omt_bin,
+                &loc.home_id,
+                Path::new(&home_path),
+                &loc.agent.id,
+                &exec_id,
+                cols,
+                rows,
+            )
+        })
+        .await
+}
+
 /// 主动断开（面板销毁 / 切走时不保留连接；会话继续由 detached shim 持有）。
 #[tauri::command(async)]
 pub async fn terminal_detach(exec_id: String) -> Result<(), String> {

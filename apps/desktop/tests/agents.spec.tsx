@@ -1104,3 +1104,79 @@ async function basePanelProps(): Promise<Parameters<typeof import('../src/Agents
     onOpenHarnessSettings: noop,
   } as unknown as Parameters<typeof import('../src/AgentsPanel').AgentsPanel>[0]
 }
+
+
+// ── U10：store 的终端会话生命周期（R13/F2）───────────────────────────────
+describe('U10 store：终端重连与恢复', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+    invokeMock.mockResolvedValue({})
+  })
+
+  it('refreshAgents 见到活动的交互式 exec → 登记会话并 attach（重连中 → 已连接）', async () => {
+    const interactiveAgent: AgentRecord = {
+      ...makeAgent('agent-t1', 'exec-t1', { status: 'running' }),
+      harness: 'claude',
+      execs: [{
+        ...makeAgent('agent-t1', 'exec-t1').execs[0],
+        mode: 'interactive',
+        role: 'master',
+      }],
+    }
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'agents_list') {
+        return Promise.resolve({ agents: [interactiveAgent], agentSeq: 1, parseFailed: false })
+      }
+      if (cmd === 'terminal_attach') {
+        return Promise.resolve({ status: 'attached', offset: 0 })
+      }
+      return Promise.resolve({})
+    })
+    const { result } = await setupStore()
+    await act(async () => {
+      await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+    })
+    // attach 调用带 execId（重连语义）
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('terminal_attach', expect.objectContaining({ execId: 'exec-t1' }))
+    })
+    await waitFor(() => {
+      expect(result.current.state.terminalSessions['exec-t1']?.conn).toBe('attached')
+    })
+  })
+
+  it('resumeTerminalSession：成功后登记新会话并选中；失败返回 false', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'terminal_resume') {
+        return Promise.resolve({ execId: 'exec-new', agentId: 'agent-m1', runId: null, warnings: [] })
+      }
+      return Promise.resolve({})
+    })
+    const { result } = await setupStore()
+    await act(async () => {
+      await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+    })
+    let ok = false
+    await act(async () => {
+      ok = await result.current.resumeTerminalSession('exec-old')
+    })
+    expect(ok).toBe(true)
+    expect(result.current.state.terminalSessions['exec-new']).toEqual({
+      execId: 'exec-new',
+      agentId: 'agent-m1',
+      conn: 'starting',
+    })
+    expect(result.current.state.terminalSessions['exec-old']).toBeUndefined()
+    expect(result.current.state.selectedAgentId).toBe('agent-m1')
+
+    // 失败路径
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'terminal_resume' ? Promise.reject('LAUNCH_FAILED: boom') : Promise.resolve({}),
+    )
+    let failed = true
+    await act(async () => {
+      failed = await result.current.resumeTerminalSession('exec-new')
+    })
+    expect(failed).toBe(false)
+  })
+})

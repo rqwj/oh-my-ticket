@@ -42,6 +42,8 @@ const READ_CHUNK: usize = 64 * 1024;
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// 子进程退出后 socket 的保留时长：重连客户端能拿到 Hello + 回放 + Exit。
 const EXIT_SOCKET_GRACE: Duration = Duration::from_secs(3);
+/// R31：距时长上限多久开始预警（到期前 5 分钟，一次性）。
+const CAP_WARNING_LEAD: Duration = Duration::from_secs(5 * 60);
 /// 客户端 Hello 的等待上限（UID 校验后）。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -750,12 +752,26 @@ pub fn run_host(
         });
     }
 
-    // 宿主主循环（调用线程）：停止请求 + 时长上限 + 终态收割
+    // 宿主主循环（调用线程）：停止请求 + 时长上限（R31：距上限 ≤5 分钟时
+    // 一次性 CapWarning——无客户端在场不置位，面板接上后补发）+ 终态收割
     let deadline = max_duration.map(|d| Instant::now() + d);
     let mut kill_state = KillState::default();
+    let mut cap_warned = false;
     loop {
         if let Some(outcome) = shared.outcome.lock().unwrap_or_else(poisoned).clone() {
             return Ok(outcome);
+        }
+        if let Some(deadline) = deadline {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain <= CAP_WARNING_LEAD && !cap_warned {
+                if let Some(client) = shared.client_slot.lock().unwrap_or_else(poisoned).clone() {
+                    client.push_control(encode_frame(
+                        FrameType::CapWarning,
+                        &pty_proto::encode_cap_warning(remain.as_secs()),
+                    ));
+                    cap_warned = true;
+                }
+            }
         }
         let reason = if stop.load(Ordering::SeqCst) {
             Some(KillReason::User)

@@ -177,6 +177,11 @@ pub fn encode_snapshot_end(offset: u64) -> Vec<u8> {
     to_json(&serde_json::json!({ "offset": offset }))
 }
 
+/// R31：距时长上限的预警（remainSec 秒）。
+pub fn encode_cap_warning(remain_sec: u64) -> Vec<u8> {
+    to_json(&serde_json::json!({ "remainSec": remain_sec }))
+}
+
 pub fn decode_snapshot_end(payload: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(payload)
         .ok()?
@@ -302,7 +307,7 @@ impl<'de> serde::Deserialize<'de> for ExitFrame {
             code: Option<i32>,
             #[serde(default)]
             signal: Option<i32>,
-            #[serde(default)]
+            #[serde(rename = "killReason", default)]
             kill_reason: Option<String>,
         }
         let raw = Raw::deserialize(deserializer)?;

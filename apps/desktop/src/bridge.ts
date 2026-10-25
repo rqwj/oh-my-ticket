@@ -600,6 +600,20 @@ export async function terminalDetach(execId: string): Promise<void> {
   return invoke<void>('terminal_detach', { execId })
 }
 
+/** U10/R13：恢复会话——旧 shim 仍存活时先停止（等待 finalize），再在同一
+ * agent 上以 interactive/master 追加 exec（resume 用最新 harnessSessionRef）。 */
+export async function terminalResume(input: {
+  execId: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  return invoke<ExecStartOutcome>('terminal_resume', {
+    execId: input.execId,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
 // ── U3 桌面端自有设置（exec/desktop.json，KTD5）──────────────────────────
 
 /** 读桌面端设置视图：文件缺失/损坏回落默认值（损坏带 warning，不阻塞）。 */
