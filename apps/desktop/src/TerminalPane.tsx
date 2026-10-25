@@ -17,6 +17,7 @@ import {
 } from './bridge'
 import { acquireTerminal, hideTerminal } from './terminalCache'
 import { handleTerminalKey } from './terminalKeymap'
+import { bracketedPasteBytes, payloadFromDataTransfer } from './dropPayload'
 
 import type { TerminalConn } from './types'
 
@@ -56,6 +57,10 @@ export function TerminalPane({
   const [hintShown, setHintShown] = useState(approvalHint ?? false)
   /** R31：距时长上限的预警（宿主端 CapWarning 帧） */
   const [capNotice, setCapNotice] = useState<number | null>(null)
+  /** U9/KTD16：拖放高亮——只在已连接且非快照恢复期接受投放 */
+  const [dropArmed, setDropArmed] = useState(false)
+  const statusRef = useRef(status)
+  statusRef.current = status
 
   useEffect(() => {
     setStatus(conn)
@@ -217,8 +222,30 @@ export function TerminalPane({
   }
   const ended = status === 'exited' || status === 'failed' || status === 'unrecoverable'
 
+  // U9/KTD16：拖 ticket 进终端——只在已连接时接受；写入为一次 bracketed
+  // paste 的 ID 引用（标题净化后随行），拖放本身从不提交输入
+  const dropAccepts = () => statusRef.current === 'attached' && !inSnapshotRef.current
+  const handleDrop = (event: React.DragEvent) => {
+    event.preventDefault()
+    setDropArmed(false)
+    if (!dropAccepts()) return
+    const payload = payloadFromDataTransfer(event.dataTransfer)
+    if (!payload) return
+    void terminalWrite(execId, bracketedPasteBytes(payload)).catch(() => {})
+  }
+
   return (
-    <div className="terminal-pane">
+    <div
+      className="terminal-pane"
+      onDragOver={event => {
+        if (!dropAccepts()) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+        setDropArmed(true)
+      }}
+      onDragLeave={() => setDropArmed(false)}
+      onDrop={handleDrop}
+    >
       <div className="terminal-statusbar">
         <span className={`chip terminal-status ts-${status}`}>{statusText[status]}</span>
         {exit?.code !== null && exit?.code !== undefined && (
@@ -256,7 +283,10 @@ export function TerminalPane({
         </p>
       )}
       {/* R28：已结束的会话保留最后一屏只读输出——容器不销毁，仅遮罩提示 */}
-      <div className={`terminal-host${ended ? ' readonly' : ''}`} ref={hostRef} />
+      <div
+        className={`terminal-host${ended ? ' readonly' : ''}${dropArmed ? ' drop-armed' : ''}`}
+        ref={hostRef}
+      />
       {ended && (
         <div className="terminal-ended-overlay">
           <span>会话已结束——最后一屏保留在上方</span>

@@ -11,6 +11,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import type { AgentRecord, OmtNode, SavedFilters } from './types'
+import { OMT_NODE_MIME } from './dropPayload'
 import { STATUS_COLORS } from './types'
 import { bindingViewsForNodes, nodesById, type NodeBindingView } from './store'
 import { agentDisplayName } from './agentUi'
@@ -140,6 +141,14 @@ function NodeRow({ node, depth, filters, selectedId, collapsed, views, onToggle,
       <div
         className={`tree-row${selectedId === node.id ? ' selected' : ''}`}
         style={{ paddingLeft: 6 + depth * 18 }}
+        // U9/KTD16：ticket 可拖进终端（自定义载荷 + text/plain 兜底）；
+        // 拖放从不提交输入（bracketed paste 由投放侧组装）
+        draggable={node.type === 'ticket' || node.type === 'subticket'}
+        onDragStart={event => {
+          if (node.type !== 'ticket' && node.type !== 'subticket') return
+          event.dataTransfer.setData(OMT_NODE_MIME, JSON.stringify({ id: node.id, title: node.title }))
+          event.dataTransfer.setData('text/plain', node.id)
+        }}
         onClick={() => onSelect(node.id)}
       >
         <span

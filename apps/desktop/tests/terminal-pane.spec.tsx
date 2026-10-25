@@ -302,4 +302,32 @@ describe('TerminalPane', () => {
     })
     await waitFor(() => expect(fakeA.writes).toContainEqual(bytes))
   })
+
+  it('U9：拖 ticket 投放（已连接）→ terminal_write 收到 bracketed paste；未连接不接受', async () => {
+    const { rerender } = renderPane({ conn: 'attached' })
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const pane = document.querySelector('.terminal-pane') as HTMLElement
+    const dataTransfer = {
+      getData: (type: string) =>
+        type === 'application/x-omt-node'
+          ? JSON.stringify({ id: 'TICKET-0084', title: '站内消息' })
+          : 'TICKET-0084',
+    }
+    fireEvent.drop(pane, { dataTransfer })
+    await waitFor(() =>
+      expect(writeMock).toHaveBeenCalledWith(
+        'exec-1',
+        new TextEncoder().encode('\x1b[200~TICKET-0084（站内消息）\x1b[201~'),
+      ),
+    )
+    writeMock.mockClear()
+
+    // 重连中：不接受投放（不写、无高亮）
+    rerender(
+      <TerminalPane execId="exec-1" harness="claude" conn="reconnecting" onConnChange={vi.fn()} />,
+    )
+    fireEvent.drop(pane, { dataTransfer })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(writeMock).not.toHaveBeenCalled()
+  })
 })

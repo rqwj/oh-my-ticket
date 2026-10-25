@@ -776,3 +776,8 @@ body {
 .rail-icon {
   position: relative;
 }
+/* U9/KTD16：拖放落点高亮 */
+.terminal-host.drop-armed {
+  outline: 2px dashed var(--accent, #388bfd);
+  outline-offset: -4px;
+}
