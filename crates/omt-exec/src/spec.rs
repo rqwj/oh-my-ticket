@@ -20,7 +20,10 @@ pub const SPEC_SCHEMA_VERSION: u32 = 2;
 pub enum LaunchMode {
     #[default]
     Headless,
-    Interactive { cols: u16, rows: u16 },
+    Interactive {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 impl LaunchMode {

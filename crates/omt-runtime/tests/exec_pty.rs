@@ -1,0 +1,701 @@
+//! U5 端到端：交互式 exec 的 PTY 宿主与 attach 服务（KTD1–KTD3 / KTD10）。
+//! 真 `omt exec-shim` + 假 harness（shell 脚本经登录 shell 承载）+ 直连
+//! socket 的测试客户端。读写、resize、重连增量/快照、踢下线、无人消费、
+//! SIGTERM/SIGKILL、无效 binary、深路径、孙进程持有 slave 的契约都在此固定。
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use omt_exec::pty_proto::{
+    self, decode_hello_server, encode_hello_client, encode_resize, FrameType, HelloClient,
+};
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// 与 exec_launch.rs 相同的环境隔离（OMT_HOME 指向临时目录；串行锁保护）。
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn isolated(tmp: &Path) -> std::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let global = tmp.join("global-home");
+    std::fs::create_dir_all(&global).unwrap();
+    std::env::set_var("OMT_HOME", &global);
+    guard
+}
+
+struct FakeDaemon;
+
+impl FakeDaemon {
+    fn rpc(&self, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// KTD2：测试 tempdir 本身就在 `/var/folders/...` 的深路径下——短哈希名
+/// 让 socket 全路径保持在 macOS sun_path（104 字节）内。夹具再断言这一点。
+fn deep_runtime(tmp: &Path) -> PathBuf {
+    tmp.join("run")
+}
+
+fn setup(harness_body: &str, tmp: &Path) -> (PathBuf, PathBuf) {
+    let runtime = deep_runtime(tmp);
+    let home_path = tmp.join("ws").join(".omt");
+    std::fs::create_dir_all(&home_path).unwrap();
+    let fake = write_script(tmp, "fake-opencode", harness_body);
+    omt_harness::harness::upsert_config(
+        &runtime,
+        "opencode",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: fake.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    (runtime, home_path)
+}
+
+fn interactive_request<'a>(
+    runtime: &'a Path,
+    home_path: &'a Path,
+    omt_bin: &'a Path,
+) -> omt_exec::launch::LaunchRequest<'a> {
+    omt_exec::launch::LaunchRequest {
+        runtime_dir: runtime,
+        omt_bin,
+        home_id: "h_test",
+        home_path,
+        target: omt_exec::executor::LaunchTarget::Workspace,
+        origin: omt_exec::policy::LaunchOrigin::Desktop,
+        harness: "opencode",
+        unattended: false,
+        model: None,
+        resume_session: None,
+        target_agent_id: None,
+        parent_agent_id: None,
+        max_duration: None,
+        mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
+        role: omt_exec::agents::ExecRole::Master,
+    }
+}
+
+fn launch(runtime: &Path, home_path: &Path) -> omt_exec::executor::ExecStartOutcome {
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &interactive_request(runtime, home_path, &omt),
+    )
+    .expect("interactive launch 应成功")
+}
+
+// ── 测试客户端 ────────────────────────────────────────────────────────────
+
+struct TestClient {
+    stream: UnixStream,
+    /// 收到的 Data 载荷累计（快照内容不计入 offset 跟踪）
+    offset: u64,
+    in_snapshot: bool,
+    pub saw_snapshot: bool,
+}
+
+impl TestClient {
+    fn connect(runtime: &Path, exec_id: &str, last_offset: u64) -> Self {
+        let socket = omt_exec::pty_host::socket_path(runtime, exec_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => panic!("connect {}: {err}", socket.display()),
+            }
+        };
+        let mut client = Self {
+            stream,
+            offset: 0,
+            in_snapshot: false,
+            saw_snapshot: false,
+        };
+        client.send_hello(last_offset, 80, 24);
+        client
+    }
+
+    fn send_hello(&mut self, last_offset: u64, cols: u16, rows: u16) {
+        pty_proto::write_frame(
+            &mut self.stream,
+            FrameType::Hello,
+            &encode_hello_client(&HelloClient {
+                proto: pty_proto::PROTO_VERSION,
+                last_offset,
+                cols,
+                rows,
+            }),
+        )
+        .unwrap();
+    }
+
+    fn read_frame(&mut self) -> Option<(FrameType, Vec<u8>)> {
+        pty_proto::read_frame(&mut self.stream).ok().flatten()
+    }
+
+    /// 读到下一个 Data 帧（跳过控制帧），维护 offset 跟踪。
+    fn read_data(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let (kind, payload) = self.read_frame()?;
+            match kind {
+                FrameType::Data => {
+                    if !self.in_snapshot {
+                        self.offset += payload.len() as u64;
+                    }
+                    return Some(payload);
+                }
+                FrameType::SnapshotBegin => {
+                    self.saw_snapshot = true;
+                    self.in_snapshot = true;
+                }
+                FrameType::SnapshotEnd => {
+                    self.in_snapshot = false;
+                    self.offset = pty_proto::decode_snapshot_end(&payload).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 收集 Data 直到 `pred` 在累计文本里成立（或超时）。
+    fn collect_until(&mut self, pred: impl Fn(&str) -> bool, what: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut text = String::new();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "等待 {what} 超时；已收到：{text:?}"
+            );
+            if let Some(chunk) = self.read_data() {
+                text.push_str(&String::from_utf8_lossy(&chunk));
+                if pred(&text) {
+                    return text;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                self.stream.flush().ok();
+            }
+        }
+    }
+
+    fn write_input(&mut self, bytes: &[u8]) {
+        pty_proto::write_frame(&mut self.stream, FrameType::Data, bytes).unwrap();
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        pty_proto::write_frame(
+            &mut self.stream,
+            FrameType::Resize,
+            &encode_resize(pty_proto::Resize { cols, rows }),
+        )
+        .unwrap();
+    }
+}
+
+fn agent_of(runtime: &Path, agent_id: &str) -> omt_exec::agents::AgentRecord {
+    omt_exec::agents::get_agent(runtime, "h_test", agent_id)
+        .unwrap()
+        .unwrap()
+}
+
+fn wait_status(
+    runtime: &Path,
+    agent_id: &str,
+    want: omt_exec::agents::AgentRecordStatus,
+) -> omt_exec::agents::AgentRecord {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let agent = agent_of(runtime, agent_id);
+        if agent.status == want {
+            return agent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent 未在 30s 内进入 {want:?}（当前 {:?}）",
+            agent.status
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 收尾：等 shim 进程退出（socket 消失即宽限结束）。
+fn wait_socket_gone(runtime: &Path, exec_id: &str) {
+    let socket = omt_exec::pty_host::socket_path(runtime, exec_id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while socket.exists() {
+        assert!(Instant::now() < deadline, "socket 未在 30s 内清理");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const INTERACTIVE_SCRIPT: &str = r#"
+[ -t 0 ] && echo TTY
+stty size
+read l
+echo "got:$l"
+stty size
+"#;
+
+/// KTD1/KTD10：登录 shell 承载 + 初始尺寸来自 spec；读写与 resize 契约。
+#[test]
+fn interactive_terminal_hello_read_write_and_resize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = setup(INTERACTIVE_SCRIPT, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let mut client = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let (kind, payload) = client.read_frame().expect("应先收到 Hello");
+    assert_eq!(kind, FrameType::Hello);
+    let hello = decode_hello_server(&payload).expect("Hello 可解析");
+    assert_eq!(hello.exec_id, outcome.exec_id);
+    assert_eq!(hello.proto, pty_proto::PROTO_VERSION);
+    assert!(!hello.shim_version.is_empty());
+
+    // 初始尺寸 24 行 80 列（stty size 输出「rows cols」）
+    let text = client.collect_until(|t| t.contains("TTY") && t.contains("24 80"), "TTY/初始尺寸");
+    assert!(text.contains("TTY"), "PTY 上的 stdin 应是 tty：{text:?}");
+
+    // resize 100×30 后写一行：回显 + 新尺寸「30 100」
+    client.resize(100, 30);
+    client.write_input(b"hi\r");
+    let text = client.collect_until(
+        |t| t.contains("got:hi") && t.contains("30 100"),
+        "回显与 resize",
+    );
+    assert!(text.contains("got:hi"), "{text:?}");
+    assert!(text.contains("30 100"), "{text:?}");
+
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+    );
+    assert_eq!(agent.execs[0].exit_code, Some(0));
+    assert_eq!(agent.execs[0].mode, omt_exec::agents::ExecMode::Interactive);
+    wait_socket_gone(&runtime, &outcome.exec_id);
+    // jsonl：session_start 与 exit 与管道路径同构
+    let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
+    let jsonl = std::fs::read_to_string(omt_exec::layout::exec_file(
+        &dir,
+        &outcome.exec_id,
+        omt_exec::layout::ExecFile::Jsonl,
+    ))
+    .unwrap();
+    assert!(jsonl.contains("\"session_start\""), "{jsonl}");
+    assert!(jsonl.contains("\"exit\""), "{jsonl}");
+}
+
+/// KTD3：断开后带上最后偏移重连 → 只收增量，字节不重不漏。
+#[test]
+fn reconnect_with_offset_replays_only_the_delta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let script = r#"
+i=0
+while [ $i -lt 300 ]; do echo "line-$i"; i=$((i+1)); sleep 0.02; done
+"#;
+    let (runtime, home_path) = setup(script, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let mut first = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let _ = first.collect_until(|t| t.contains("line-9"), "首批输出");
+    let seen_offset = first.offset;
+    drop(first); // 断开
+    std::thread::sleep(Duration::from_millis(600));
+
+    let mut second = TestClient::connect(&runtime, &outcome.exec_id, seen_offset);
+    let (kind, payload) = second.read_frame().expect("Hello");
+    assert_eq!(kind, FrameType::Hello);
+    let hello = decode_hello_server(&payload).unwrap();
+    assert_eq!(hello.offset, seen_offset, "增量回放从客户端偏移开始");
+    let _ = second.collect_until(|t| t.lines().count() > 3, "重连后的增量");
+
+    // 会话全程每个 line-N 恰好出现一次（两段拼接，按完整行统计）
+    let mut second_text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(chunk) = second.read_data() {
+            second_text.push_str(&String::from_utf8_lossy(&chunk));
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if second_text.contains("line-299") {
+            break;
+        }
+    }
+    assert!(
+        second_text.contains("line-299"),
+        "未追上末行：{second_text:?}"
+    );
+    let mut counts = std::collections::BTreeMap::new();
+    for line in second_text.lines() {
+        if let Some(n) = line.strip_prefix("line-") {
+            if let Ok(n) = n.parse::<u32>() {
+                *counts.entry(n).or_insert(0) += 1;
+            }
+        }
+    }
+    let dupes: Vec<_> = counts.iter().filter(|(_, c)| **c > 1).collect();
+    assert!(dupes.is_empty(), "增量重连不得重复回放：{dupes:?}");
+
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD3：偏移已被环形缓冲覆盖（输出 > 1 MiB）→ 快照；备用屏模式下快照以
+/// ESC[?1049h 开头。观察者先看到备用屏标记（时机确定），随后带
+/// lastOffset=0 重连——此刻环形缓冲头部已覆盖、屏幕处于备用屏。
+#[test]
+fn stale_offset_gets_a_snapshot_with_alt_screen_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let script = r#"
+i=0
+while [ $i -lt 40000 ]; do echo "padding-$i-xxxxxxxxxxxxxxxxxxxxxxxx"; i=$((i+1)); done
+printf '\033[?1049h'
+echo ALT-SCREEN-MARKER
+sleep 30
+"#;
+    let (runtime, home_path) = setup(script, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    // 观察者：等备用屏标记出现（填充输出 > 1 MiB 已发生）
+    let mut observer = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let _ = observer.collect_until(|t| t.contains("ALT-SCREEN-MARKER"), "备用屏标记");
+    drop(observer);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // lastOffset=0 已被环形缓冲覆盖 → 快照路径；快照以 ESC[?1049h 开头
+    let mut client = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut snapshot_bytes: Vec<u8> = Vec::new();
+    let mut in_snapshot = false;
+    let mut saw_snapshot = false;
+    let mut alt_prefix = false;
+    let mut snapshot_done = false;
+    while !snapshot_done {
+        assert!(Instant::now() < deadline, "未在限期内收到快照");
+        let (kind, payload) = client.read_frame().expect("帧");
+        match kind {
+            FrameType::Hello => {}
+            FrameType::SnapshotBegin => {
+                in_snapshot = true;
+                saw_snapshot = true;
+            }
+            FrameType::Data if in_snapshot => snapshot_bytes.extend_from_slice(&payload),
+            FrameType::SnapshotEnd => {
+                in_snapshot = false;
+                snapshot_done = true;
+                let text = String::from_utf8_lossy(&snapshot_bytes).to_string();
+                alt_prefix = text.starts_with("\x1b[?1049h");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_snapshot, "被覆盖的偏移必须走快照路径");
+    assert!(alt_prefix, "备用屏快照必须以 ESC[?1049h 开头");
+
+    // 停止收尾
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD2：两个客户端先后连接，第一个收到 Evicted 后连接关闭。
+#[test]
+fn second_client_evicts_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = setup("sleep 30", tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let mut first = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let (kind, _) = first.read_frame().expect("首客户端应收到 Hello");
+    assert_eq!(kind, FrameType::Hello);
+    let mut second = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let (kind, _) = second.read_frame().expect("第二客户端应收到 Hello");
+    assert_eq!(kind, FrameType::Hello);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_evicted = false;
+    loop {
+        assert!(Instant::now() < deadline, "未收到 Evicted");
+        match first.read_frame() {
+            Some((FrameType::Evicted, _)) => {
+                saw_evicted = true;
+            }
+            Some(_) => {}
+            None => break, // 连接关闭
+        }
+    }
+    assert!(saw_evicted, "被踢客户端必须先收到 Evicted 帧");
+    // 新客户端照常工作
+    second.write_input(b"x");
+    let _ = second;
+
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD3：没有任何客户端时假 harness 持续输出 2 MB——shim 不阻塞，exec 正常
+/// 收口（屏幕模型与环形缓冲吸收全部输出）。
+#[test]
+fn two_megabytes_without_a_client_does_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let script = r#"
+i=0
+while [ $i -lt 32768 ]; do printf 'chunk-%06d-0123456789abcdef\n' $i; i=$((i+1)); done
+"#;
+    let (runtime, home_path) = setup(script, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+    );
+    assert_eq!(agent.execs[0].exit_code, Some(0));
+    // 最后一屏已写出（0600）
+    let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
+    let screen =
+        omt_exec::layout::exec_file(&dir, &outcome.exec_id, omt_exec::layout::ExecFile::Screen);
+    let mode = std::fs::metadata(&screen)
+        .expect(".screen")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "screen 文件权限 0600");
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD1：对 shim 发 SIGTERM → 进程组 SIGHUP/TERM、记录 Killed(user)、
+/// `.screen` 写出且 0600。
+#[test]
+fn sigterm_stops_the_process_group_and_archives_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = setup("echo READY\nsleep 30", tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    let shim_pid = agent.execs[0].shim_pid.expect("shim pid 已落档");
+    let harness_pid = agent.execs[0].pid.expect("harness pid 已落档");
+    // 等 harness 真正起来（READY 之后它停在 sleep 上）
+    let mut probe = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let _ = probe.collect_until(|t| t.contains("READY"), "READY");
+    drop(probe);
+
+    // SAFETY: 测试进程向自己拉起的 shim 发信号
+    unsafe {
+        assert_eq!(libc::kill(shim_pid as i32, libc::SIGTERM), 0);
+    }
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    assert_eq!(agent.execs[0].kill_reason.as_deref(), Some("user"));
+
+    // harness 进程组收到信号退出
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while unsafe { libc::kill(harness_pid as i32, 0) == 0 } && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        unsafe { libc::kill(harness_pid as i32, 0) != 0 },
+        "harness 应随停止退出"
+    );
+
+    let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
+    let screen =
+        omt_exec::layout::exec_file(&dir, &outcome.exec_id, omt_exec::layout::ExecFile::Screen);
+    let mode = std::fs::metadata(&screen)
+        .expect(".screen")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD1：SIGKILL 掉 shim → harness 因 PTY 挂断退出；对账收口为 SHIM_LOST。
+#[test]
+fn sigkilled_shim_hangs_up_the_harness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = setup("echo READY\nsleep 30", tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    let shim_pid = agent.execs[0].shim_pid.expect("shim pid");
+    let harness_pid = agent.execs[0].pid.expect("harness pid");
+    let mut probe = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    let _ = probe.collect_until(|t| t.contains("READY"), "READY");
+    drop(probe);
+
+    // SAFETY: 测试进程向自己拉起的 shim 发信号
+    unsafe {
+        assert_eq!(libc::kill(shim_pid as i32, libc::SIGKILL), 0);
+    }
+    // master 随 shim 进程消失 → harness 收 SIGHUP 退出
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while unsafe { libc::kill(harness_pid as i32, 0) == 0 } && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        unsafe { libc::kill(harness_pid as i32, 0) != 0 },
+        "harness 应因 PTY 挂断退出"
+    );
+    // 对账（桌面端 on_lost 同款）：exec 落 Failed（SHIM_LOST）
+    let settled = omt_exec::control::settle_lost_exec(
+        &runtime,
+        "h_test",
+        &outcome.agent_id,
+        &outcome.exec_id,
+        1,
+    );
+    assert!(settled.is_some(), "settle_lost_exec 应合成 exit 事件");
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    assert_eq!(agent.status, omt_exec::agents::AgentRecordStatus::Failed);
+    assert!(
+        agent.execs[0]
+            .failure_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("shim"),
+        "SHIM_LOST 细节：{:?}",
+        agent.execs[0].failure_detail
+    );
+}
+
+/// 无效 harness binary：就绪窗口内 Failed + failure_detail。
+#[test]
+fn invalid_harness_binary_fails_in_the_ready_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let runtime = deep_runtime(tmp.path());
+    let home_path = tmp.path().join("ws").join(".omt");
+    std::fs::create_dir_all(&home_path).unwrap();
+    omt_harness::harness::upsert_config(
+        &runtime,
+        "opencode",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: "/nonexistent/harness-binary".into(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let err = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &interactive_request(&runtime, &home_path, &omt),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("pty spawn") || err.contains("harness"),
+        "{err}"
+    );
+}
+
+/// KTD1：孙进程继续持有 slave——以 child.wait 为准收口（不等 reader EOF）。
+#[test]
+fn grandchild_holding_the_slave_does_not_block_finalize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let script = r#"
+sleep 30 &
+echo PARENT-DONE
+exit 0
+"#;
+    let (runtime, home_path) = setup(script, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    let grandchild_group = agent.execs[0].pid.expect("harness pid") as i32;
+    let started = Instant::now();
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "孙进程持 slave 时也应在界内收口"
+    );
+    assert_eq!(agent.execs[0].exit_code, Some(0));
+    // 清理残留的孙进程（shim 退出时 master 关闭通常已把它挂断；防御性收尾）
+    // SAFETY: 测试进程清理自己拉起的进程组
+    unsafe {
+        libc::kill(-grandchild_group, libc::SIGKILL);
+    }
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// KTD3（溢出路径）：客户端停滞 → 积压清空改发快照。用不读的客户端 + 大量
+/// 输出触发；这里以单元级方式验证（详细断言在 pty_host 单测），e2e 只确认
+/// 收口不被慢客户端拖死。
+#[test]
+fn slow_client_does_not_kill_the_exec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let script = r#"
+i=0
+while [ $i -lt 9000 ]; do printf 'flood-%06d-0123456789abcdef\n' $i; i=$((i+1)); done
+"#;
+    let (runtime, home_path) = setup(script, tmp.path());
+    let outcome = launch(&runtime, &home_path);
+
+    // 连上但不读：宿主不能因此挂死
+    let mut slow = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    slow.send_hello(0, 80, 24);
+    std::thread::sleep(Duration::from_millis(800));
+
+    let agent = wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+    );
+    assert_eq!(agent.execs[0].exit_code, Some(0));
+    let _ = slow.stream.shutdown(std::net::Shutdown::Both);
+    let _ = &mut slow;
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}

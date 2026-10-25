@@ -41,3 +41,7 @@ tempfile = { version = "3" }
 # U5 runtime plane (KTD1/KTD9): unix domain socket peer credentials
 # (SO_PEERCRED / LOCAL_PEERCRED) and signal-masked SIGTERM/SIGINT handling.
 libc = "0.2"
+# 内嵌终端（KTD1/KTD3）：PTY 承载（setsid + TIOCSCTTY 由库完成，进程组号
+# 等于 pid，按进程组 kill 的既有路径继续可用）与重连时的屏幕模型快照。
+portable-pty = "0.9"
+vt100 = "0.18"

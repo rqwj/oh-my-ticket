@@ -58,6 +58,8 @@ pub enum ExecFile {
     Prompt,
     Spec,
     ShimLog,
+    /// KTD3：交互式 exec 的最后一屏（0600，随 agent 删除；R28 只读回放）。
+    Screen,
 }
 
 impl ExecFile {
@@ -68,6 +70,7 @@ impl ExecFile {
             ExecFile::Prompt => "prompt.md",
             ExecFile::Spec => "spec.json",
             ExecFile::ShimLog => "shim.log",
+            ExecFile::Screen => "screen",
         }
     }
 }

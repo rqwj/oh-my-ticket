@@ -1,0 +1,878 @@
+//! KTD1/KTD2/KTD3：shim 内的 PTY 宿主。interactive spec 由 shim 在本模块
+//! 承载：portable-pty 持 PTY（子进程 setsid + TIOCSCTTY，进程组号 = pid，
+//! 既有按进程组 kill 的路径继续可用），harness 经登录 shell 启动（KTD10）。
+//!
+//! 三个线程：
+//! - **reader**：无论是否有客户端都持续读 PTY；每块数据同时喂 vt100 屏幕
+//!   模型、1 MiB 原始字节环形缓冲（偏移单调递增）与当前客户端的有界队列；
+//!   客户端跟不上时丢弃它的积压、改发快照，从不阻塞 PTY。
+//! - **wait**：`child.wait()` 是退出的**唯一权威**（孙进程可能继续持有
+//!   slave，reader EOF 不可信）。退出时写 `.screen`、给客户端发 Exit 帧、
+//!   保留 socket 3 秒供重连客户端获悉终态、unlink socket。
+//! - **accept**：每个 exec 一个 UDS（`<rt>/pty/<hash>.sock`，目录 0700、
+//!   socket 0600、`getpeereid` 校验对端 uid）。同一时间只允许一个客户端，
+//!   新连接踢掉旧连接（旧端收 Evicted），窗口大小由新客户端决定。
+//!
+//! 停止顺序（KTD1）：对进程组发 SIGHUP、TERM，宽限后 KILL——让 harness 有
+//! 机会保存会话。时长上限（KTD5）在同一循环里驱动。
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+
+use crate::executor::KillReason;
+use crate::pty_proto::{
+    self, decode_hello_client, decode_resize, encode_exit, encode_frame, encode_snapshot_end,
+    FrameType, HelloServer,
+};
+
+/// KTD3：原始字节环形缓冲容量。
+pub const RING_CAPACITY: usize = 1024 * 1024;
+/// 单个客户端的积压上限：超过即丢弃积压改发快照（KTD3）。
+const CLIENT_QUEUE_LIMIT: usize = 1024 * 1024;
+/// reader 单次读取块大小（Data 帧载荷粒度）。
+const READ_CHUNK: usize = 64 * 1024;
+/// KTD1：TERM→KILL 升级宽限（沿用执行器 KILL_GRACE 语义）。
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// 子进程退出后 socket 的保留时长：重连客户端能拿到 Hello + 回放 + Exit。
+const EXIT_SOCKET_GRACE: Duration = Duration::from_secs(3);
+/// 客户端 Hello 的等待上限（UID 校验后）。
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `<rt>/pty/` 目录。
+pub fn socket_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("pty")
+}
+
+/// KTD2：`<rt>/pty/<execId 哈希前 12 位>.sock`——避开 macOS `sun_path`
+/// 104 字节上限（runtime 目录在 `/var/folders/...` 下时会超）。
+pub fn socket_path(runtime_dir: &Path, exec_id: &str) -> PathBuf {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(exec_id.as_bytes());
+    let mut name = String::with_capacity(17);
+    for byte in &digest[..6] {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    socket_dir(runtime_dir).join(format!("{name}.sock"))
+}
+
+/// PTY 子进程的启动描述（shim 组装：登录 shell 包 harness argv，KTD10）。
+pub struct PtySpawnSpec {
+    /// 登录 shell 的绝对路径（$SHELL）
+    pub shell: PathBuf,
+    /// harness 二进制绝对路径与其参数（不经 shell 拼接，无需转义）
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// 追加 env（TERM/COLORTERM/LANG、OMT_*、MCP 注入条目；值不落盘）
+    pub env: std::collections::BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// 宿主收口结果（shim 据此分类终态）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtyHostOutcome {
+    pub code: Option<i32>,
+    /// Some = 本侧请求的停止（user / maxduration）
+    pub kill_reason: Option<KillReason>,
+    /// 无法归入 code/kill 的异常（如外部信号死亡）
+    pub failed_detail: Option<String>,
+}
+
+// ── 环形缓冲（KTD3）───────────────────────────────────────────────────────
+
+#[derive(Debug)]
+struct RingBuf {
+    buf: Vec<u8>,
+    /// 已被覆盖丢弃的最早偏移（buf 存 [start, end)）
+    start: u64,
+    end: u64,
+}
+
+impl RingBuf {
+    fn new(capacity: usize) -> Self {
+        RingBuf {
+            buf: vec![0; capacity],
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        let cap = self.buf.len();
+        if data.len() >= cap {
+            // 只保留末尾 cap 字节，按 (start + i) % cap 摆放（与通用路径
+            // 的「字节在 offset % cap 处」约定一致）
+            self.end += data.len() as u64;
+            self.start = self.end.saturating_sub(cap as u64);
+            let tail = &data[data.len() - cap..];
+            for (i, byte) in tail.iter().enumerate() {
+                self.buf[(self.start as usize + i) % cap] = *byte;
+            }
+            return;
+        }
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let pos = (self.end % cap as u64) as usize;
+            let n = remaining.len().min(cap - pos);
+            self.buf[pos..pos + n].copy_from_slice(&remaining[..n]);
+            self.end += n as u64;
+            remaining = &remaining[n..];
+        }
+        let overflow = self.end.saturating_sub(self.start + cap as u64);
+        if overflow > 0 {
+            self.start += overflow;
+        }
+    }
+
+    /// `[from, end)` 的字节；`from` 落在已丢弃区间或越界时 None。
+    fn range(&self, from: u64) -> Option<Vec<u8>> {
+        if from < self.start || from > self.end {
+            return None;
+        }
+        let cap = self.buf.len();
+        let len = (self.end - from) as usize;
+        let mut out = Vec::with_capacity(len);
+        let mut offset = from;
+        while offset < self.end {
+            let pos = (offset % cap as u64) as usize;
+            let n = ((self.end - offset) as usize).min(cap - pos);
+            out.extend_from_slice(&self.buf[pos..pos + n]);
+            offset += n as u64;
+        }
+        Some(out)
+    }
+}
+
+// ── 客户端（有界队列 + 专职写线程）─────────────────────────────────────────
+
+#[derive(Default)]
+struct ClientQueue {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+struct Client {
+    stream_id: usize,
+    queue: Mutex<ClientQueue>,
+    notify: Condvar,
+    /// socket 写失败 / 被踢：队列照收（控制帧不丢），写线程退出
+    dead: AtomicBool,
+    /// 写线程收尾标记（宿主退出时置位，队列排空后写线程退出）
+    closing: Arc<AtomicBool>,
+    /// 连接的另一份 fd：被踢时 shutdown(Both) 唤醒阻塞在读循环里的旧线程
+    shutdown: Mutex<Option<UnixStream>>,
+}
+
+enum PushResult {
+    Queued,
+    Overflow,
+}
+
+impl Client {
+    fn new(stream_id: usize, closing: Arc<AtomicBool>, shutdown: UnixStream) -> Arc<Self> {
+        Arc::new(Client {
+            stream_id,
+            queue: Mutex::new(ClientQueue::default()),
+            notify: Condvar::new(),
+            dead: AtomicBool::new(false),
+            closing,
+            shutdown: Mutex::new(Some(shutdown)),
+        })
+    }
+
+    /// 被踢下线：Evicted 插队入队并标记 dead。连接的关闭交给写线程——
+    /// 它排空队列（含 Evicted）后 shutdown；此刻立即 shutdown 会抢在
+    /// Evicted 写出之前把连接拆掉（客户端只看到 EOF）。
+    fn evict(&self) {
+        self.push_control_front(encode_frame(FrameType::Evicted, b""));
+        self.dead.store(true, Ordering::SeqCst);
+        self.notify.notify_all();
+    }
+
+    /// 控制帧无条件入队（小；快照恢复路径不受积压上限约束——快照正是恢复
+    /// 手段，且单次内容按屏大小有界）。
+    fn push_control(&self, frame: Vec<u8>) {
+        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
+        queue.frames.push_back(frame);
+        self.notify.notify_all();
+    }
+
+    /// 控制帧插队到队首（Evicted 专用：排在可能存在的积压之前，被踢客户端
+    /// 无需读完整段积压就能得知下线）。
+    fn push_control_front(&self, frame: Vec<u8>) {
+        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
+        queue.frames.push_front(frame);
+        self.notify.notify_all();
+    }
+
+    /// Data 帧；积压超限时清空积压并返回 Overflow（调用方随后补快照）。
+    fn push_data(&self, frame: Vec<u8>) -> PushResult {
+        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
+        if queue.bytes + frame.len() > CLIENT_QUEUE_LIMIT {
+            queue.frames.clear();
+            queue.bytes = 0;
+            return PushResult::Overflow;
+        }
+        queue.bytes += frame.len();
+        queue.frames.push_back(frame);
+        self.notify.notify_all();
+        PushResult::Queued
+    }
+
+    /// 给该客户端发一份当前屏幕快照（SnapshotBegin / 内容 / SnapshotEnd）。
+    /// 在持有 parser 锁的临界区内调用：快照与 offset 必须一致。
+    fn send_snapshot_locked(&self, parser: &vt100::Parser, offset_after: u64) {
+        let mut snapshot = String::new();
+        // 备用屏模式本身不在 state_formatted 里——先让客户端切进备用屏
+        if parser.screen().alternate_screen() {
+            snapshot.push_str("\x1b[?1049h");
+        }
+        snapshot.push_str(&parser.screen().state_formatted());
+        let bytes = snapshot.as_bytes();
+        self.push_control(encode_frame(FrameType::SnapshotBegin, b""));
+        for chunk in bytes.chunks(READ_CHUNK) {
+            self.push_control(encode_frame(FrameType::Data, chunk));
+        }
+        self.push_control(encode_frame(
+            FrameType::SnapshotEnd,
+            &encode_snapshot_end(offset_after),
+        ));
+    }
+}
+
+fn poisoned<T>(err: std::sync::PoisonError<T>) -> T {
+    err.into_inner()
+}
+
+// ── 宿主共享状态 ──────────────────────────────────────────────────────────
+
+struct HostShared {
+    parser: Mutex<vt100::Parser>,
+    ring: Mutex<RingBuf>,
+    /// 当前唯一客户端；被踢/断开后清空（只清自己那一条）
+    client_slot: Mutex<Option<Arc<Client>>>,
+    /// 子进程终态（Exit 帧形状）——宽限期内连入的客户端补发
+    exit_info: Mutex<Option<pty_proto::ExitFrame>>,
+    /// 终态收口结果（wait 线程在宽限结束后发布；主循环见值即返回）
+    outcome: Mutex<Option<PtyHostOutcome>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// PTY 输入端（KTD1：只取一次、始终持有，drop 会向 TUI 写 \n^D——宿主
+    /// 状态整体 leak，不析构）
+    writer: Mutex<Box<dyn Write + Send>>,
+    /// 本侧请求的停止原因（发信号前置位；wait 线程据此归因）
+    requested_kill: Mutex<Option<KillReason>>,
+    signaled: AtomicBool,
+    /// uid 校验（KTD2：getpeereid；测试注入模拟跨用户对端）
+    uid_check: UidCheck,
+    exec_id: String,
+    closing: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl HostShared {
+    fn apply_resize(&self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        if let Err(err) = self.master.lock().unwrap_or_else(poisoned).resize(size) {
+            eprintln!("pty resize 失败：{err}");
+        }
+        let (rows, cols) = (
+            std::num::NonZeroU16::new(rows).expect("rows >= 1"),
+            std::num::NonZeroU16::new(cols).expect("cols >= 1"),
+        );
+        self.parser
+            .lock()
+            .unwrap_or_else(poisoned)
+            .set_size(rows, cols);
+    }
+
+    /// 给当前客户端补一份快照（客户端主动请求 / 积压溢出后调用）。
+    fn snapshot_to_current(&self) {
+        let client = self.client_slot.lock().unwrap_or_else(poisoned).clone();
+        let Some(client) = client else {
+            return;
+        };
+        let parser = self.parser.lock().unwrap_or_else(poisoned);
+        let offset = self.ring.lock().unwrap_or_else(poisoned).end;
+        client.send_snapshot_locked(&parser, offset);
+    }
+}
+
+/// 每连接的处理（在独立线程里跑：accept 线程不被慢客户端拖住）。
+fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
+    // KTD2：对端 uid 校验（注入缝见 run_host 的 uid_check）——与本进程属主
+    // 的 uid（getuid）比对，不匹配直接关闭。
+    let own_uid = unsafe { libc::getuid() };
+    if (shared.uid_check)(&stream) != Some(own_uid) {
+        return;
+    }
+    stream
+        .set_read_timeout(Some(HELLO_TIMEOUT))
+        .map_err(|err| eprintln!("pty socket set_read_timeout: {err}"))
+        .ok();
+    let Some((FrameType::Hello, payload)) = pty_proto::read_frame(&mut stream).ok().flatten()
+    else {
+        return;
+    };
+    let Some(hello) = decode_hello_client(&payload) else {
+        return;
+    };
+    if hello.proto != pty_proto::PROTO_VERSION {
+        // 协议不兼容：不发 Hello，直接关闭（客户端把「无 Hello 的 EOF」与
+        // 版本检测都归入 incompatible / stale 的恢复流程）
+        return;
+    }
+
+    // 新客户端决定窗口大小（KTD2）：先按它的尺寸调 PTY 与屏幕模型
+    shared.apply_resize(hello.cols, hello.rows);
+
+    // 踢掉旧客户端：Evicted 帧 + 关闭（旧客户端不自动重连）
+    if let Some(old) = shared.client_slot.lock().unwrap_or_else(poisoned).take() {
+        old.evict();
+    }
+
+    // 回放决策（KTD3）：lastOffset 仍在环形缓冲内 → 原始字节增量；否则快照。
+    // 增量路径同时锁 ring 与 client_slot：安装完成前 reader 的新字节不会
+    // 插在增量与实时流之间（reader 的锁序与此一致：parser → ring → slot）。
+    let shim_version = env!("CARGO_PKG_VERSION").to_string();
+    let Ok(shutdown_handle) = stream.try_clone() else {
+        return;
+    };
+    let client = Client::new(next_stream_id(), shared.closing.clone(), shutdown_handle);
+    let mut forced_redraw = false;
+    {
+        let ring = shared.ring.lock().unwrap_or_else(poisoned);
+        match ring.range(hello.last_offset) {
+            Some(delta) => {
+                let offset = hello.last_offset;
+                client.push_control(encode_frame(
+                    FrameType::Hello,
+                    &pty_proto::encode_hello_server(&HelloServer {
+                        proto: pty_proto::PROTO_VERSION,
+                        shim_version,
+                        exec_id: shared.exec_id.clone(),
+                        offset,
+                    }),
+                ));
+                for chunk in delta.chunks(READ_CHUNK) {
+                    client.push_control(encode_frame(FrameType::Data, chunk));
+                }
+            }
+            None => {
+                // 快照在 parser 锁内生成；锁序 parser → ring → slot 与 reader
+                // 一致（ring 只取 end 偏移）
+                let parser = shared.parser.lock().unwrap_or_else(poisoned);
+                let offset = ring.end;
+                client.push_control(encode_frame(
+                    FrameType::Hello,
+                    &pty_proto::encode_hello_server(&HelloServer {
+                        proto: pty_proto::PROTO_VERSION,
+                        shim_version,
+                        exec_id: shared.exec_id.clone(),
+                        offset,
+                    }),
+                ));
+                client.send_snapshot_locked(&parser, offset);
+                forced_redraw = true;
+            }
+        }
+        *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
+    }
+
+    // 已结束的 exec：补发 Exit（宽限期内的重连客户端据此收口）
+    if let Some(exit) = shared.exit_info.lock().unwrap_or_else(poisoned).clone() {
+        client.push_control(encode_frame(FrameType::Exit, &encode_exit(&exit)));
+    }
+
+    // 专职写线程：队列 → socket
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    spawn_writer_thread(client.clone(), writer_stream);
+
+    // KTD3：快照之后用 cols−1、cols 两次真实尺寸变化强制 TUI 重绘
+    if forced_redraw {
+        shared.apply_resize(hello.cols.saturating_sub(1).max(1), hello.rows);
+        shared.apply_resize(hello.cols, hello.rows);
+    }
+
+    // 读循环：输入 / resize / 快照请求
+    stream
+        .set_read_timeout(None)
+        .map_err(|err| eprintln!("pty socket clear read timeout: {err}"))
+        .ok();
+    loop {
+        match pty_proto::read_frame(&mut stream) {
+            Ok(Some((FrameType::Data, payload))) => {
+                let mut writer = shared.writer.lock().unwrap_or_else(poisoned);
+                if writer.write_all(&payload).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            Ok(Some((FrameType::Resize, payload))) => {
+                if let Some(resize) = decode_resize(&payload) {
+                    shared.apply_resize(resize.cols, resize.rows);
+                }
+            }
+            Ok(Some((FrameType::SnapshotRequest, _))) => {
+                shared.snapshot_to_current();
+            }
+            Ok(Some(_)) => { /* 未知/不期望的帧：忽略 */ }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    // 断开：只清自己那一条（新客户端可能已接管 slot）
+    client.dead.store(true, Ordering::SeqCst);
+    if let Some(stream) = client.shutdown.lock().unwrap_or_else(poisoned).take() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    let mut slot = shared.client_slot.lock().unwrap_or_else(poisoned);
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.stream_id == client.stream_id)
+    {
+        *slot = None;
+    }
+}
+
+fn spawn_writer_thread(client: Arc<Client>, mut stream: UnixStream) {
+    std::thread::spawn(move || {
+        loop {
+            // 下一帧（dead 置位时仍先排空队列——Evicted 必须送达）
+            let frame = {
+                let mut queue = client.queue.lock().unwrap_or_else(poisoned);
+                loop {
+                    if let Some(frame) = queue.frames.pop_front() {
+                        queue.bytes = queue.bytes.saturating_sub(frame.len());
+                        break Some(frame);
+                    }
+                    if client.dead.load(Ordering::SeqCst) || client.closing.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    let (guard, _) = client
+                        .notify
+                        .wait_timeout(queue, Duration::from_millis(200))
+                        .unwrap_or_else(poisoned);
+                    queue = guard;
+                }
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            if stream.write_all(&frame).is_err() {
+                client.dead.store(true, Ordering::SeqCst);
+                break;
+            }
+            let _ = stream.flush();
+        }
+        // 写线程收尾即关闭连接：唤醒本连接阻塞在读循环里的线程（被踢 /
+        // 客户端断开两条路径都经此收口）
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        if let Some(handle) = client.shutdown.lock().unwrap_or_else(poisoned).take() {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        }
+    });
+}
+
+static STREAM_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn next_stream_id() -> usize {
+    STREAM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+// ── uid 校验（KTD2）───────────────────────────────────────────────────────
+
+/// uid 校验的可注入实现（测试里模拟跨用户对端）。返回 None = 读不出。
+type UidCheck = Box<dyn Fn(&UnixStream) -> Option<u32> + Send + Sync>;
+
+/// KTD2 生产实现：`getpeereid`。
+fn getpeereid_of(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut _gid: libc::gid_t = 0;
+    // SAFETY: 只读系统调用；fd 来自已 accept 的 UDS
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut _gid) };
+    (rc == 0).then_some(uid)
+}
+
+/// 杀伤状态机（宿主主循环驱动）。
+#[derive(Default)]
+struct KillState {
+    requested: bool,
+    escalated: bool,
+    requested_at: Option<Instant>,
+}
+
+/// 运行 PTY 宿主直到 harness 终态 + socket 宽限结束。**阻塞**（shim 主体
+/// 线程调用；停止标志与时长上限在本循环里轮询）。
+///
+/// - `stop`：外部停止请求（SIGTERM 处理函数置位）。
+/// - `max_duration`：None = 不限时（KTD5）。
+/// - `screen_path`：终态最后一屏的落盘位置（`<execId>.screen`，0600）。
+/// - `on_spawned`：子进程拉起后回调（shim 落 pid + 起始身份 → Running）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_host(
+    spec: &PtySpawnSpec,
+    runtime_dir: &Path,
+    exec_id: &str,
+    screen_path: &Path,
+    stop: &AtomicBool,
+    max_duration: Option<Duration>,
+    uid_check: Option<UidCheck>,
+    on_spawned: &dyn Fn(u32),
+) -> Result<PtyHostOutcome, String> {
+    // KTD2：bind 前建目录（0700）并清掉遗留 socket
+    let dir = socket_dir(runtime_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create pty dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let socket = socket_path(runtime_dir, exec_id);
+    let _ = std::fs::remove_file(&socket);
+
+    let listener = UnixListener::bind(&socket).map_err(|e| format!("bind pty socket: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    }
+
+    // KTD10：登录 shell 承载。参数不经 shell 拼接（exec "$0" "$@" 形式），
+    // 无需转义；env 现场取值（spec/记录/日志都不含 env 值）。
+    let mut command = CommandBuilder::new(&spec.shell);
+    command.arg("-l");
+    command.arg("-i");
+    command.arg("-c");
+    command.arg(r#"exec "$0" "$@""#);
+    command.arg(&spec.program);
+    command.args(&spec.args);
+    command.cwd(&spec.cwd);
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+
+    let pty_system = portable_pty::native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: spec.rows.max(1),
+            cols: spec.cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("openpty: {e}"))?;
+    let mut child: Box<dyn Child + Send + Sync> = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|e| format!("pty spawn {}: {e}", spec.program.display()))?;
+    // slave 立即 drop：master 是唯一持有者（子进程经 TIOCSCTTY 拿到控制终端）
+    drop(pair.slave);
+    let pid = child.process_id().ok_or("pty child 无 pid")?;
+    on_spawned(pid);
+
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("clone pty reader: {e}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("take pty writer: {e}"))?;
+
+    let parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(spec.rows.max(1)).expect("rows >= 1"),
+        std::num::NonZeroU16::new(spec.cols.max(1)).expect("cols >= 1"),
+        0,
+    );
+
+    // KTD1：宿主状态整体 leak——writer 绝不 drop（drop 会向 TUI 写 \n^D）；
+    // 进程退出时随进程回收。
+    let shared: &'static HostShared = Box::leak(Box::new(HostShared {
+        parser: Mutex::new(parser),
+        ring: Mutex::new(RingBuf::new(RING_CAPACITY)),
+        client_slot: Mutex::new(None),
+        exit_info: Mutex::new(None),
+        outcome: Mutex::new(None),
+        master: Mutex::new(pair.master),
+        writer: Mutex::new(writer),
+        requested_kill: Mutex::new(None),
+        signaled: AtomicBool::new(false),
+        closing: Arc::new(AtomicBool::new(false)),
+        done: Arc::new(AtomicBool::new(false)),
+        uid_check: uid_check.unwrap_or_else(|| Box::new(getpeereid_of)),
+        exec_id: exec_id.to_string(),
+    }));
+
+    // reader 线程：PTY 输出 → vt100 + 环形缓冲 + 当前客户端
+    {
+        let reader = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut buf = vec![0u8; READ_CHUNK];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break, // EOF（孙进程可能仍持有 slave——wait 线程才是权威）
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        shared.parser.lock().unwrap_or_else(poisoned).process(chunk);
+                        shared.ring.lock().unwrap_or_else(poisoned).push(chunk);
+                        let client = shared.client_slot.lock().unwrap_or_else(poisoned).clone();
+                        if let Some(client) = client {
+                            if let PushResult::Overflow =
+                                client.push_data(encode_frame(FrameType::Data, chunk))
+                            {
+                                let parser = shared.parser.lock().unwrap_or_else(poisoned);
+                                let offset = shared.ring.lock().unwrap_or_else(poisoned).end;
+                                client.send_snapshot_locked(&parser, offset);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        let _ = reader; // JoinHandle 析构不 join：进程退出时随线程结束
+    }
+
+    // wait 线程：退出唯一权威
+    {
+        let screen_path = screen_path.to_path_buf();
+        let socket = socket.clone();
+        std::thread::spawn(move || {
+            let status = child.wait();
+            let (code, signal, success) = match &status {
+                Ok(status) => (
+                    if status.success() {
+                        Some(0)
+                    } else if status.signal().is_none() {
+                        Some(status.exit_code() as i32)
+                    } else {
+                        None
+                    },
+                    status.signal().map(str::to_string),
+                    status.success(),
+                ),
+                Err(err) => (None, Some(format!("wait 失败: {err}")), false),
+            };
+            let requested = *shared.requested_kill.lock().unwrap_or_else(poisoned);
+            let outcome = if let Some(reason) =
+                requested.filter(|_| shared.signaled.load(Ordering::SeqCst))
+            {
+                PtyHostOutcome {
+                    code: None,
+                    kill_reason: Some(reason),
+                    failed_detail: None,
+                }
+            } else if let Some(signal) = &signal {
+                PtyHostOutcome {
+                    code: None,
+                    kill_reason: None,
+                    failed_detail: Some(format!("harness 被信号终止：{signal}")),
+                }
+            } else {
+                PtyHostOutcome {
+                    code,
+                    kill_reason: None,
+                    failed_detail: None,
+                }
+            };
+            let _ = success;
+
+            // 最后一屏（0600，随 agent 删除；R28 只读回放）
+            {
+                let parser = shared.parser.lock().unwrap_or_else(poisoned);
+                let mut screen = String::new();
+                if parser.screen().alternate_screen() {
+                    screen.push_str("\x1b[?1049h");
+                }
+                screen.push_str(&parser.screen().state_formatted());
+                if let Err(err) = write_private(&screen_path, screen.as_bytes()) {
+                    eprintln!("写 .screen 失败：{err}");
+                }
+            }
+
+            let exit_frame = pty_proto::ExitFrame {
+                code: outcome.code,
+                signal: None,
+                kill_reason: outcome
+                    .kill_reason
+                    .as_ref()
+                    .map(crate::executor::KillReason::key),
+            };
+            *shared.exit_info.lock().unwrap_or_else(poisoned) = Some(exit_frame.clone());
+            if let Some(client) = shared.client_slot.lock().unwrap_or_else(poisoned).clone() {
+                client.push_control(encode_frame(FrameType::Exit, &encode_exit(&exit_frame)));
+            }
+
+            // KTD2：保留 socket EXIT_SOCKET_GRACE，让重连客户端拿到终态
+            std::thread::sleep(EXIT_SOCKET_GRACE);
+            shared.closing.store(true, Ordering::SeqCst);
+            shared.done.store(true, Ordering::SeqCst);
+            let _ = std::fs::remove_file(&socket);
+            *shared.outcome.lock().unwrap_or_else(poisoned) = Some(outcome);
+            // closing 置位后写线程自行退出；reader 可能仍阻塞在读（孙进程
+            // 持有 slave）——进程退出时随之结束
+        });
+    }
+
+    // accept 线程：done 后停止接收新连接
+    {
+        let done = shared.done.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(stream) => {
+                        std::thread::spawn(move || handle_client(shared, stream));
+                    }
+                    Err(err) => {
+                        eprintln!("pty accept 失败：{err}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // 宿主主循环（调用线程）：停止请求 + 时长上限 + 终态收割
+    let deadline = max_duration.map(|d| Instant::now() + d);
+    let mut kill_state = KillState::default();
+    loop {
+        if let Some(outcome) = shared.outcome.lock().unwrap_or_else(poisoned).clone() {
+            return Ok(outcome);
+        }
+        let reason = if stop.load(Ordering::SeqCst) {
+            Some(KillReason::User)
+        } else {
+            deadline
+                .filter(|d| Instant::now() >= *d)
+                .map(|_| KillReason::MaxDuration)
+        };
+        if reason.is_some() && !kill_state.requested {
+            *shared.requested_kill.lock().unwrap_or_else(poisoned) = reason;
+            kill_state = KillState {
+                requested: true,
+                escalated: false,
+                requested_at: Some(Instant::now()),
+            };
+            shared.signaled.store(true, Ordering::SeqCst);
+            // KTD1：SIGHUP + TERM（让 harness 保存会话），宽限后 KILL
+            kill_pgroup(pid, libc::SIGHUP);
+            kill_pgroup(pid, libc::SIGTERM);
+        }
+        if kill_state.requested
+            && !kill_state.escalated
+            && kill_state
+                .requested_at
+                .is_some_and(|at| at.elapsed() >= KILL_GRACE)
+        {
+            kill_pgroup(pid, libc::SIGKILL);
+            kill_state.escalated = true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn kill_pgroup(pid: u32, sig: i32) {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: 仅发送信号；pgid 来自本宿主 spawn 的子进程（setsid 后 pgid == pid）
+    unsafe {
+        libc::kill(-pgid, sig);
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_keeps_tail_and_replays_ranges() {
+        let mut ring = RingBuf::new(8);
+        ring.push(b"0123456789"); // 10 字节 > 容量：保留末尾 8 字节 "23456789"
+        assert_eq!(ring.start, 2);
+        assert_eq!(ring.end, 10);
+        assert_eq!(ring.range(2).unwrap(), b"23456789");
+        assert_eq!(ring.range(4).unwrap(), b"456789");
+        assert_eq!(ring.range(10).unwrap(), b"");
+        assert!(ring.range(1).is_none(), "已覆盖的偏移不可回放");
+        assert!(ring.range(11).is_none(), "越界偏移不可回放");
+    }
+
+    #[test]
+    fn ring_buffer_handles_multi_chunk_wrap() {
+        let mut ring = RingBuf::new(5);
+        ring.push(b"abc");
+        ring.push(b"defg"); // start 覆盖到 2，保留 "bcdefg" 的末 5 字节 = "cdefg"
+        assert_eq!(ring.range(2).unwrap(), b"cdefg");
+        ring.push(b"hij"); // 覆盖后 start=5，保留 "fghij"
+        assert_eq!(ring.range(5).unwrap(), b"fghij");
+        assert!(ring.range(4).is_none());
+    }
+
+    #[test]
+    fn socket_path_uses_short_hashed_name() {
+        let rt = Path::new("/tmp/somewhere/run");
+        let path = socket_path(rt, "exec-abcdef");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 17, "{name}"); // 12 hex + ".sock"
+        assert!(name.ends_with(".sock"));
+        assert!(
+            !path.display().to_string().contains("exec-abcdef"),
+            "execId 本体不得进 socket 路径"
+        );
+        // 同一 execId 稳定；不同 execId 不同
+        assert_eq!(path, socket_path(rt, "exec-abcdef"));
+        assert_ne!(path, socket_path(rt, "exec-abcdef2"));
+    }
+
+    #[test]
+    fn client_queue_drops_backlog_on_overflow() {
+        let client = {
+            let (a, _b) = UnixStream::pair().unwrap();
+            Client::new(0, Arc::new(AtomicBool::new(false)), a)
+        };
+        let big = vec![b'x'; CLIENT_QUEUE_LIMIT / 2 + 1];
+        assert!(matches!(
+            client.push_data(encode_frame(FrameType::Data, &big)),
+            PushResult::Queued
+        ));
+        // 第二块超限：积压清空、返回 Overflow
+        assert!(matches!(
+            client.push_data(encode_frame(FrameType::Data, &big)),
+            PushResult::Overflow
+        ));
+        let queue = client.queue.lock().unwrap();
+        assert!(queue.frames.is_empty(), "溢出后积压必须清空");
+        assert_eq!(queue.bytes, 0);
+    }
+}
