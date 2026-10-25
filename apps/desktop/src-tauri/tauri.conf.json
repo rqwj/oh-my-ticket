@@ -16,7 +16,8 @@
         "label": "main",
         "title": "Oh My Ticket",
         "width": 1100,
-        "height": 760
+        "height": 760,
+        "dragDropEnabled": false
       }
     ],
     "security": {

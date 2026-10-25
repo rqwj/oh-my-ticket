@@ -55,6 +55,7 @@ import {
   execStop,
   execStopAll,
   execTranscriptTail,
+  terminalOpen,
   agentsDelete,
   omtCall,
   subscribeEvents,
@@ -74,6 +75,7 @@ import type {
   RunDetail,
   RunSummary,
   SavedFilters,
+  TerminalSessionState,
 } from './types'
 import {
   appendWorkspace,
@@ -451,9 +453,12 @@ export interface TreeState {
   timeoutNotice: TimeoutNotice | null
   /** CF3：事件泵连续失败的上报（外部改动不会自动刷新）；恢复后清回 null */
   eventsStatus: EventsStatusNotice | null
+  /** U8：内嵌终端会话（execId 键控；R28 状态在面板/列表行/角标三处一致） */
+  terminalSessions: Record<string, TerminalSessionState>
 }
 
 const INITIAL: TreeState = {
+  terminalSessions: {},
   homes: [],
   knownHomes: [],
   legacyDshByHome: {},
@@ -828,6 +833,60 @@ export function useTreeStore() {
     clearTimeout(repullTimerRef.current)
     repullTimerRef.current = setTimeout(() => { void refreshAgents() }, EXIT_REPULL_MS)
   }, [refreshAgents])
+
+  // ── U8：内嵌终端切片（KTD15）───────────────────────────────────────────
+
+  /** R10：打开内嵌终端主 agent（新的 agent 记录）。cols/rows 由面板尺寸给
+   * 出（terminal_open 以 interactive/Workspace/master 落地，时长上限读
+   * desktop.json）。成功后登记会话并重拉 agents。 */
+  const openTerminal = useCallback(
+    async (harness: string, cols: number, rows: number): Promise<ExecStartOutcome | null> => {
+      const home = activeHomeRef.current
+      if (!home) return null
+      try {
+        const outcome = await terminalOpen({
+          homeId: home.homeId,
+          homePath: home.path ?? '',
+          harness,
+          cols,
+          rows,
+        })
+        setState(s => ({
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [outcome.execId]: { execId: outcome.execId, agentId: outcome.agentId, conn: 'starting' },
+          },
+          selectedAgentId: outcome.agentId,
+        }))
+        scheduleAgentsRepull()
+        return outcome
+      } catch (error) {
+        applyError(error)
+        return null
+      }
+    },
+    [scheduleAgentsRepull, applyError],
+  )
+
+  /** TerminalPane 的 R28 状态回报（attach 结果 / exit / evicted）。 */
+  const setTerminalConn = useCallback(
+    (execId: string, conn: TerminalSessionState['conn'], exit?: { code: number | null; killReason: string | null }) => {
+      setState(s => {
+        const existing = s.terminalSessions[execId]
+        if (!existing) return s
+        return {
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [execId]: { ...existing, conn, ...(exit !== undefined ? { exit } : {}) },
+          },
+        }
+      })
+      if (conn === 'exited' || conn === 'failed') scheduleAgentsRepull()
+    },
+    [scheduleAgentsRepull],
+  )
 
   // exit 事件的本地联动：更新对应 agent 的 status/attachment（乐观），
   // Failed 计入未查看 badge。
@@ -1947,6 +2006,9 @@ export function useTreeStore() {
     transcriptWindow: (execId: string): TranscriptEvent[] =>
       transcriptsRef.current.get(execId) ?? EMPTY_TRANSCRIPT,
     startDispatch,
+    // ── U8：内嵌终端 ─────────────────────────────────────────────────
+    openTerminal,
+    setTerminalConn,
     fetchRun,
     updateNode: async (id: string, patch: Record<string, unknown>, revision?: number) => {
       const home = activeHomeRef.current

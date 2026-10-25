@@ -235,6 +235,26 @@ export interface ExecPolicyView {
   error?: string
 }
 
+// ── U8 内嵌终端会话（KTD15；R28 状态在面板/列表行/角标三处一致）─────────
+
+/** R28：终端连接状态。starting/attached/reconnecting 由 attach 流程维护；
+ * exited/failed/unrecoverable 是终态（面板保留最后一屏并提供「恢复会话」）。 */
+export type TerminalConn =
+  | 'starting'
+  | 'attached'
+  | 'reconnecting'
+  | 'evicted'
+  | 'exited'
+  | 'failed'
+  | 'unrecoverable'
+
+export interface TerminalSessionState {
+  execId: string
+  agentId: string
+  conn: TerminalConn
+  exit?: { code: number | null; killReason: string | null }
+}
+
 // ── U3 桌面端自有设置（exec/desktop.json，KTD5；与 policy.json 分开）──────
 
 /** null = 不限时（interactiveMaxDurationSec 的默认）。 */

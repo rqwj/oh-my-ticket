@@ -15,6 +15,8 @@ import { WorkspaceSettingsTab } from './WorkspaceSettingsTab'
 import { workspaceRootOf } from './homePath'
 import { isWorkspaceMissing, workspaceNameOf, type WorkspaceEntry } from './workspaceList'
 import { useTreeStore } from './store'
+import { workspaceSessionCounts } from './bridge'
+import type { WorkspaceSessionCount } from './bridge'
 import { TreePanel } from './TreePanel'
 import { DetailPanel } from './DetailPanel'
 import { RunsPanel } from './RunsPanel'
@@ -56,6 +58,20 @@ export function App() {
   // warnings 作为 Agents 面持久警告条（下次派发或换 workspace 前不清除）。
   const [dispatchTarget, setDispatchTarget] = useState<{ nodeId: string; title: string } | null>(null)
   const [dispatchWarnings, setDispatchWarnings] = useState<string[]>([])
+  // U8/R2：会话计数轮询（15s）——图标栏角标与 Agents 面板的 terminalCapable
+  //（KTD19：以后端字段为准）共用一份；右键菜单仍按需自取（含最新计数）
+  const [sessionCounts, setSessionCounts] = useState<WorkspaceSessionCount[]>([])
+  useEffect(() => {
+    let cancelled = false
+    const pull = () => {
+      void workspaceSessionCounts()
+        .then(counts => { if (!cancelled) setSessionCounts(counts) })
+        .catch(() => {/* 角标是非关键增强——失败留白 */})
+    }
+    pull()
+    const timer = setInterval(pull, 15_000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [])
 
   const openDispatch = useCallback((title: string) => {
     if (!state.selectedId) return
@@ -184,6 +200,7 @@ export function App() {
         isMissingWorkspace={isMissingWorkspace}
         settingsOpen={settingsOpen}
         addOpen={addOpen}
+        terminalCounts={Object.fromEntries(sessionCounts.map(h => [h.homeId, h.terminals]))}
         onSelect={ws => {
           // §64 遗留：点击图标时关闭全局设置（回到内容区）
           setSettingsOpen(false)
@@ -356,6 +373,13 @@ export function App() {
                     onKillOrphan={(agentId, execId) => void store.killOrphan(agentId, execId)}
                     onGcBindings={() => void store.gcBindings()}
                     onOpenHarnessSettings={() => setSettingsOpen(true)}
+                    terminalCapable={
+                      sessionCounts.find(h => h.homeId === state.activeHome?.homeId)
+                        ?.terminalCapable ?? false
+                    }
+                    terminalSessions={state.terminalSessions}
+                    onOpenTerminal={store.openTerminal}
+                    onTerminalConn={store.setTerminalConn}
                   />
                 </>
               )}

@@ -36,6 +36,51 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }))
+// U8：terminalCache mock——jsdom 承载不了真实 xterm 渲染循环（matchMedia
+// 等缺失）；面板测试只需要实例复用语义
+vi.mock('../src/terminalCache', () => {
+  class FakeTerminal {
+    static byExec = new Map<string, FakeTerminal>()
+    writes: unknown[] = []
+    cols = 80
+    rows = 24
+    onData() { return { dispose: () => {} } }
+    attachCustomKeyEventHandler() { return { dispose: () => {} } }
+    write(_data: unknown, callback?: () => void) { callback?.() }
+    open() {}
+    dispose() {}
+  }
+  return {
+    acquireTerminal: (execId: string) => {
+      let fake = FakeTerminal.byExec.get(execId)
+      if (!fake) {
+        fake = new FakeTerminal()
+        FakeTerminal.byExec.set(execId, fake)
+      }
+      return { terminal: fake, fit: { fit: () => {} }, container: document.createElement('div') }
+    },
+    hideTerminal: () => {},
+    dropTerminal: () => {},
+    cachedExecIds: () => [],
+    isSameInstance: () => true,
+  }
+})
+// jsdom 没有 ResizeObserver
+beforeEach(() => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(_callback: () => void) {}
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    },
+  )
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
 // U16：通知插件 mock
 const sendNotificationMock = vi.fn()
 vi.mock('@tauri-apps/plugin-notification', () => ({
@@ -112,6 +157,10 @@ interface PanelProps {
   onDeleteAgent?: (agent: AgentRecord) => Promise<void>
   onKillOrphan: (agentId: string, execId: string) => void
   onOpenHarnessSettings: () => void
+  terminalCapable?: boolean
+  terminalSessions?: Record<string, import('../src/types').TerminalSessionState>
+  onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<import('../src/bridge').ExecStartOutcome | null>
+  onTerminalConn?: (execId: string, conn: import('../src/TerminalPane').TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
 }
 
 async function renderPanel(over: Partial<PanelProps> = {}) {
@@ -917,3 +966,141 @@ describe('U5 AgentsPanel 列表', () => {
     expect(screen.getByText(/登录修复/)).toBeTruthy()
   })
 })
+
+
+// ── U8：内嵌终端集成（R10/R12/R14/R28；AE1/AE2；KTD15）───────────────────
+describe('U8 AgentsPanel：打开终端', () => {
+  const claudeHarness = {
+    id: 'claude', label: 'Claude Code', installed: true, detectedPath: '/usr/local/bin/claude',
+    detectedVersion: '2.1.310', enabled: true, binarySource: 'detected' as const,
+    manualPath: null, state: 'ready' as const, unattendedFlag: [],
+  }
+  const piHarness = {
+    id: 'pi', label: 'Pi', installed: true, detectedPath: null, detectedVersion: null,
+    enabled: true, binarySource: 'detected' as const, manualPath: null,
+    state: 'pendingVerification' as const, unattendedFlag: [],
+  }
+
+  function mockHarnessList(harnesses: unknown[]) {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'harness_list') return Promise.resolve({ harnesses })
+      return Promise.resolve({})
+    })
+  }
+
+  function interactiveAgent(id: string, execId: string, over: Partial<AgentRecord> = {}): AgentRecord {
+    const base = makeAgent(id, execId, over)
+    const exec = base.execs[0]
+    return {
+      ...base,
+      harness: 'claude',
+      execs: [{ ...exec, mode: 'interactive', role: 'master' }],
+    }
+  }
+
+  it('点「打开终端」选 claude → onOpenTerminal 调用；未检测到的 harness 置灰', async () => {
+    mockHarnessList([claudeHarness, piHarness])
+    const onOpenTerminal = vi.fn().mockResolvedValue(null)
+    await renderPanel({ agents: [], onOpenTerminal })
+    fireEvent.click(await screen.findByRole('button', { name: /打开终端/ }))
+    const menu = await screen.findByRole('menu')
+    // claude 可选；pi（pendingVerification）置灰并注明
+    const pi = within(menu).getByRole('menuitem', { name: /Pi/ }) as HTMLButtonElement
+    expect(pi.disabled).toBe(true)
+    expect(pi.textContent).toContain('未检测到')
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Claude Code/ }))
+    await waitFor(() =>
+      expect(onOpenTerminal).toHaveBeenCalledWith('claude', 80, 24),
+    )
+  })
+
+  it('AE1：terminalCapable=false（全局 home）→ 不显示「打开终端」，显示说明', async () => {
+    mockHarnessList([claudeHarness])
+    await renderPanel({ agents: [], onOpenTerminal: vi.fn(), terminalCapable: false })
+    expect(screen.queryByRole('button', { name: /打开终端/ })).toBeNull()
+    expect(screen.getByText(/没有项目目录，不能打开终端/)).toBeTruthy()
+  })
+
+  it('没有已启用的 harness → 菜单提示去设置；不调用 onOpenTerminal', async () => {
+    mockHarnessList([])
+    const onOpenTerminal = vi.fn()
+    await renderPanel({ agents: [], onOpenTerminal })
+    fireEvent.click(await screen.findByRole('button', { name: /打开终端/ }))
+    expect(await screen.findByText(/先在 设置 → Harnesses 启用一个 harness/)).toBeTruthy()
+    expect(onOpenTerminal).not.toHaveBeenCalled()
+  })
+
+  it('R28：选中交互式主 agent 显示 TerminalPane（按 session 状态），headless 显示 TranscriptView', async () => {
+    mockHarnessList([claudeHarness])
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = interactiveAgent('agent-m1', 'exec-m1', { status: 'running' })
+    const worker = makeAgent('agent-w1', 'exec-w1', { status: 'running' })
+    const { rerender } = render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        agents={[master, worker]}
+        selectedAgentId="agent-m1"
+        terminalSessions={{ 'exec-m1': { execId: 'exec-m1', agentId: 'agent-m1', conn: 'attached' } }}
+      />,
+    )
+    // R28：列表行与面板状态一致（两处「已连接」）
+    expect(screen.getAllByText('已连接').length).toBeGreaterThanOrEqual(2)
+
+    // 选中 headless 子 agent → TranscriptView，不是终端
+    rerender(
+      <AgentsPanel
+        {...await basePanelProps()}
+        agents={[master, worker]}
+        selectedAgentId="agent-w1"
+        terminalSessions={{ 'exec-m1': { execId: 'exec-m1', agentId: 'agent-m1', conn: 'attached' } }}
+      />,
+    )
+    // 面板换成 TranscriptView（master 行上的「已连接」chip 仍在——R28 行状态）
+    expect(document.querySelector('.terminal-pane')).toBeNull()
+    // TranscriptView 挂载（transcript 容器在场）
+    expect(document.querySelector('.transcript-view')).toBeTruthy()
+  })
+
+  it('R28：会话异常退出 → 列表行显示「异常退出」，面板提供最后一屏与恢复入口', async () => {
+    mockHarnessList([claudeHarness])
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = interactiveAgent('agent-m1', 'exec-m1', { status: 'failed' })
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        agents={[master]}
+        selectedAgentId="agent-m1"
+        terminalSessions={{
+          'exec-m1': {
+            execId: 'exec-m1', agentId: 'agent-m1', conn: 'failed',
+            exit: { code: 1, killReason: null },
+          },
+        }}
+      />,
+    )
+    // R28：列表行 + 面板状态条两处一致
+    expect(screen.getAllByText('异常退出').length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+/** U8：renderPanel 的 props 基座（AgentsPanel 直渲染用）。 */
+async function basePanelProps(): Promise<Parameters<typeof import('../src/AgentsPanel').AgentsPanel>[0]> {
+  const { AgentsPanel } = await import('../src/AgentsPanel')
+  void AgentsPanel
+  return {
+    agents: [],
+    parseFailed: false,
+    selectedAgentId: null,
+    nodes: [],
+    fetchRun: vi.fn().mockResolvedValue(runDetail([])),
+    eventsOf: () => [],
+    homeId: 'h1',
+    loadHistoryTail: noop,
+    onSelectAgent: noop,
+    onStopAgent: noop,
+    onResumeAgent: vi.fn(),
+    onDeleteAgent: vi.fn(),
+    onKillOrphan: noop,
+    onOpenHarnessSettings: noop,
+  } as unknown as Parameters<typeof import('../src/AgentsPanel').AgentsPanel>[0]
+}

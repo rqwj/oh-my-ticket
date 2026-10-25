@@ -542,6 +542,64 @@ export async function execPolicySet(policy: ExecPolicy): Promise<ExecPolicyView>
   return invoke<ExecPolicyView>('exec_policy_set', { policy })
 }
 
+// ── U8 内嵌终端（KTD15；wire = terminal_* 命令）──────────────────────────
+
+/** terminal_attach 的结构化结果（R13/R28 恢复流程的分支依据）。 */
+export type TerminalAttachResult =
+  | { status: 'attached'; offset: number }
+  | { status: 'incompatible'; detail: string }
+  | { status: 'stale' }
+
+/** Channel<InvokeResponseBody> 的前端形态：Raw → ArrayBuffer，Json → 已解析对象。 */
+export type TerminalChannelMessage = ArrayBuffer | { type: string; [key: string]: unknown }
+
+/** 打开内嵌终端主 agent（terminal_open；交互式/Workspace/master）。 */
+export async function terminalOpen(input: {
+  homeId: string
+  homePath: string
+  harness: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  return invoke<ExecStartOutcome>('terminal_open', {
+    homeId: input.homeId,
+    homePath: input.homePath,
+    harness: input.harness,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
+/** 连接终端：字节经 channel（ArrayBuffer）送达；stale/incompatible 是合法
+ * 结果（不抛错）。同一 exec 只保留一个 attach（宿主端踢旧）。 */
+export async function terminalAttach(input: {
+  execId: string
+  cols: number
+  rows: number
+  lastOffset: number
+  channel: Channel<TerminalChannelMessage>
+}): Promise<TerminalAttachResult> {
+  return invoke<TerminalAttachResult>('terminal_attach', {
+    execId: input.execId,
+    cols: input.cols,
+    rows: input.rows,
+    lastOffset: input.lastOffset,
+    channel: input.channel,
+  })
+}
+
+export async function terminalWrite(execId: string, bytes: Uint8Array): Promise<void> {
+  return invoke<void>('terminal_write', { execId, bytes: Array.from(bytes) })
+}
+
+export async function terminalResize(execId: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>('terminal_resize', { execId, cols, rows })
+}
+
+export async function terminalDetach(execId: string): Promise<void> {
+  return invoke<void>('terminal_detach', { execId })
+}
+
 // ── U3 桌面端自有设置（exec/desktop.json，KTD5）──────────────────────────
 
 /** 读桌面端设置视图：文件缺失/损坏回落默认值（损坏带 warning，不阻塞）。 */

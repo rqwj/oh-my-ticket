@@ -692,3 +692,87 @@ body {
   margin: 0;
   font-weight: 400;
 }
+/* U8（KTD15）：内嵌终端 */
+.terminal-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.terminal-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border, #333);
+  font-size: 12px;
+  flex: none;
+}
+.terminal-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px;
+  overflow: hidden;
+}
+.terminal-host .terminal-container,
+.terminal-host .xterm {
+  height: 100%;
+}
+.terminal-host.readonly {
+  opacity: 0.75;
+}
+.terminal-ended-overlay {
+  pointer-events: none;
+  text-align: center;
+  color: var(--muted, #888);
+  font-size: 12px;
+  padding: 4px;
+}
+.terminal-approval-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 8px;
+}
+.terminal-open {
+  position: relative;
+  display: inline-block;
+  margin: 4px 0;
+}
+.terminal-open-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  margin-top: 4px;
+  border: 1px solid var(--border, #333);
+  border-radius: 6px;
+  background: var(--panel, #1e1e1e);
+  position: relative;
+  z-index: 5;
+}
+.terminal-container.hidden {
+  display: none;
+}
+.terminal-cap-warning {
+  border-color: var(--warning, #d29922);
+}
+.rail-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent, #388bfd);
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+.rail-icon {
+  position: relative;
+}

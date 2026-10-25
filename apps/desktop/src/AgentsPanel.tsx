@@ -10,7 +10,7 @@
  * executorActor.endsWith('/exec:<execId>')（嵌套命名空间，KD 定稿）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { omtCall, type StopAllOutcome, type TranscriptEvent } from './bridge'
+import { omtCall, type ExecStartOutcome, type StopAllOutcome, type TranscriptEvent } from './bridge'
 import type {
   AgentRecord,
   CorruptAgent,
@@ -19,7 +19,10 @@ import type {
   OmtNode,
   RunDetail,
   RunItemView,
+  TerminalSessionState,
 } from './types'
+import type { HarnessEntry } from './store'
+import { harnessList } from './store'
 import { claimedCountForExec, danglingBindingsOf, nodeTitlesById } from './store'
 import {
   agentDisplayName,
@@ -28,6 +31,7 @@ import {
   describeFailure,
 } from './agentUi'
 import { TranscriptView } from './TranscriptView'
+import { TerminalPane, type TerminalConn } from './TerminalPane'
 import { DeleteIcon } from './icons'
 
 // §41：无降级时的稳定空表（默认参数；避免每渲染新建数组击穿下游 memo）
@@ -56,6 +60,17 @@ function OriginChip({ origin }: { origin?: 'desktop' | 'cli' | 'mcp' | null }) {
   if (origin !== 'cli' && origin !== 'mcp') return null
   const { text, title } = originLabel(origin)
   return <span className="chip origin-chip" title={title} aria-label={title}>{text}</span>
+}
+
+/** R28：终端连接状态的列表行文案（与面板 statusText 同源语义）。 */
+const TERMINAL_CONN_LABEL: Record<TerminalSessionState['conn'], string> = {
+  starting: '启动中',
+  attached: '已连接',
+  reconnecting: '重连中',
+  evicted: '已在别处连接',
+  exited: '正常退出',
+  failed: '异常退出',
+  unrecoverable: '无法恢复',
 }
 
 /** 列表分组：活跃在前、Orphan（不受控）居中、终态殿后。 */
@@ -228,6 +243,15 @@ interface Props {
   onOpenHarnessSettings: () => void
   /** U9：一键清理悬空绑定（bindings_gc，成功后 App/store 侧重拉绑定表） */
   onGcBindings?: () => void
+  /** U8/R10/R12：KTD19——能否打开终端以后端 workspace_session_counts 的
+   * terminalCapable 为准（全局 home 等无项目目录的工作区为 false） */
+  terminalCapable?: boolean
+  /** U8：终端会话状态（R28：列表行/面板一致显示） */
+  terminalSessions?: Record<string, TerminalSessionState>
+  /** U8/R10：打开终端（选择 harness 后调用；Agents 面板与空状态共用） */
+  onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<ExecStartOutcome | null>
+  /** U8：TerminalPane 的 R28 状态回报 */
+  onTerminalConn?: (execId: string, conn: TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
 }
 
 export function AgentsPanel({
@@ -253,6 +277,10 @@ export function AgentsPanel({
   onKillOrphan,
   onOpenHarnessSettings,
   onGcBindings,
+  terminalCapable = true,
+  terminalSessions = {},
+  onOpenTerminal,
+  onTerminalConn,
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -287,6 +315,69 @@ export function AgentsPanel({
    * - 含失败（调用失败 / 全部失败 / 部分失败）：进需手动关闭的 alert，不随 5 秒消失。 */
   const [stoppingAll, setStoppingAll] = useState(false)
   const [stopAllNotice, setStopAllNotice] = useState<{ text: string; seq: number } | null>(null)
+  // ── U8/R10：打开终端（harness 选择菜单）──────────────────────────────
+  const [harnesses, setHarnesses] = useState<HarnessEntry[]>([])
+  const [terminalMenuOpen, setTerminalMenuOpen] = useState(false)
+  const [openingTerminal, setOpeningTerminal] = useState(false)
+  const [terminalError, setTerminalError] = useState<string | null>(null)
+  useEffect(() => {
+    void harnessList().then(setHarnesses).catch(() => {/* 设置页可重试 */})
+  }, [])
+  const enabledHarnesses = harnesses.filter(h => h.enabled)
+  const openTerminalWith = async (harness: string) => {
+    if (!onOpenTerminal) return
+    setTerminalMenuOpen(false)
+    setTerminalError(null)
+    setOpeningTerminal(true)
+    try {
+      const outcome = await onOpenTerminal(harness, 80, 24)
+      if (!outcome) setTerminalError('打开终端失败——请重试或查看错误提示')
+    } catch (err) {
+      setTerminalError(String(err))
+    } finally {
+      setOpeningTerminal(false)
+    }
+  }
+  const terminalMenu = onOpenTerminal && terminalCapable ? (
+    <div className="terminal-open">
+      <button
+        className="chip active"
+        disabled={openingTerminal}
+        aria-expanded={terminalMenuOpen}
+        onClick={() => setTerminalMenuOpen(open => !open)}
+      >
+        {openingTerminal ? '打开中…' : '打开终端 ▾'}
+      </button>
+      {terminalMenuOpen && (
+        <div className="terminal-open-menu" role="menu">
+          {enabledHarnesses.length === 0 ? (
+            <p className="empty-hint">先在 设置 → Harnesses 启用一个 harness</p>
+          ) : (
+            enabledHarnesses.map(h => {
+              const ready = h.state === 'ready'
+              return (
+                <button
+                  key={h.id}
+                  className="chip"
+                  role="menuitem"
+                  disabled={!ready || openingTerminal}
+                  title={ready ? `以 ${h.label} 打开主 agent 终端` : '未检测到——到 设置 → Harnesses 配置'}
+                  onClick={() => void openTerminalWith(h.id)}
+                >
+                  {h.label}
+                  {!ready && <span className="muted">（未检测到）</span>}
+                </button>
+              )
+            })
+          )}
+        </div>
+      )}
+      {terminalError && <p className="error-banner">{terminalError}</p>}
+    </div>
+  ) : null
+  const terminalHint = onOpenTerminal && !terminalCapable ? (
+    <p className="empty-hint">该工作区没有项目目录，不能打开终端（KTD19）</p>
+  ) : null
   const [stopAllAlert, setStopAllAlert] = useState<string | null>(null)
   const noticeSeqRef = useRef(0)
   const showStopAllNotice = (text: string) => {
@@ -513,7 +604,9 @@ export function AgentsPanel({
       <div className="agents-empty">
         {degradedBanner}
         {noticeRegion}
-        <p className="empty-hint">尚无 Agent——在 ticket 详情点『运行』派发</p>
+        <p className="empty-hint">尚无 Agent——在 ticket 详情点『运行』派发，或打开一个终端主 agent</p>
+        {terminalMenu}
+        {terminalHint}
         {gatePopup}
         {gcBar}
         <button className="chip" onClick={onOpenHarnessSettings}>
@@ -601,6 +694,11 @@ export function AgentsPanel({
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
           <OriginChip origin={exec?.launchedBy} />
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
+          {exec?.mode === 'interactive' && terminalSessions[exec.execId] && (
+            <span className={`chip terminal-status ts-${terminalSessions[exec.execId].conn}`}>
+              {TERMINAL_CONN_LABEL[terminalSessions[exec.execId].conn]}
+            </span>
+          )}
           {agent.attachment === 'orphan' && (
             <span
               className="orphan-badge"
@@ -665,6 +763,8 @@ export function AgentsPanel({
       <div className="agents-list">
         {degradedBanner}
         {gcBar}
+        {terminalMenu}
+        {terminalHint}
         {onStopAll && groups.active.length > 0 && (
           <ConfirmStopAllButton
             running={groups.active.length}
@@ -693,7 +793,17 @@ export function AgentsPanel({
         {resumeError && <p className="error-banner">{resumeError}</p>}
         {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
         {selected && selectedExec && <OriginChip origin={selectedExec.launchedBy} />}
-        {selected && selectedExec ? (
+        {selected && selectedExec && selectedExec.mode === 'interactive' ? (
+          <TerminalPane
+            key={selectedExec.execId}
+            execId={selectedExec.execId}
+            harness={selected.harness}
+            conn={terminalSessions[selectedExec.execId]?.conn ?? 'starting'}
+            exitInfo={terminalSessions[selectedExec.execId]?.exit ?? null}
+            approvalHint={selected.harness === 'pi'}
+            onConnChange={(execId, conn, exit) => onTerminalConn?.(execId, conn, exit)}
+          />
+        ) : selected && selectedExec ? (
           <TranscriptView
             key={selectedExec.execId}
             agent={selected}
