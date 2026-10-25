@@ -45,6 +45,8 @@ fn exec_completes_after_launcher_is_killed() {
             model: None,
             launched_by: None,
             parent_agent_id: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
         },
     )
     .unwrap();
@@ -65,6 +67,8 @@ fn exec_completes_after_launcher_is_killed() {
         prompt: "go".into(),
         max_duration_secs: Some(60),
         omt_path: omt.clone(),
+        mode: omt_exec::spec::LaunchMode::Headless,
+        role: omt_exec::agents::ExecRole::Worker,
     }
     .write(&omt_exec::layout::exec_file(
         &dir,

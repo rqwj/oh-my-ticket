@@ -110,28 +110,55 @@ pub fn exec_active(runtime_dir: &Path, home_id: &str, agent_id: &str, exec_id: &
     shim_alive(exec) || (is_active(&agent) && within_launch_grace(exec))
 }
 
-/// review F6：退出确认用——所有 home 中仍在运行的 exec 数（shim 存活，或仍在
-/// 启动宽限期内）。§49 保持宽松：读不出的 home 计 0（退出确认宁可少报也不
-/// 拦着用户）；派发容量检查请用 `try_active_exec_count`（错误传播、拒绝派发）。
-pub fn active_exec_count(runtime_dir: &Path) -> usize {
-    try_active_exec_count(runtime_dir).unwrap_or(0)
+/// review F6：退出确认用——所有 home 中仍在运行的 exec 计数，按 KTD9 拆分：
+/// `terminals` = 交互式（内嵌终端），`others` = headless 派发。§49 保持宽松：
+/// 读不出的 home 计 0（退出确认宁可少报也不拦着用户）；派发容量检查请用
+/// `try_active_exec_count`（错误传播、拒绝派发，且不含终端——KTD9 交互式
+/// exec 不占派发名额）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveExecCounts {
+    pub terminals: usize,
+    pub others: usize,
+}
+
+impl ActiveExecCounts {
+    pub fn total(&self) -> usize {
+        self.terminals + self.others
+    }
+}
+
+pub fn active_exec_counts(runtime_dir: &Path) -> ActiveExecCounts {
+    try_active_exec_counts(runtime_dir).unwrap_or_default()
+}
+
+fn try_active_exec_counts(runtime_dir: &Path) -> Result<ActiveExecCounts, String> {
+    let mut counts = ActiveExecCounts::default();
+    for home_id in layout::home_ids(runtime_dir) {
+        let (agents, _) = agents::list_agents(runtime_dir, &home_id)
+            .map_err(|err| format!("home {home_id}: {err}"))?;
+        for agent in agents.iter().filter(|a| is_active(a)) {
+            let Some(exec) = latest_exec(agent) else {
+                continue;
+            };
+            if !(shim_alive(exec) || within_launch_grace(exec)) {
+                continue;
+            }
+            if exec.mode == crate::agents::ExecMode::Interactive {
+                counts.terminals += 1;
+            } else {
+                counts.others += 1;
+            }
+        }
+    }
+    Ok(counts)
 }
 
 /// §49「并发计数把读不出的 home 当 0」：容量检查路径的严格版——任一 home 的
 /// list_agents 失败（锁超时 / IO 错误）都传播错误（携带 home 身份），由调用方
-/// 拒绝派发；静默计 0 会在并发上限下超额派发。
+/// 拒绝派发；静默计 0 会在并发上限下超额派发。KTD9：交互式 exec 不占派发
+/// 名额，这里只数 headless。
 pub fn try_active_exec_count(runtime_dir: &Path) -> Result<usize, String> {
-    let mut total = 0;
-    for home_id in layout::home_ids(runtime_dir) {
-        let (agents, _) = agents::list_agents(runtime_dir, &home_id)
-            .map_err(|err| format!("home {home_id}: {err}"))?;
-        total += agents
-            .iter()
-            .filter(|a| is_active(a))
-            .filter(|a| latest_exec(a).is_some_and(|e| shim_alive(e) || within_launch_grace(e)))
-            .count();
-    }
-    Ok(total)
+    Ok(try_active_exec_counts(runtime_dir)?.others)
 }
 
 /// MCP 残留清扫用：launcher id（= exec id）对应的 exec 是否仍在运行。
@@ -371,6 +398,12 @@ mod tests {
     use crate::agents::{register_agent, update_exec, AgentRecordStatus, NewExec};
 
     fn reg(runtime: &Path, exec_id: &str) -> String {
+        reg_mode(runtime, exec_id, crate::agents::ExecMode::Headless)
+    }
+
+    /// KTD4：可指定 mode 的注册 helper——交互式 exec 的计数行为（KTD9）需要
+    /// 两种形态的记录。
+    fn reg_mode(runtime: &Path, exec_id: &str, mode: crate::agents::ExecMode) -> String {
         register_agent(
             runtime,
             "h_t",
@@ -384,6 +417,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap()
@@ -550,7 +585,7 @@ mod tests {
         .unwrap();
         assert!(exec_active(tmp.path(), "h_t", &id, "exec-tail"));
         assert_eq!(
-            active_exec_count(tmp.path()),
+            active_exec_counts(tmp.path()).total(),
             0,
             "终态 agent 不计入退出确认"
         );
@@ -955,12 +990,42 @@ mod tests {
         std::fs::create_dir_all(&lock_file).unwrap();
 
         assert_eq!(
-            active_exec_count(rt),
+            active_exec_counts(rt).total(),
             0,
             "退出确认保持宽松：读不出的 home 计 0"
         );
         let err = try_active_exec_count(rt).unwrap_err();
         assert!(err.contains("h_t"), "错误必须携带 home 身份: {err}");
         assert!(err.contains("lock"), "错误必须点名底层原因: {err}");
+    }
+
+    /// KTD9：交互式 exec 不占派发名额——`try_active_exec_count`（容量检查）
+    /// 只数 headless；`active_exec_counts`（退出确认）分别返回终端与其他。
+    /// 记录无 shim pid 且刚启动 → 拉起宽限期内视为活跃，无需真实进程。
+    #[test]
+    fn interactive_execs_do_not_consume_dispatch_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        for i in 0..4 {
+            reg_mode(
+                rt,
+                &format!("exec-term-{i}"),
+                crate::agents::ExecMode::Interactive,
+            );
+        }
+        reg(rt, "exec-headless");
+        reg_mode(rt, "exec-term-4", crate::agents::ExecMode::Interactive);
+        let counts = active_exec_counts(rt);
+        assert_eq!(counts.terminals, 5, "{counts:?}");
+        assert_eq!(counts.others, 1, "{counts:?}");
+        assert_eq!(counts.total(), 6);
+        // 容量口径：只数 headless（1 个），maxConcurrent=4 时照常放行
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        let policy = crate::policy::ExecPolicy {
+            max_concurrent: 4,
+            ..Default::default()
+        };
+        crate::policy::check_capacity(&policy, try_active_exec_count(rt).unwrap())
+            .expect("4 个交互式终端 + maxConcurrent=4：MCP/CLI 派发容量检查照常放行（KTD9）");
     }
 }

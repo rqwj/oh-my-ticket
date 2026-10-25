@@ -60,6 +60,8 @@ fn rig_at(tmp: tempfile::TempDir, home_id: &str, harness_body: &str) -> Rig {
             model: None,
             launched_by: None,
             parent_agent_id: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
         },
     )
     .unwrap();
@@ -78,6 +80,8 @@ fn rig_at(tmp: tempfile::TempDir, home_id: &str, harness_body: &str) -> Rig {
         prompt: "go".into(),
         max_duration_secs: Some(60),
         omt_path: omt(),
+        mode: omt_exec::spec::LaunchMode::Headless,
+        role: omt_exec::agents::ExecRole::Worker,
     };
     let dir = omt_exec::layout::agent_dir(&runtime, home_id, &agent.id).unwrap();
     spec.write(&omt_exec::layout::exec_file(

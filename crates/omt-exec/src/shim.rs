@@ -542,6 +542,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();

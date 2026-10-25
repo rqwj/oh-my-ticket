@@ -143,6 +143,16 @@ export interface ExecRecord {
   /** A8 / Q-7：本次派发的发起方（desktop 派发 / CLI / MCP 主控）；旧记录为
    *  null/缺省。Agents 面板据此显示发起方标签（只标 cli / mcp）。 */
   launchedBy?: 'desktop' | 'cli' | 'mcp' | null
+  /** KTD4：承载形态（旧记录缺省 = headless）。interactive = 内嵌终端。 */
+  mode?: 'headless' | 'interactive'
+  /** KTD4：角色（旧记录缺省 = worker）。master = 终端主 agent，takeover =
+   *  接管子 agent 的交互会话。 */
+  role?: 'worker' | 'master' | 'takeover'
+  /** KTD4/R13：harness 当前的会话引用（恢复句柄；`/clear`、`/resume` 切换时
+   *  由 hook 更新）。与终态归档的 harnessSessionId 分开。 */
+  harnessSessionRef?: string | null
+  /** KTD18/R23：接管结束后待用户裁决 ticket 状态。 */
+  pendingStatusDecision?: boolean
 }
 
 export interface AgentRecord {

@@ -90,6 +90,8 @@ fn request<'a>(
         target_agent_id: None,
         parent_agent_id: None,
         max_duration: Some(Duration::from_secs(60)),
+        mode: omt_exec::spec::LaunchMode::Headless,
+        role: omt_exec::agents::ExecRole::Worker,
     }
 }
 
@@ -108,7 +110,7 @@ fn launch_returns_once_harness_is_spawned_and_exec_finishes_later() {
         &request(&runtime, &home_path, &omt),
     )
     .unwrap();
-    assert_eq!(outcome.run_id, "RUN-1");
+    assert_eq!(outcome.run_id.as_deref(), Some("RUN-1"));
     let at_return = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
         .unwrap()
         .unwrap();
@@ -154,6 +156,90 @@ fn launch_returns_once_harness_is_spawned_and_exec_finishes_later() {
             break;
         }
         assert!(Instant::now() < shim_deadline, "shim 未在 30s 内退出");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::process::Command::new(&omt)
+        .args(["--runtime-dir", runtime.to_str().unwrap(), "daemon-stop"])
+        .status();
+}
+
+/// KTD4 / U4：Workspace 目标 + interactive 模式（内嵌终端主 agent 的启动
+/// 路径）：不碰任何 run RPC、不创建 run；记录与 spec 里 mode/role 如实落盘；
+/// 同一 agent 活跃期间追加 exec 被 busy 规则拒绝（AE2 后端部分）。PTY 宿主
+/// 在 U5 落地——此处 shim 仍走管道路径，假 harness 照常 spawn/退出。
+#[test]
+fn workspace_interactive_launch_skips_runs_and_rejects_concurrent_append() {
+    let (t, runtime, home_path) = setup("sleep 5\nexit 0");
+    let _serial = isolated(t.path());
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon {
+        calls: Mutex::new(vec![]),
+    };
+    let mut req = request(&runtime, &home_path, &omt);
+    req.target = omt_exec::executor::LaunchTarget::Workspace;
+    req.mode = omt_exec::spec::LaunchMode::Interactive {
+        cols: 120,
+        rows: 36,
+    };
+    req.role = omt_exec::agents::ExecRole::Master;
+    req.unattended = false;
+    let outcome = omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req)
+        .expect("Workspace 目标应可启动");
+
+    assert_eq!(outcome.run_id, None, "Workspace 目标不创建 run");
+    let calls = fake.calls.lock().unwrap();
+    assert!(
+        calls.is_empty(),
+        "Workspace 目标不得发起任何 daemon RPC（run/node 全跳过）：{calls:?}"
+    );
+    drop(calls);
+
+    let agent = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
+        .unwrap()
+        .unwrap();
+    let exec = &agent.execs[0];
+    assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
+    assert_eq!(exec.role, omt_exec::agents::ExecRole::Master);
+    assert_eq!(exec.run_id, None);
+
+    // spec 落盘形态：v2 + interactive（初始尺寸）+ master
+    let spec_path = runtime
+        .join("agents/h_test")
+        .join(&outcome.agent_id)
+        .join(format!("{}.spec.json", outcome.exec_id));
+    let spec_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path).unwrap()).unwrap();
+    assert_eq!(spec_raw["schemaVersion"], 2, "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["kind"], "interactive", "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["cols"], 120, "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["rows"], 36, "{spec_raw}");
+    assert_eq!(spec_raw["role"], "master", "{spec_raw}");
+    assert_eq!(spec_raw["runId"], serde_json::Value::Null, "{spec_raw}");
+
+    // AE2 后端：同一 agent 的交互式 exec 仍活跃，任何再追加都被 busy 规则拒绝
+    let mut again = request(&runtime, &home_path, &omt);
+    again.target = omt_exec::executor::LaunchTarget::Workspace;
+    again.mode = omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+    again.role = omt_exec::agents::ExecRole::Master;
+    again.target_agent_id = Some(&outcome.agent_id);
+    let err = omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &again)
+        .unwrap_err();
+    assert!(
+        err.contains("仍在运行") || err.contains("并发"),
+        "活跃 agent 的追加 exec 必须被 busy 规则拒绝：{err}"
+    );
+
+    // 收尾：停止 → 等 shim 退出 → 停 daemon
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let agent = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
+            .unwrap()
+            .unwrap();
+        if !omt_exec::control::shim_alive(&agent.execs[0]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "shim 未在 30s 内退出");
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = std::process::Command::new(&omt)

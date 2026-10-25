@@ -414,7 +414,8 @@ export async function execAttach(options: {
 export interface ExecStartOutcome {
   execId: string
   agentId: string
-  runId: string
+  /** KTD4：Workspace 目标（内嵌终端）不创建 run → null */
+  runId: string | null
   /** 非阻断警告（如绑定写失败）——成功后作为 Agents 面持久警告条 */
   warnings: string[]
 }

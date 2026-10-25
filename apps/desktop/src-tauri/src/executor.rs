@@ -165,6 +165,8 @@ pub async fn exec_start(
                     max_duration: omt_exec::desktop_settings::desktop_max_duration(
                         &loaded.settings,
                     ),
+                    mode: omt_exec::spec::LaunchMode::Headless,
+                    role: omt_exec::agents::ExecRole::Worker,
                 },
             )?;
             follow(

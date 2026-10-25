@@ -58,6 +58,29 @@ pub enum AgentAttachment {
     Orphan,
 }
 
+/// KTD4：exec 的承载形态。headless=现有管道执行（stdin 空、jsonl 输出流）；
+/// interactive=PTY 上的原生 TUI（内嵌终端主 agent / 接管会话，U5 的宿主）。
+/// 初始 cols/rows 只进 launch spec，不进记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecMode {
+    #[default]
+    Headless,
+    Interactive,
+}
+
+/// KTD4：exec 的角色。master=内嵌终端主 agent（可派发的独立身份，U11）；
+/// takeover=接管已停止子 agent 的交互会话（U13）；worker=其余（含被派发的
+/// headless 子 agent）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecRole {
+    #[default]
+    Worker,
+    Master,
+    Takeover,
+}
+
 /// 一次执行（exec）的持久记录——transcript header 的镜像；二者的归组键是
 /// agentId / execId（transcripts/<home-id>/<execId>.jsonl）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -113,6 +136,21 @@ pub struct ExecRecord {
     /// Q-7：本次派发的发起方（desktop / cli / mcp）；子项目 2 之前的旧记录为 None。
     #[serde(default)]
     pub launched_by: Option<crate::policy::LaunchOrigin>,
+    /// KTD4：承载形态（旧记录 serde default = headless）。
+    #[serde(default)]
+    pub mode: ExecMode,
+    /// KTD4：角色（旧记录 serde default = worker）。
+    #[serde(default)]
+    pub role: ExecRole,
+    /// KTD4/R13：harness 当前的会话引用（claude `--resume` 等续接句柄；TUI 内
+    /// `/clear`、`/resume` 切换会话时由 U7 的 hook 更新）。与
+    /// harness_session_id（终态归档的上次会话）分开：恢复用最新观察值。
+    #[serde(default)]
+    pub harness_session_ref: Option<String>,
+    /// KTD18/R23：接管 exec 结束后待用户裁决 ticket 状态（裁决完成或节点已
+    /// 删除后清除；桌面端下次打开/刷新 agents 时弹裁决对话框）。
+    #[serde(default)]
+    pub pending_status_decision: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -266,6 +304,9 @@ pub struct NewExec {
     pub launched_by: Option<crate::policy::LaunchOrigin>,
     /// Q-7：仅 register_agent 使用（续跑沿用 agent 既有的父关系）。
     pub parent_agent_id: Option<String>,
+    /// KTD4：承载形态与角色（headless 子 agent = 默认值）。
+    pub mode: ExecMode,
+    pub role: ExecRole,
 }
 
 /// 注册新 Agent：分配持久单调序号（display_name = `Agent N`），以
@@ -309,6 +350,8 @@ pub fn register_agent(
                 binary_args: new_exec.binary_args.clone(),
                 model: new_exec.model.clone(),
                 launched_by: new_exec.launched_by,
+                mode: new_exec.mode,
+                role: new_exec.role,
                 ..Default::default()
             }],
         };
@@ -362,6 +405,8 @@ pub fn append_exec(
             binary_args: new_exec.binary_args.clone(),
             model: new_exec.model.clone(),
             launched_by: new_exec.launched_by,
+            mode: new_exec.mode,
+            role: new_exec.role,
             ..Default::default()
         });
         agent.status = AgentRecordStatus::Starting;
@@ -1051,6 +1096,19 @@ mod tests {
         assert_eq!(rec.usage_caliber, None, "旧记录无口径标记");
     }
 
+    /// KTD4：v1 时代的 agent.json / exec 记录没有 mode / role /
+    /// harnessSessionRef / pendingStatusDecision——serde default 全部可读，
+    /// mode=headless、role=worker（交互式字段在 U4 才引入）。
+    #[test]
+    fn legacy_exec_record_without_ktd4_fields_reads_as_headless_worker() {
+        let json = r#"{"execId":"exec-v1","nodeId":null,"runId":"RUN-9","startedAt":"1","exitCode":null,"killReason":null,"failureDetail":null,"harnessSessionId":null,"transcriptFile":null,"binaryPath":null,"binaryArgs":[],"pid":null,"processStartId":null}"#;
+        let rec: ExecRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(rec.mode, ExecMode::Headless);
+        assert_eq!(rec.role, ExecRole::Worker);
+        assert_eq!(rec.harness_session_ref, None);
+        assert!(!rec.pending_status_decision);
+    }
+
     fn temp_runtime() -> (tempfile::TempDir, PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().to_path_buf();
@@ -1115,6 +1173,8 @@ mod tests {
             model: None,
             launched_by: None,
             parent_agent_id: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
         }
     }
 

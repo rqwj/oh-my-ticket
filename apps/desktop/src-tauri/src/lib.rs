@@ -205,7 +205,7 @@ pub fn run() {
                 return;
             }
             let runtime_dir = daemon::runtime_dir();
-            let running = omt_exec::control::active_exec_count(&runtime_dir);
+            let running = omt_exec::control::active_exec_counts(&runtime_dir).total();
             if running == 0 {
                 return;
             }
@@ -372,7 +372,7 @@ pub fn run() {
                         return;
                     }
                     let runtime_dir = daemon::runtime_dir();
-                    let running = omt_exec::control::active_exec_count(&runtime_dir);
+                    let running = omt_exec::control::active_exec_counts(&runtime_dir).total();
                     if running == 0 {
                         return;
                     }

@@ -1144,7 +1144,8 @@ pub fn wait_for<T>(mut check: impl FnMut() -> Option<T>, timeout: Duration) -> O
 pub struct ExecStartOutcome {
     pub exec_id: String,
     pub agent_id: String,
-    pub run_id: String,
+    /// KTD4：Workspace 目标（交互式终端）不创建 run → None
+    pub run_id: Option<String>,
     /// 非阻断警告（如绑定写失败）；弹窗显示为持久警告条。
     pub warnings: Vec<String>,
 }
@@ -1222,18 +1223,20 @@ fn no_members_error(node_id: &str, node: &serde_json::Value) -> String {
     "无未完成可执行成员".into()
 }
 
-/// Q-9：派发目标。Node = 与桌面端相同的成员收集 + run 复用；Run = 直接用给定 run。
+/// Q-9：派发目标。Node = 与桌面端相同的成员收集 + run 复用；Run = 直接用给定 run；
+/// Workspace = KTD4 不挂 ticket 和 run（内嵌终端主 agent——cwd 由 homePath 推导）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchTarget<'a> {
     Node(&'a str),
     Run(&'a str),
+    Workspace,
 }
 
 impl LaunchTarget<'_> {
     pub fn node_id(&self) -> Option<&str> {
         match self {
             LaunchTarget::Node(id) => Some(id),
-            LaunchTarget::Run(_) => None,
+            LaunchTarget::Run(_) | LaunchTarget::Workspace => None,
         }
     }
 }
@@ -1245,7 +1248,8 @@ pub(crate) struct DispatchPlan {
     /// ⑤ 已注册/续接的 agent 记录。
     pub agent: agents::AgentRecord,
     pub exec_id: String,
-    pub run_id: String,
+    /// KTD4：Workspace 目标（交互式终端）不创建 run → None
+    pub run_id: Option<String>,
     /// 补偿表门：仅本次新建的 run 才允许 cancel（复用 run 绝不）。
     pub run_was_newly_created: bool,
     /// 非阻断警告（绑定写失败等）。
@@ -1274,6 +1278,8 @@ pub(crate) fn dispatch_daemon_side(
     resume_session: Option<&str>,
     target_agent_id: Option<&str>,
     parent_agent_id: Option<&str>,
+    mode: crate::spec::LaunchMode,
+    role: crate::agents::ExecRole,
 ) -> Result<DispatchPlan, String> {
     let dispatch_id = format!(
         "d-{}-{}",
@@ -1281,7 +1287,8 @@ pub(crate) fn dispatch_daemon_side(
         omt_harness::atomic_json::unique_suffix()
     );
 
-    // ① 预检（仅 Node 目标）；Run 目标的 run 由调用方给定，③ 直接使用
+    // ① 预检（仅 Node 目标）；Run 目标的 run 由调用方给定，③ 直接使用；
+    // Workspace 目标（KTD4）不挂 ticket 和 run，③④ 整段跳过
     let (members, active_runs, reused_pending_item) = match target {
         LaunchTarget::Node(node_id) => {
             let node_resp = rpc(
@@ -1309,6 +1316,7 @@ pub(crate) fn dispatch_daemon_side(
             (members, active_runs, reused_pending_item)
         }
         LaunchTarget::Run(run_id) => (Vec::new(), vec![run_id.to_string()], false),
+        LaunchTarget::Workspace => (Vec::new(), Vec::new(), false),
     };
 
     // ② node/execute：仅桌面端（adapter_only，P-3）发起的 Node 目标调用；
@@ -1369,9 +1377,11 @@ pub(crate) fn dispatch_daemon_side(
         }
     }
 
-    // ③ ensure-run
-    let (run_id, run_was_newly_created) = if let Some(existing) = active_runs.first() {
-        (existing.clone(), false)
+    // ③ ensure-run（Workspace 目标跳过：没有 run，也就没有租约与补偿目标）
+    let (run_id, run_was_newly_created) = if matches!(target, LaunchTarget::Workspace) {
+        (None, false)
+    } else if let Some(existing) = active_runs.first() {
+        (Some(existing.clone()), false)
     } else {
         let resp = rpc(
             "run/create",
@@ -1388,33 +1398,38 @@ pub(crate) fn dispatch_daemon_side(
             .as_str()
             .ok_or("run/create 响应缺少 run.runId（daemon 契约漂移）")?
             .to_string();
-        (created, true)
+        (Some(created), true)
     };
+    let run_id_ref = run_id.as_deref();
 
     // ④ run/control start（仅 pending）。F-EXEC-7：③ 之后的每个失败点
     // （run/get 失败 / start 失败 / paused、interrupted 及未知状态拒绝）统一
     // 过补偿表——run 是本次新建时 cancel，不留无人认领的 pending run；复用
     // run 的 cancel 门关死（run_was_newly_created=false）。
     let fail_post_run = |err: String| -> String {
-        compensate_new_run(rpc, home_id, &run_id, run_was_newly_created);
+        compensate_new_run(rpc, home_id, run_id_ref, run_was_newly_created);
         err
     };
-    let run_status = match rpc(
-        "run/get",
-        serde_json::json!({"homeId": home_id, "runId": run_id}),
-    ) {
-        Ok(resp) => resp["run"]["status"]
-            .as_str()
-            .unwrap_or("pending")
-            .to_string(),
-        Err(err) => return Err(fail_post_run(err)),
+    let run_status = match run_id_ref {
+        None => String::new(), // Workspace：无 run，④ 整段跳过
+        Some(run_id) => match rpc(
+            "run/get",
+            serde_json::json!({"homeId": home_id, "runId": run_id}),
+        ) {
+            Ok(resp) => resp["run"]["status"]
+                .as_str()
+                .unwrap_or("pending")
+                .to_string(),
+            Err(err) => return Err(fail_post_run(err)),
+        },
     };
     match run_status.as_str() {
+        "" => {} // Workspace：无 run，无事可做
         "pending" => {
             if let Err(err) = rpc(
                 "run/control",
                 serde_json::json!({
-                    "homeId": home_id, "runId": run_id, "action": "start",
+                    "homeId": home_id, "runId": run_id_ref, "action": "start",
                     "commandId": format!("{dispatch_id}:start"),
                 }),
             ) {
@@ -1424,25 +1439,33 @@ pub(crate) fn dispatch_daemon_side(
         "running" => {} // 复用：跳过 start
         "paused" | "interrupted" => {
             return Err(fail_post_run(format!(
-                "run {run_id} 是 {run_status}，需在弹窗中选择 resume/retry 或取消"
-            )));
+                "run {} 是 {run_status}，需在弹窗中选择 resume/retry 或取消",
+                run_id_ref.unwrap_or_default()
+            )))
         }
         other => {
             return Err(fail_post_run(format!(
-                "run {run_id} 状态 {other}，无法派发"
+                "run {} 状态 {other}，无法派发",
+                run_id_ref.unwrap_or_default()
             )))
         }
     }
 
-    let prompt = DISPATCH_PROMPT
-        .replace("{run_id}", &run_id)
-        .replace("{home_id}", home_id)
-        .replace(
-            "{tool_hint}",
-            harness::descriptor_of(provider_id)
-                .map(|d| d.tool_hint)
-                .unwrap_or(""),
-        );
+    let prompt = if run_id.is_some() {
+        DISPATCH_PROMPT
+            .replace("{run_id}", run_id_ref.unwrap_or_default())
+            .replace("{home_id}", home_id)
+            .replace(
+                "{tool_hint}",
+                harness::descriptor_of(provider_id)
+                    .map(|d| d.tool_hint)
+                    .unwrap_or(""),
+            )
+    } else {
+        // KTD4：Workspace / interactive 没有 run 可认领；主 agent 的上下文由
+        // KTD21 的 harness 参数注入（U7），不经 prompt.md
+        String::new()
+    };
     let prompt_file = harness::prompt_file_path(&agent_dir, &exec_id, plan.prompt_channel);
     let args = harness::compose_launch_args(
         &plan,
@@ -1457,7 +1480,7 @@ pub(crate) fn dispatch_daemon_side(
     let new_exec = crate::agents::NewExec {
         exec_id: exec_id.clone(),
         node_id: target.node_id().map(str::to_string),
-        run_id: Some(run_id.clone()),
+        run_id: run_id.clone(),
         binary_path: Some(plan.program.display().to_string()),
         // 与 transcript header 的 session_start args 镜像（含 prompt——
         // desktop 模板 + run_id，非敏感；secrets 见 sanitize_args 纪律）
@@ -1466,6 +1489,8 @@ pub(crate) fn dispatch_daemon_side(
         model: model.map(str::to_string),
         launched_by: Some(origin),
         parent_agent_id: parent_agent_id.map(str::to_string),
+        mode: mode.exec_mode(),
+        role,
     };
     let registered = match target_agent_id {
         Some(target) => agents::append_exec(runtime_dir, home_id, target, provider_id, new_exec),
@@ -1474,12 +1499,12 @@ pub(crate) fn dispatch_daemon_side(
     let agent = match registered {
         Ok(agent) => agent,
         Err(err) => {
-            compensate_new_run(rpc, home_id, &run_id, run_was_newly_created);
+            compensate_new_run(rpc, home_id, run_id_ref, run_was_newly_created);
             return Err(err);
         }
     };
 
-    // ⑥ 绑定写入（写失败 → 警告不阻断）；Q-9：Run 目标不写 binding
+    // ⑥ 绑定写入（写失败 → 警告不阻断）；Q-9：Run / Workspace 目标不写 binding
     let warnings: Vec<String> = match target {
         LaunchTarget::Node(node_id) => {
             agents::write_binding(runtime_dir, home_id, node_id, &agent.id)
@@ -1488,7 +1513,7 @@ pub(crate) fn dispatch_daemon_side(
                 .into_iter()
                 .collect()
         }
-        LaunchTarget::Run(_) => Vec::new(),
+        LaunchTarget::Run(_) | LaunchTarget::Workspace => Vec::new(),
     };
 
     Ok(DispatchPlan {
@@ -1502,16 +1527,16 @@ pub(crate) fn dispatch_daemon_side(
     })
 }
 
-/// 补偿表（§3.3）：仅 cancel 本次新建的 run。cancel 与链上其余步骤同走
-/// `rpc` seam（测试据此断言补偿行为）。pub(crate)：launcher 的 ⑨ 失败路径
-/// 复用。
+/// 补偿表（§3.3）：仅 cancel 本次新建的 run（KTD4：Workspace 目标没有 run，
+/// `None` 直接 no-op）。cancel 与链上其余步骤同走 `rpc` seam（测试据此断言
+/// 补偿行为）。pub(crate)：launcher 的 ⑨ 失败路径复用。
 pub(crate) fn compensate_new_run(
     rpc: DaemonRpc<'_>,
     home_id: &str,
-    run_id: &str,
+    run_id: Option<&str>,
     was_newly_created: bool,
 ) {
-    if was_newly_created {
+    if let (true, Some(run_id)) = (was_newly_created, run_id) {
         let _ = rpc(
             "run/control",
             serde_json::json!({"homeId": home_id, "runId": run_id, "action": "cancel"}),
@@ -1529,7 +1554,7 @@ pub(crate) fn fail_and_compensate(
     home_id: &str,
     agent_id: &str,
     exec_id: &str,
-    run_id: &str,
+    run_id: Option<&str>,
     run_was_newly_created: bool,
     err: String,
 ) -> String {
@@ -2328,6 +2353,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2435,6 +2462,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2510,6 +2539,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2589,6 +2620,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2654,6 +2687,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2723,6 +2758,8 @@ mod tests {
                     model: None,
                     launched_by: None,
                     parent_agent_id: None,
+                    mode: crate::agents::ExecMode::Headless,
+                    role: crate::agents::ExecRole::Worker,
                 },
             )
             .unwrap();
@@ -2787,6 +2824,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2857,6 +2896,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -2918,6 +2959,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -3189,6 +3232,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -3241,6 +3286,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -3301,6 +3348,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -3690,7 +3739,7 @@ mod tests {
         let outcome = ExecStartOutcome {
             exec_id: "exec-1".into(),
             agent_id: "agent-1".into(),
-            run_id: "run-1".into(),
+            run_id: Some("run-1".into()),
             warnings: vec!["w".into()],
         };
         let value = serde_json::to_value(&outcome).unwrap();
@@ -3896,6 +3945,8 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         );
         let err = result.expect_err("register_agent 写失败应使 dispatch_daemon_side 失败");
 
@@ -3946,6 +3997,8 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect_err("run/control start 失败应使 dispatch_daemon_side 失败");
         assert_eq!(err, "daemon 拒绝 start", "错误消息应原样透传");
@@ -3991,6 +4044,8 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect_err("paused run 应使 dispatch_daemon_side 失败");
         assert!(err.contains("paused"), "{err}");
@@ -4056,6 +4111,8 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("daemon 侧步骤应成功（MCP 注入已移入 shim）");
 
@@ -4082,7 +4139,7 @@ mod tests {
             "h_test",
             &plan.agent.id,
             &plan.exec_id,
-            &plan.run_id,
+            plan.run_id.as_deref(),
             plan.run_was_newly_created,
             "spec write failed".to_string(),
         );
@@ -4122,6 +4179,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -4145,7 +4204,7 @@ mod tests {
             "h_kr",
             &agent.id,
             "exec-kr",
-            "RUN-KR",
+            Some("RUN-KR"),
             false,
             "记录 exec-shim 身份失败".to_string(),
         );
@@ -4197,6 +4256,8 @@ mod tests {
                 target_agent_id: None,
                 parent_agent_id: None,
                 max_duration: Some(DEFAULT_MAX_DURATION),
+                mode: crate::spec::LaunchMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .expect_err("shim 拉起失败应使 launch 失败");
@@ -4265,6 +4326,8 @@ mod tests {
                 target_agent_id: None,
                 parent_agent_id: None,
                 max_duration: Some(DEFAULT_MAX_DURATION),
+                mode: crate::spec::LaunchMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .expect_err("shim 退出且未标 Failed 应使 launch 同步失败");
@@ -4318,10 +4381,12 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("复用 run 的 daemon 侧步骤应成功");
         assert!(!plan.run_was_newly_created);
-        assert_eq!(plan.run_id, "run-existing");
+        assert_eq!(plan.run_id.as_deref(), Some("run-existing"));
 
         // 链上失败走补偿：复用 run 的 cancel 门关死
         let _ = fail_and_compensate(
@@ -4330,7 +4395,7 @@ mod tests {
             "h_test",
             &plan.agent.id,
             &plan.exec_id,
-            &plan.run_id,
+            plan.run_id.as_deref(),
             plan.run_was_newly_created,
             "launch failed".to_string(),
         );
@@ -4385,9 +4450,11 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("复用 run 派发应成功");
-        assert_eq!(plan.run_id, "run-existing");
+        assert_eq!(plan.run_id.as_deref(), Some("run-existing"));
         assert!(
             !fake.method_names().iter().any(|m| m == "node/execute"),
             "pending item 由 exec 自己认领，不得经 node/execute 被桌面端身份抢占: {:?}",
@@ -4420,6 +4487,8 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::spec::LaunchMode::Headless,
+                crate::agents::ExecRole::Worker,
             )
             .expect("派发应成功");
             assert!(
@@ -4455,9 +4524,11 @@ mod tests {
             None,
             None,
             Some("agent-master"),
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("Run 目标派发应成功");
-        assert_eq!(plan.run_id, "RUN-0042");
+        assert_eq!(plan.run_id.as_deref(), Some("RUN-0042"));
         assert!(
             !plan.run_was_newly_created,
             "给定的 run 绝不能被补偿 cancel"
@@ -4503,6 +4574,8 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::spec::LaunchMode::Headless,
+                crate::agents::ExecRole::Worker,
             )
             .expect_err(status);
             assert!(err.contains(status), "{err}");
@@ -4542,6 +4615,8 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::spec::LaunchMode::Headless,
+                crate::agents::ExecRole::Worker,
             )
             .expect("派发应成功");
             assert!(
@@ -4580,12 +4655,14 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("daemon 侧步骤应成功");
 
         assert!(plan.exec_id.starts_with("exec-"));
         assert_eq!(plan.agent.id, format!("agent-{}", plan.exec_id));
-        assert_eq!(plan.run_id, "run-new-e");
+        assert_eq!(plan.run_id.as_deref(), Some("run-new-e"));
         assert!(plan.run_was_newly_created);
         assert!(plan.warnings.is_empty());
         // F-PROMPT：runId/homeId 与 per-harness 调用提示进模板（砍掉模型自查轮）
@@ -4697,6 +4774,8 @@ mod tests {
             None,
             Some("agent-x"),
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect_err("done ticket 不可派发");
         assert_eq!(
@@ -4727,6 +4806,8 @@ mod tests {
             None,
             None,
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect_err("空子树不可派发");
         assert_eq!(err, "无未完成可执行成员");
@@ -4832,6 +4913,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -4867,6 +4950,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -4983,6 +5068,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5003,6 +5090,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5106,6 +5195,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5149,6 +5240,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5220,6 +5313,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5300,6 +5395,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5362,6 +5459,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5398,6 +5497,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5467,6 +5568,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5519,6 +5622,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5559,6 +5664,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5644,6 +5751,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5683,6 +5792,8 @@ mod tests {
             None,
             Some(&agent.id),
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .unwrap_err();
         assert!(err.contains("仍在运行"), "{err}");
@@ -5707,6 +5818,8 @@ mod tests {
             None,
             Some(&agent.id),
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .expect("定向派发应成功");
         assert_eq!(plan.agent.id, agent.id, "不新建 agent");
@@ -5736,6 +5849,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -5768,6 +5883,8 @@ mod tests {
             None,
             Some(&agent.id),
             None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
         )
         .unwrap_err();
         assert!(err.contains("不受控"), "{err}");
@@ -5808,6 +5925,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -6019,6 +6138,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();

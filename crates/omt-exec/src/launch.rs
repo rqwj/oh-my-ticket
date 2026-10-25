@@ -39,6 +39,10 @@ pub struct LaunchRequest<'a> {
     pub parent_agent_id: Option<&'a str>,
     /// KTD5：`None` = 不限时（desktop.json 里对应项为 null 时）
     pub max_duration: Option<Duration>,
+    /// KTD4：承载形态（interactive 携带初始 cols/rows；默认 headless）
+    pub mode: crate::spec::LaunchMode,
+    /// KTD4：角色（默认 worker）。
+    pub role: crate::agents::ExecRole,
 }
 
 enum Ready {
@@ -133,6 +137,8 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         req.resume_session,
         req.target_agent_id,
         req.parent_agent_id,
+        req.mode,
+        req.role,
     )?;
     // ⑤ 之后失败的补偿序列（补偿表：failure_detail 落档 + Agent 转 Failed +
     // 仅 cancel 本次新建 run）——⑦⑧ 两个失败点共用。
@@ -143,7 +149,7 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
             home_id,
             &plan.agent.id,
             &plan.exec_id,
-            &plan.run_id,
+            plan.run_id.as_deref(),
             plan.run_was_newly_created,
             err,
         )
@@ -158,13 +164,15 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         exec_id: plan.exec_id.clone(),
         harness: req.harness.to_string(),
         node_id: req.target.node_id().map(str::to_string),
-        run_id: Some(plan.run_id.clone()),
+        run_id: plan.run_id.clone(),
         unattended: req.unattended,
         model: req.model.map(str::to_string),
         resume_session: req.resume_session.map(str::to_string),
         prompt: plan.prompt,
         max_duration_secs: max_duration.map(|d| d.as_secs()),
         omt_path: req.omt_bin.to_path_buf(),
+        mode: req.mode,
+        role: req.role,
     };
     if let Err(err) = spec.write(&layout::exec_file(
         &plan.agent_dir,
@@ -230,7 +238,12 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
             return Err(compensate(detail));
         }
         Ready::Stopped => {
-            compensate_new_run(rpc, home_id, &plan.run_id, plan.run_was_newly_created);
+            compensate_new_run(
+                rpc,
+                home_id,
+                plan.run_id.as_deref(),
+                plan.run_was_newly_created,
+            );
             return Err("执行在 harness 拉起前已被停止".into());
         }
         Ready::Timeout => warnings.push(format!(
@@ -437,6 +450,8 @@ mod tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap()
@@ -616,6 +631,8 @@ mod policy_gate_tests {
             target_agent_id: None,
             parent_agent_id: None,
             max_duration: Some(crate::executor::DEFAULT_MAX_DURATION),
+            mode: crate::spec::LaunchMode::Headless,
+            role: crate::agents::ExecRole::Worker,
         }
     }
 
@@ -711,6 +728,8 @@ mod policy_gate_tests {
                 model: None,
                 launched_by: None,
                 parent_agent_id: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
