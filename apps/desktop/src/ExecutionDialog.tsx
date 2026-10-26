@@ -136,7 +136,12 @@ export function ExecutionDialog({
   const [slow, setSlow] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const enabledHarnesses = useMemo(() => (harnesses ?? []).filter(h => h.enabled), [harnesses])
+  // F-TERM-56：claude 暂只支持内嵌终端（后台派发无 MCP 注入 / 流适配器，
+  // U14 才接入）——从后台派发弹窗过滤，服务端 launch::start 同样拒绝
+  const enabledHarnesses = useMemo(
+    () => (harnesses ?? []).filter(h => h.enabled && h.id !== 'claude'),
+    [harnesses],
+  )
   const selectedEntry = enabledHarnesses.find(h => h.id === effectiveHarness) ?? null
   const needsAck = effectiveHarness !== '' && !ackMap[effectiveHarness]
   const members = useMemo(() => collectRunMembers(nodes, nodeId), [nodes, nodeId])
@@ -174,7 +179,7 @@ export function ExecutionDialog({
         // 默认选中（U9 优先级）：绑定 agent.harness > bag defaultHarness >
         // 首个 enabled。绑定悬空（agent 不在列表）或数据降级（parseFailed）
         // 时按无绑定处理——不做悬空判定、不覆盖默认链路。
-        const enabled = list.filter(h => h.enabled)
+        const enabled = list.filter(h => h.enabled && h.id !== 'claude')
         if (enabled.length === 0) return
         let boundHit: ResolvedBinding | null = null
         let boundHitAgent: AgentRecord | null = null

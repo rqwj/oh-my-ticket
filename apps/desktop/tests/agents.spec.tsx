@@ -1116,7 +1116,7 @@ describe('U10 store：终端重连与恢复', () => {
     invokeMock.mockResolvedValue({})
   })
 
-  it('refreshAgents 见到活动的交互式 exec → 登记会话并 attach（重连中 → 已连接）', async () => {
+  it('F-TERM-26：refreshAgents 见到活动的交互式 exec 只登记条目（不占连接）', async () => {
     const interactiveAgent: AgentRecord = {
       ...makeAgent('agent-t1', 'exec-t1', { status: 'running' }),
       harness: 'claude',
@@ -1130,25 +1130,22 @@ describe('U10 store：终端重连与恢复', () => {
       if (cmd === 'agents_list') {
         return Promise.resolve({ agents: [interactiveAgent], agentSeq: 1, parseFailed: false })
       }
-      if (cmd === 'terminal_attach') {
-        return Promise.resolve({ status: 'attached', offset: 0 })
-      }
       return Promise.resolve({})
     })
     const { result } = await setupStore()
     await act(async () => {
       await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
     })
-    // attach 调用带 execId（重连语义）
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('terminal_attach', expect.objectContaining({ execId: 'exec-t1' }))
+    // 条目登记为 reconnecting；store 绝不 attach（面板选中时才连接）
+    expect(result.current.state.terminalSessions['exec-t1']).toEqual({
+      execId: 'exec-t1',
+      agentId: 'agent-t1',
+      conn: 'reconnecting',
     })
-    await waitFor(() => {
-      expect(result.current.state.terminalSessions['exec-t1']?.conn).toBe('attached')
-    })
+    expect(invokeMock).not.toHaveBeenCalledWith('terminal_attach', expect.anything())
   })
 
-  it('F-PB-1：重复 refreshAgents 不重复 attach（不踢掉面板的活跃连接）', async () => {
+  it('F-PB-1/F-TERM-26：重复 refreshAgents 绝不 attach（store 不占连接）', async () => {
     const interactiveAgent: AgentRecord = {
       ...makeAgent('agent-t9', 'exec-t9', { status: 'running' }),
       harness: 'claude',
@@ -1158,14 +1155,9 @@ describe('U10 store：终端重连与恢复', () => {
         role: 'master',
       }],
     }
-    const attachCalls: string[] = []
-    invokeMock.mockImplementation((cmd: string, args?: { execId?: string }) => {
+    invokeMock.mockImplementation((cmd: string) => {
       if (cmd === 'agents_list') {
         return Promise.resolve({ agents: [interactiveAgent], agentSeq: 1, parseFailed: false })
-      }
-      if (cmd === 'terminal_attach') {
-        attachCalls.push(args?.execId ?? '?')
-        return Promise.resolve({ status: 'attached', offset: 0 })
       }
       return Promise.resolve({})
     })
@@ -1173,17 +1165,12 @@ describe('U10 store：终端重连与恢复', () => {
     await act(async () => {
       await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
     })
-    await waitFor(() => expect(attachCalls).toEqual(['exec-t9']))
-    // 再次非静默刷新（窗口聚焦 / 派发后重拉的形态）——宿主端单客户端语义
-    // 下，重复 attach 会踢掉面板的活跃连接
-    await act(async () => {
-      await result.current.refreshAgents()
-    })
-    await act(async () => {
-      await result.current.refreshAgents()
-    })
-    expect(attachCalls).toEqual(['exec-t9'], '同一 exec 只应 attach 一次（F-PB-1）')
-    expect(result.current.state.terminalSessions['exec-t9']?.conn).toBe('attached')
+    // 多次非静默刷新（窗口聚焦 / 派发后重拉的形态）——store 从不占连接
+    //（重复 attach 会踢掉面板的活跃连接）
+    await act(async () => { await result.current.refreshAgents() })
+    await act(async () => { await result.current.refreshAgents() })
+    expect(invokeMock).not.toHaveBeenCalledWith('terminal_attach', expect.anything())
+    expect(result.current.state.terminalSessions['exec-t9']?.conn).toBe('reconnecting')
   })
 
   it('resumeTerminalSession：成功后登记新会话并选中；失败返回 false', async () => {

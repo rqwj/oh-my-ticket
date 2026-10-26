@@ -74,19 +74,31 @@ export function derivedTerminalConn(
 ): { conn: TerminalSessionState['conn']; exit: { code: number | null; killReason: string | null } | undefined } {
   const exec = latestExecOf(agent)
   const session = exec ? sessions[exec.execId] : undefined
-  if (session) return { conn: session.conn, exit: session.exit }
   const code = exec?.exitCode ?? null
   const killReason = exec?.killReason ?? null
+  // F-TERM-77：exec 记录的终态永远赢过会话条目——面板不在场时没人收
+  // exit 帧，会话里的 attached 会把已退出的会话永远显示成「已连接」，
+  // 再选中时按 attached attach 得到 stale，又把正常退出误报成「无法恢复」。
+  const terminal = agent.status === 'exited' || agent.status === 'killed' || agent.status === 'failed'
+  if (terminal) {
+    // agent 记录的 failed（含 exitCode null、failureDetail 形态）就是异常
+    // 退出；exited/killed 按 exitCode/killReason 分正常 / 异常
+    const failed = agent.status === 'failed'
+      || killReason === 'maxduration'
+      || (killReason !== null && killReason.startsWith('external-'))
+      || (code !== null && code !== 0)
+    if (failed) {
+      return { conn: 'failed', exit: { code, killReason } }
+    }
+    return { conn: 'exited', exit: { code, killReason } }
+  }
   if (agent.status === 'running' || agent.status === 'starting') {
+    // 活跃：面板在场（attached/evicted 等）时会话条目说了算；缺位 = 后台
+    // 运行、尚未被本窗口跟随
+    if (session) return { conn: session.conn, exit: session.exit }
     return { conn: 'reconnecting', exit: undefined }
   }
-  if (killReason === 'maxduration' || killReason === 'external-9' || (code !== null && code !== 0)) {
-    return { conn: 'failed', exit: { code, killReason } }
-  }
-  if (agent.status === 'exited' || agent.status === 'killed' || agent.status === 'failed') {
-    return { conn: killReason ? 'failed' : 'exited', exit: { code, killReason } }
-  }
-  return { conn: 'reconnecting', exit: undefined }
+  return { conn: session?.conn ?? 'reconnecting', exit: session?.exit }
 }
 
 /** R28：终端连接状态的列表行文案（与面板 statusText 同源语义）。 */

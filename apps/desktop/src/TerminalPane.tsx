@@ -62,7 +62,12 @@ export function TerminalPane({
   onResumeSession,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
+  /** 快照内容中（SnapshotBegin..End）：偏移冻结、输入暂停 */
   const inSnapshotRef = useRef(false)
+  /** F-TERM-37：attach 起的回放暂停（ReplayEnd 落地解除）——与快照内容
+   * 分开：回放的 Data 帧**仍推进偏移**（它们就是真实字节流），只是输入
+   * 转发暂停；快照内容两者都冻结。 */
+  const replayPausedRef = useRef(false)
   /** 连接代（F-TERM-31）：write/resize/detach/ack 都带上 */
   const generationRef = useRef(0)
   /** 写入水位链：上一块 write 回调落地后再写下一块 */
@@ -100,7 +105,7 @@ export function TerminalPane({
     if (!host) return
     const { terminal, fit } = acquireTerminal(execId, harness, host)
 
-    const paused = () => inSnapshotRef.current
+    const paused = () => inSnapshotRef.current || replayPausedRef.current
     // F-TERM-25：disposable 在清理时释放——缓存实例复用不叠加监听
     const dataDisp = terminal.onData(data => {
       if (paused()) return
@@ -155,7 +160,9 @@ export function TerminalPane({
     }
 
     const channel = new Channel<TerminalChannelMessage>()
+    let channelCancelled = false
     channel.onmessage = message => {
+      if (channelCancelled) return
       // Raw 帧 = ArrayBuffer（binary chunk）；Json 帧 = 带 `type` 字符串字
       // 段的对象。不用 instanceof ArrayBuffer——vitest/jsdom 双 realm 下两
       // 个 ArrayBuffer 构造器互不 instanceof。
@@ -166,6 +173,7 @@ export function TerminalPane({
       if (isRaw) {
         const buffer = message as ArrayBuffer
         writeChunk(new Uint8Array(buffer))
+        // 偏移推进只看快照内容标志——回放暂停期间的字节同样是真实流
         if (!inSnapshotRef.current) {
           noteOffset(execId, offsetOf(execId) + buffer.byteLength)
         }
@@ -180,7 +188,7 @@ export function TerminalPane({
         case 'replayEnd':
           // F-TERM-37：增量回放结束——恢复输入转发（回放里的 DA/DSR 查询
           // 已随回放写入，不再被应答）
-          writeChunk('', () => { inSnapshotRef.current = false })
+          writeChunk('', () => { replayPausedRef.current = false })
           break
         case 'snapshotBegin':
           inSnapshotRef.current = true
@@ -197,6 +205,7 @@ export function TerminalPane({
           })
           break
         case 'exit': {
+          replayPausedRef.current = false
           const code = typeof control.code === 'number' ? control.code : null
           const killReason = typeof control.killReason === 'string' ? control.killReason : null
           const next: TerminalConn =
@@ -224,6 +233,10 @@ export function TerminalPane({
     if (initialStatus !== 'exited' && initialStatus !== 'failed') {
       // F-TERM-27：先 fit 拿到面板实际尺寸，attach 与 resize 都用它
       try { fit.fit() } catch { /* jsdom/隐藏容器下无害 */ }
+      // F-TERM-37：attach 起即暂停输入转发——增量回放 / 快照里的 DA/DSR
+      // 查询不得被 xterm 应答注入 agent；ReplayEnd / SnapshotEnd 的写回调
+      // 里恢复（非正常到达的 stale/error/exit 路径就地恢复）
+      replayPausedRef.current = true
       void terminalAttach({
         execId,
         cols: Math.max(1, terminal.cols || 80),
@@ -231,13 +244,26 @@ export function TerminalPane({
         lastOffset: offsetOf(execId),
         channel,
       }).then(result => {
+        if (result.status === 'attached' && cancelled) {
+          // F-TERM-75：清理后才 resolve 的连接——按拿到的代关闭，不留给
+          // 「已无人接收」的通道（其 evicted 事件也会被 channelCancelled 吞掉）
+          void terminalDetach(execId, result.generation).catch(() => {})
+          return
+        }
         if (cancelled) return
         if (result.status === 'attached') {
+          // F-TERM-70：不在此覆盖偏移——result.offset 是瞬时值，与 Channel 帧
+          // 的到达顺序不定；起点由 Hello 帧携带（恒为首条）。
           generationRef.current = result.generation
-          noteOffset(execId, result.offset, offsetOf(execId) > 0)
           setStatus(current => (current === 'starting' || current === 'reconnecting' ? 'attached' : current))
           onConnChange(execId, 'attached')
+          // F-TERM-76：attach 落定时按真实面板尺寸补一次 fit + resize——
+          // 缓存未命中时挂载阶段的 fit 在未挂载容器上无效，attach 用的
+          // 80×24 会把 PTY 钉死到下一次容器变化
+          try { fit.fit() } catch { /* 无害 */ }
+          void terminalResize(execId, generationRef.current, Math.max(1, terminal.cols), Math.max(1, terminal.rows)).catch(() => {})
         } else if (result.status === 'stale') {
+          replayPausedRef.current = false
           // F-TERM-40(2)：shim 已死——对已结束的会话是终态（exitInfo 由父级
           // 从 exec 记录推导），对仍在跑的会话才是异常
           const known = exitRef.current
@@ -247,10 +273,12 @@ export function TerminalPane({
           setStatus(next)
           onConnChange(execId, next)
         } else {
+          replayPausedRef.current = false
           setStatus('unrecoverable')
           onConnChange(execId, 'unrecoverable')
         }
       }).catch(() => {
+        replayPausedRef.current = false
         if (!cancelled) {
           setStatus('reconnecting')
           onConnChange(execId, 'reconnecting')
@@ -258,7 +286,9 @@ export function TerminalPane({
       })
     } else if (!hasContent(execId)) {
       // F-TERM-40(3)：缓存无内容（重启 / LRU 淘汰）——读 .screen 回放最后一屏
-      void terminalScreen(execId).then(setScreenText).catch(() => setScreenText(''))
+      void terminalScreen(execId)
+        .then(text => { setScreenText(typeof text === 'string' ? text : '') })
+        .catch(() => setScreenText(''))
     }
 
     // resize 防抖 150ms——先 fit() 再上报（F-TERM-27）
@@ -275,6 +305,7 @@ export function TerminalPane({
 
     return () => {
       cancelled = true
+      channelCancelled = true
       observer.disconnect()
       if (resizeTimer !== null) clearTimeout(resizeTimer)
       dataDisp.dispose()

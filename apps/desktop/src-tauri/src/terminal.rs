@@ -318,6 +318,12 @@ pub async fn terminal_resume(
                     .ok_or_else(|| format!("home {} 不在 daemon 已开列表中", loc.home_id))
             })?;
             let omt_bin = daemon::omt_sidecar_path()?;
+            // F-TERM-47：恢复沿用 desktop.json 的交互式上限（与 terminal_open
+            // 首开同源），不再写死不限时
+            let loaded = omt_exec::desktop_settings::load(&runtime_dir);
+            if let Some(warning) = &loaded.warning {
+                eprintln!("desktop.json 读取警告：{warning}");
+            }
             omt_exec::launch::resume_terminal(
                 &scope.rpc(),
                 &runtime_dir,
@@ -328,6 +334,7 @@ pub async fn terminal_resume(
                 &exec_id,
                 cols,
                 rows,
+                omt_exec::desktop_settings::interactive_max_duration(&loaded.settings),
             )
         })
         .await

@@ -27,6 +27,8 @@ interface CacheEntry {
   cached: CachedTerminal
   /** LRU 时钟：每次 acquire 触碰 */
   lastUsed: number
+  /** F-TERM-76：terminal.open 只在容器挂载后执行一次 */
+  opened: boolean
 }
 
 const cache = new Map<string, CacheEntry>()
@@ -62,9 +64,8 @@ export function createTerminal(harness: string): CachedTerminal {
 export function acquireTerminal(execId: string, harness: string, parent: HTMLElement): CachedTerminal {
   let entry = cache.get(execId)
   if (!entry) {
-    entry = { cached: createTerminal(harness), lastUsed: 0 }
+    entry = { cached: createTerminal(harness), lastUsed: 0, opened: false }
     cache.set(execId, entry)
-    entry.cached.terminal.open(entry.cached.container)
   }
   entry.lastUsed = ++clock
   evictOverLimit()
@@ -72,6 +73,12 @@ export function acquireTerminal(execId: string, harness: string, parent: HTMLEle
   container.classList.remove('hidden')
   if (container.parentElement !== parent) {
     parent.appendChild(container)
+  }
+  // F-TERM-76：open 在容器挂进 DOM **之后**——未挂载时 open 的初始测量为
+  // 0，挂载阶段的 fit 无效、attach 只能发 80×24
+  if (!entry.opened) {
+    entry.cached.terminal.open(container)
+    entry.opened = true
   }
   return entry.cached
 }

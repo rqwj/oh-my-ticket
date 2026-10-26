@@ -146,6 +146,44 @@ mod tests {
         assert!(!raw.contains("\"env"), "spec 不得含 env：{raw}");
     }
 
+    /// F-TERM-33/80：宽松读取接受 v1/v2（对账 / 强制删除的租约释放不能因
+    /// spec 版本被拒而漏掉），拒绝 v3 与缺 homePath 的形态——改回严格读取
+    /// （只认 v2）时本测试失败。
+    #[test]
+    fn lenient_home_path_read_accepts_v1_and_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lenient.json");
+        let spec = sample(tmp.path(), Path::new("/bin/omt"));
+        spec.write(&path).unwrap();
+        // v2（当前）——sample 的 home_path 就是下面传入的路径
+        assert_eq!(
+            LaunchSpec::read_home_path_lenient(&path).unwrap(),
+            tmp.path()
+        );
+        // v1（升级窗口内在运行的旧 exec）
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "homeId": "h_test", "homePath": "/old/ws/.omt",
+                "agentId": "a", "execId": "e", "harness": "pi",
+                "unattended": true, "prompt": "", "maxDurationSecs": 60,
+                "omtPath": "/bin/omt",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            LaunchSpec::read_home_path_lenient(&path).unwrap(),
+            PathBuf::from("/old/ws/.omt")
+        );
+        // v3 / 缺 homePath 拒绝
+        std::fs::write(&path, r#"{"schemaVersion": 3, "homePath": "/x"}"#).unwrap();
+        assert!(LaunchSpec::read_home_path_lenient(&path).is_err());
+        std::fs::write(&path, r#"{"schemaVersion": 1}"#).unwrap();
+        assert!(LaunchSpec::read_home_path_lenient(&path).is_err());
+    }
+
     #[test]
     fn rejects_unknown_schema_version() {
         let tmp = tempfile::tempdir().unwrap();

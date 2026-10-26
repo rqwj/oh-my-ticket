@@ -150,6 +150,14 @@ function renderPane(over: {
 }
 type TerminalPaneProps0 = Parameters<typeof TerminalPane>[0]
 
+/** 发 ReplayEnd 并等写链微任务落地（暂停解除发生在 write 回调里）。 */
+async function unpauseViaReplayEnd() {
+  act(() => {
+    lastChannel().send({ type: 'replayEnd' })
+  })
+  await new Promise(resolve => setTimeout(resolve, 30))
+}
+
 function lastChannel() {
   const channel = channelRegistry.instances[channelRegistry.instances.length - 1]
   if (!channel) throw new Error('没有创建 Channel')
@@ -211,6 +219,7 @@ describe('TerminalPane', () => {
   it('F-TERM-25：重挂载（execId 切回）不叠加 onData 监听——按键只写一遍', async () => {
     const first = renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    await unpauseViaReplayEnd()
     const fake = FakeTerminal.byExec.get('exec-1')!
     act(() => {
       fake.dataHandlers.forEach(h => h('x'))
@@ -220,6 +229,7 @@ describe('TerminalPane', () => {
     first.unmount()
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    await unpauseViaReplayEnd()
     writeMock.mockClear()
     act(() => {
       fake.dataHandlers.forEach(h => h('x'))
@@ -307,7 +317,47 @@ describe('TerminalPane', () => {
     expect(screen.getByRole('button', { name: '接管' })).toBeInTheDocument()
   })
 
-  it('F-TERM-37：回放期间暂停输入转发，replayEnd 落地后恢复', async () => {
+  it('F-TERM-70：attach resolve 的瞬时 offset 不覆盖帧累计的偏移', async () => {
+    attachMock.mockResolvedValue({ status: 'attached', offset: 999, generation: 3 })
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    // Hello 起点 + 一段 Data——帧到达后累计偏移应保持，不被 resolve 的 999 覆盖
+    act(() => {
+      lastChannel().send({ type: 'hello', offset: 10 })
+      lastChannel().send(new TextEncoder().encode('abcde').buffer as ArrayBuffer)
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // 卸载重挂：下次 attach 的 lastOffset 用缓存累计值（15），而不是 resolve
+    // 带回的瞬时 999（F-TERM-70 回退时此处断言失败）
+    const utils = renderPane()
+    utils.unmount()
+    attachMock.mockClear()
+    renderPane()
+    await waitFor(() => expect(attachMock).toHaveBeenCalled())
+    expect(attachMock).toHaveBeenCalledWith(expect.objectContaining({ lastOffset: 15 }))
+  })
+
+  it('F-TERM-37：回放期间暂停输入转发（attach 起即暂停），replayEnd 落地后恢复', async () => {
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    // attach 已发出但 ReplayEnd 未到——onData 不得转发（回放中 DA/DSR 不应答）
+    act(() => {
+      fake.dataHandlers.forEach(h => h('\x1b[?1;2c'))
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(writeMock).not.toHaveBeenCalled()
+    act(() => {
+      lastChannel().send({ type: 'replayEnd' })
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    act(() => {
+      fake.dataHandlers.forEach(h => h('ok'))
+    })
+    await waitFor(() => expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('ok')))
+  })
+
+  it('F-TERM-37（旧用例，保留）：replayEnd 之后再转发', async () => {
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
     const fake = FakeTerminal.byExec.get('exec-1')!
@@ -324,6 +374,7 @@ describe('TerminalPane', () => {
   it('forwards onData to terminal_write, paused during snapshot restore', async () => {
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    await unpauseViaReplayEnd()
     const fake = FakeTerminal.byExec.get('exec-1')!
 
     act(() => {
@@ -352,6 +403,7 @@ describe('TerminalPane', () => {
   it('shift+enter uses the harness keymap (claude → ESC CR)', async () => {
     renderPane({ harness: 'claude' })
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    await unpauseViaReplayEnd()
     const fake = FakeTerminal.byExec.get('exec-1')!
     const handler = fake.keyHandlers[fake.keyHandlers.length - 1]
     act(() => {
@@ -366,6 +418,10 @@ describe('TerminalPane', () => {
     const fake = FakeTerminal.byExec.get('exec-1')!
     fake.cols = 100
     fake.rows = 30
+    // F-TERM-76：attach 落定时补发一次 fit+resize——先等它落地并清零，
+    // 防抖窗口内只数防抖那次
+    await new Promise(resolve => setTimeout(resolve, 30))
+    resizeMock.mockClear()
     vi.useFakeTimers()
     try {
       // 同一 150ms 窗口内连续两次尺寸变化：只发一次 terminal_resize

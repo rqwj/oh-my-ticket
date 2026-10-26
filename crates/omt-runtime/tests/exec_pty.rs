@@ -334,7 +334,24 @@ while [ $i -lt 300 ]; do echo "line-$i"; i=$((i+1)); sleep 0.02; done
     assert_eq!(kind, FrameType::Hello);
     let hello = decode_hello_server(&payload).unwrap();
     assert_eq!(hello.offset, seen_offset, "增量回放从客户端偏移开始");
-    let _ = second.collect_until(|t| t.lines().count() > 3, "重连后的增量");
+    // F-TERM-37：增量回放的 Data 帧之后、实时流之前必须有一帧 ReplayEnd
+    // （客户端据此恢复输入转发）——回退（不发送该帧）时此断言失败
+    let mut replay_bytes = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "未在限期内收到 ReplayEnd");
+        match second.read_frame() {
+            Some((FrameType::ReplayEnd, _)) => break,
+            Some((FrameType::Data, payload)) => replay_bytes += payload.len(),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        replay_bytes > 0,
+        "增量回放必须以 ReplayEnd 收尾且含增量字节"
+    );
+    assert!(replay_bytes > 0, "回放里应有增量字节");
 
     // 会话全程每个 line-N 恰好出现一次（两段拼接，按完整行统计）
     let mut second_text = String::new();
@@ -1036,6 +1053,14 @@ fn resume_terminal_stops_live_shim_then_appends_on_same_agent() {
     )
     .unwrap();
 
+    // F-TERM-47：恢复沿用 interactiveMaxDurationSec（不再写死不限时）
+    std::fs::create_dir_all(runtime.join("exec")).unwrap();
+    std::fs::write(
+        runtime.join("exec").join("desktop.json"),
+        r#"{"interactiveMaxDurationSec": 3600}"#,
+    )
+    .unwrap();
+    let resume_cap = omt_exec::desktop_settings::load(&runtime);
     // 旧 shim 仍存活 → resume 先停止再追加
     let second = omt_exec::launch::resume_terminal(
         &rpc,
@@ -1047,8 +1072,35 @@ fn resume_terminal_stops_live_shim_then_appends_on_same_agent() {
         &first.exec_id,
         90,
         30,
+        omt_exec::desktop_settings::interactive_max_duration(&resume_cap.settings),
     )
     .expect("恢复会话");
+    // 恢复 exec 的 spec 落盘了透传的上限
+    {
+        let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &second.agent_id).unwrap();
+        let spec_path =
+            omt_exec::layout::exec_file(&dir, &second.exec_id, omt_exec::layout::ExecFile::Spec);
+        let raw = std::fs::read_to_string(&spec_path).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            spec["maxDurationSecs"], 3600,
+            "F-TERM-47：恢复透传交互式上限：{raw}"
+        );
+    }
+    // F-TERM-78：恢复 exec 的会话基线 = resume 值（hook 不触发也能再恢复）
+    {
+        let agent = agent_of(&runtime, &second.agent_id);
+        let exec = agent
+            .execs
+            .iter()
+            .find(|e| e.exec_id == second.exec_id)
+            .unwrap();
+        assert_eq!(
+            exec.harness_session_ref.as_deref(),
+            Some("ses-resume-42"),
+            "F-TERM-78：恢复基线"
+        );
+    }
     assert_eq!(second.agent_id, first.agent_id, "恢复必须落在同一 agent 上");
     assert_ne!(second.exec_id, first.exec_id);
 

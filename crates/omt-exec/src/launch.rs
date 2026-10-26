@@ -83,6 +83,14 @@ pub fn problem_from_launch_error(err: &str) -> (&'static str, String, Option<Str
 }
 
 pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
+    // F-TERM-56：claude 暂只支持交互式（终端主 agent）——headless 派发会带
+    // 无人值守参数、无 omt MCP 注入、无流适配器（U14 才落地），在弹窗里
+    // 放行只会让用户启动一个必失败的 exec。U14 移除此闸门。
+    if req.harness == "claude" && !req.mode.is_interactive() {
+        return Err(
+            "claude 暂不支持后台派发（子 agent 接入未完成）——请在 Agents 页打开终端使用".into(),
+        );
+    }
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }
@@ -275,6 +283,9 @@ pub fn resume_terminal(
     exec_id: &str,
     cols: u16,
     rows: u16,
+    // KTD5/F-TERM-47：恢复沿用交互式上限（desktop.json 的
+    // interactiveMaxDurationSec 由调用方读入传入；None = 不限时）
+    max_duration: Option<Duration>,
 ) -> Result<ExecStartOutcome, String> {
     let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
         .ok_or_else(|| format!("agent {agent_id} 不存在（可能已被清理）"))?;
@@ -328,8 +339,7 @@ pub fn resume_terminal(
             resume_session: session_ref.as_deref(),
             target_agent_id: Some(agent_id),
             parent_agent_id: None,
-            // KTD5：恢复沿用交互式上限（null = 不限时）
-            max_duration: None,
+            max_duration,
             mode: crate::spec::LaunchMode::Interactive {
                 cols: cols.max(1),
                 rows: rows.max(1),
@@ -713,6 +723,28 @@ mod policy_gate_tests {
             mode: crate::spec::LaunchMode::Headless,
             role: crate::agents::ExecRole::Worker,
         }
+    }
+
+    /// F-TERM-56：claude 暂拒绝 headless 派发（终端主 agent 专属，U14 落地
+    /// 子 agent 接入后移除）——被拒时不发起任何 daemon 调用；交互模式放行。
+    #[test]
+    fn headless_claude_rejected_until_subagent_support_lands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let rpc = |m: &str, _p: serde_json::Value| {
+            calls.lock().unwrap().push(m.to_string());
+            Err::<serde_json::Value, String>("unreachable".into())
+        };
+        let bin = tmp.path().join("omt");
+        let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
+        request.harness = "claude";
+        let err = start(&rpc, &request).unwrap_err();
+        assert!(err.contains("后台派发"), "{err}");
+        assert!(calls.lock().unwrap().is_empty(), "拒绝时不发 daemon 调用");
+        // 交互模式放行（闸门只针对 headless）
+        request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+        let err = start(&rpc, &request).unwrap_err();
+        assert!(!err.contains("后台派发"), "交互式不受此闸门影响：{err}");
     }
 
     /// MCP 默认被拒，且被拒时不发出任何 daemon 调用。

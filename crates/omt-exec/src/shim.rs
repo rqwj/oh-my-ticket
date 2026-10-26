@@ -476,17 +476,25 @@ fn run_interactive(
     // KTD11/KTD21：交互 argv——不带无人值守/headless/json flag；恢复用
     // spec.resume_session（U10 的恢复流程传最新 harnessSessionRef），全新
     // 启动且 harness 支持时预分配会话 ID；主 agent 上下文按 KTD21 注入。
-    let prealloc = if spec.resume_session.is_none()
-        && !plan.session_prealloc_args.is_empty()
+    // F-TERM-35/78：会话基线先落 harnessSessionRef——全新启动写预分配的
+    // UUID；恢复 exec 写 resume_session 本身（hook 再不触发时第二次恢复
+    // 仍有句柄，不会静默新开空会话）。hook 上报后覆盖。
+    let baseline_session: Option<String> = if !plan.session_prealloc_args.is_empty()
         && spec.role == crate::agents::ExecRole::Master
     {
-        let uuid = omt_harness::harness::new_session_uuid();
-        // F-TERM-35：预分配 ID 先落 harnessSessionRef 作基线——hook 不触发
-        //（被打断、禁用、信任框未确认）时 resume_terminal 仍有可用的会话
-        // 句柄，R13 不因 hook 缺席而静默开空会话；hook 上报后覆盖。
+        let value = match spec.resume_session.as_deref() {
+            Some(resumed) => resumed.to_string(),
+            None => omt_harness::harness::new_session_uuid(),
+        };
         let _ =
-            crate::agents::set_harness_session_ref(runtime_dir, home_id, agent_id, exec_id, &uuid);
-        Some(uuid)
+            crate::agents::set_harness_session_ref(runtime_dir, home_id, agent_id, exec_id, &value);
+        Some(value)
+    } else {
+        None
+    };
+    // compose 只在全新启动时用预分配参数（恢复形态走 --resume）
+    let prealloc = if spec.resume_session.is_none() {
+        baseline_session
     } else {
         None
     };

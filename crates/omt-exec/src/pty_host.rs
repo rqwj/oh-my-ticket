@@ -803,19 +803,27 @@ pub fn run_host(
     {
         let done = shared.done.clone();
         std::thread::spawn(move || {
+            // F-TERM-74：incoming() 在 Err 后继续迭代——瞬时错误（ECONNABORTED）
+            // 只记日志继续；持续错误（EMFILE 等 fd 耗尽）按 50ms→1s 指数退避，
+            // 不空转烧 CPU / 刷爆 shim.log，fd 恢复后自动回到满速
+            let mut backoff = Duration::from_millis(0);
             for stream in listener.incoming() {
                 if done.load(Ordering::SeqCst) {
                     break;
                 }
                 match stream {
                     Ok(stream) => {
+                        backoff = Duration::from_millis(0);
                         std::thread::spawn(move || handle_client(shared, stream));
                     }
-                    // F-PB-2：incoming() 在 Err 后继续迭代——瞬时 accept 错误
-                    //（ECONNABORTED / EMFILE）只记日志，不得终止 accept 循环
-                    //（否则运行中的 exec 从此无法再接入任何客户端）
                     Err(err) => {
                         eprintln!("pty accept 失败（继续监听）：{err}");
+                        backoff = if backoff.is_zero() {
+                            Duration::from_millis(50)
+                        } else {
+                            (backoff * 2).min(Duration::from_secs(1))
+                        };
+                        std::thread::sleep(backoff);
                     }
                 }
             }

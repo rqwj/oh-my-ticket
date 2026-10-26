@@ -55,10 +55,8 @@ import {
   execStop,
   execStopAll,
   execTranscriptTail,
-  terminalAttach,
   terminalOpen,
   terminalResume,
-  type TerminalChannelMessage,
   agentsDelete,
   omtCall,
   subscribeEvents,
@@ -899,61 +897,38 @@ export function useTreeStore() {
     [scheduleAgentsRepull],
   )
 
-  /** R13/F2：重启后自动接回——refreshAgents 见到活动的交互式 exec 且尚无
-   * 会话条目时登记「重连中」并 attach（attach 的通道只维护会话状态；面板
-   * 选中时 TerminalPane 自己的 attach 会接管同一连接）。 */
-  const reconnectTerminalSessions = useCallback(
-    (agents: AgentRecord[]) => {
-      for (const agent of agents) {
-        if (
-          agent.attachment !== 'live' ||
-          (agent.status !== 'running' && agent.status !== 'starting')
-        ) {
-          continue
-        }
-        const exec = agent.execs.find(e => e.execId === agent.lastExecId) ?? agent.execs[0]
-        if (!exec || exec.mode !== 'interactive') continue
-        if (reconnectedExecsRef.current.has(exec.execId)) continue
-        reconnectedExecsRef.current.add(exec.execId)
-        setState(s => {
-          if (s.terminalSessions[exec.execId]) return s
-          return {
-            ...s,
-            terminalSessions: {
-              ...s.terminalSessions,
-              [exec.execId]: {
-                execId: exec.execId,
-                agentId: agent.id,
-                conn: 'reconnecting',
-              },
-            },
-          }
-        })
-        const channel = new Channel<TerminalChannelMessage>()
-        channel.onmessage = () => {/* 状态通道：exit/evicted 由面板的 attach
-          上报——这里只保住连接与重连语义 */}
-        void terminalAttach({
-          execId: exec.execId,
-          cols: 80,
-          rows: 24,
-          lastOffset: 0,
-          channel,
-        })
-          .then(result => {
-            setTerminalConn(
-              exec.execId,
-              result.status === 'attached'
-                ? 'attached'
-                : result.status === 'stale'
-                  ? 'unrecoverable'
-                  : 'unrecoverable',
-            )
-          })
-          .catch(() => setTerminalConn(exec.execId, 'reconnecting'))
+  /** R13/F2：重启后的会话登记——只建条目（conn: reconnecting），**不占
+   * 连接**（F-TERM-26 复核裁定：store 侧的 attach 会以 80×24、不 ack、
+   * 无代号的连接与面板竞争并踢掉它）。面板选中时 TerminalPane 自己
+   * attach 并升级状态；列表行的显示由 exec 记录推导（F-TERM-77）。 */
+  const reconnectTerminalSessions = useCallback((agents: AgentRecord[]) => {
+    for (const agent of agents) {
+      if (
+        agent.attachment !== 'live' ||
+        (agent.status !== 'running' && agent.status !== 'starting')
+      ) {
+        continue
       }
-    },
-    [setTerminalConn],
-  )
+      const exec = agent.execs.find(e => e.execId === agent.lastExecId) ?? agent.execs[0]
+      if (!exec || exec.mode !== 'interactive') continue
+      if (reconnectedExecsRef.current.has(exec.execId)) continue
+      reconnectedExecsRef.current.add(exec.execId)
+      setState(s => {
+        if (s.terminalSessions[exec.execId]) return s
+        return {
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [exec.execId]: {
+              execId: exec.execId,
+              agentId: agent.id,
+              conn: 'reconnecting',
+            },
+          },
+        }
+      })
+    }
+  }, [])
 
   reconnectSessionsRef.current = reconnectTerminalSessions
 

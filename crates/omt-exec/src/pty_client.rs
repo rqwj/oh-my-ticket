@@ -24,6 +24,10 @@ use crate::pty_proto::{
 pub const FORWARD_QUEUE_LIMIT: usize = 1024 * 1024;
 /// F-TERM-30：credit/ack 水位——未确认字节超过 1 MiB 即丢 Data 换快照。
 pub const ACK_WATERMARK: u64 = 1024 * 1024;
+/// F-TERM-71：低水位——溢出只在 ack 把在途压到低水位以下才解除（不在
+/// SnapshotEnd 清零账本：那会让每个「溢出→快照」周期重新放行 1 MiB，
+/// 前端卡死时内存仍无界）。
+pub const ACK_LOW_WATERMARK: u64 = ACK_WATERMARK / 2;
 /// 服务端 Hello 的等待上限。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -52,6 +56,7 @@ impl AttachFailure {
 }
 
 /// 上抛给宿主面（桌面端命令层）的事件。
+#[derive(Debug)]
 pub enum ClientEvent {
     /// 连接建立、回放起点确定——**恒为第一个事件**（F-TERM-51：此前桌面层
     /// 在 attach 返回后才补发 hello，回放字节可能已先行）。
@@ -93,6 +98,9 @@ pub struct PtyClient {
     sent: AtomicU64,
     acked: AtomicU64,
     overflow: AtomicBool,
+    /// 溢出周期内只向宿主请求一次快照（F-TERM-73：逐帧请求 = 每秒数十次
+    /// 全屏 state_formatted）。
+    snapshot_requested: AtomicBool,
 }
 
 impl PtyClient {
@@ -104,9 +112,15 @@ impl PtyClient {
         self.alive.load(Ordering::Relaxed)
     }
 
-    /// 前端在 xterm write 回调落地后回报已消费字节数（F-TERM-30）。
+    /// 前端在 xterm write 回调落地后回报已消费字节数（F-TERM-30）。在途压
+    /// 回低水位以下时解除溢出（F-TERM-71：账本累计、从不清零——被丢弃的
+    /// 帧不计入 sent，前端恢复消费后 ack 追平，溢出才解除）。
     pub fn ack(&self, bytes: u64) {
         self.acked.fetch_add(bytes, Ordering::Relaxed);
+        if self.in_flight() < ACK_LOW_WATERMARK {
+            self.overflow.store(false, Ordering::Relaxed);
+            self.snapshot_requested.store(false, Ordering::Relaxed);
+        }
     }
 
     /// 未确认（在途）字节数——背压判定与诊断共用。
@@ -169,6 +183,10 @@ struct ForwardQueue {
 
 enum OutItem {
     Event(ClientEvent),
+    /// 快照内容（Begin/End 之间）：恢复路径，单屏有界——不受积压上限约束，
+    /// 否则满队列的清空会把刚入队的 SnapshotBegin 一起丢掉（客户端收到孤
+    /// 立的 End，暂停状态错乱）。
+    SnapshotData(Vec<u8>),
 }
 
 struct VecDequeLike {
@@ -180,6 +198,13 @@ impl ForwardQueue {
     fn push_event(&self, event: ClientEvent) {
         let mut queue = self.items.lock().unwrap_or_else(poisoned);
         queue.items.push_back(OutItem::Event(event));
+        self.notify.notify_all();
+    }
+
+    /// 快照内容直通（不进水位、不受上限）。
+    fn push_snapshot_data(&self, bytes: Vec<u8>) {
+        let mut queue = self.items.lock().unwrap_or_else(poisoned);
+        queue.items.push_back(OutItem::SnapshotData(bytes));
         self.notify.notify_all();
     }
 
@@ -287,6 +312,7 @@ pub fn attach(
         sent: AtomicU64::new(0),
         acked: AtomicU64::new(0),
         overflow: AtomicBool::new(false),
+        snapshot_requested: AtomicBool::new(false),
     });
 
     // F-TERM-51：Hello 恒为队列首项——reader 尚未启动，回放字节不可能
@@ -303,8 +329,13 @@ pub fn attach(
                 let mut guard = queue.items.lock().unwrap_or_else(poisoned);
                 loop {
                     if let Some(item) = guard.items.pop_front() {
-                        if let OutItem::Event(ClientEvent::Data(bytes)) = &item {
-                            guard.bytes = guard.bytes.saturating_sub(bytes.len());
+                        let size = match &item {
+                            OutItem::Event(ClientEvent::Data(bytes))
+                            | OutItem::SnapshotData(bytes) => bytes.len(),
+                            OutItem::Event(_) => 0,
+                        };
+                        if size > 0 {
+                            guard.bytes = guard.bytes.saturating_sub(size);
                         }
                         break Some(item);
                     }
@@ -318,8 +349,12 @@ pub fn attach(
                     guard = guard_again;
                 }
             };
-            let Some(OutItem::Event(event)) = item else {
+            let Some(item) = item else {
                 break;
+            };
+            let event = match item {
+                OutItem::Event(event) => event,
+                OutItem::SnapshotData(bytes) => ClientEvent::Data(bytes),
             };
             match &event {
                 ClientEvent::Hello { .. } | ClientEvent::ReplayEnd => {}
@@ -350,28 +385,43 @@ pub fn attach(
                             pending_offset += payload.len() as u64;
                             client.offset.store(pending_offset, Ordering::Relaxed);
                         }
-                        // F-TERM-30 credit/ack：sent−acked 超水位即进入溢出——
-                        // 丢弃 Data 帧直到快照重对齐（快照内容在 Begin/End 间
-                        // 恒转发）；本地 ForwardQueue 的溢出（前端 sink 卡死）
-                        // 同样请求快照兜底。
-                        if client.overflow.load(Ordering::Relaxed) && !in_snapshot {
-                            client.request_snapshot();
+                        // F-TERM-30/71/72/73 credit/ack 背压：
+                        // - 快照内容（Begin/End 之间）恒转发且不计入 sent——
+                        //   它是恢复路径、按屏大小有界（72：水位检查不看
+                        //   in_snapshot 会把快照自身丢成空屏）；
+                        // - 溢出期丢弃 Data；每个溢出周期只请求一次快照
+                        //   （73：逐帧请求 = 每秒数十次全屏快照）；
+                        // - 账本累计从不清零，ack 压回低水位才解除溢出
+                        //   （71：SnapshotEnd 清零会让每周期再放行 1 MiB）。
+                        if in_snapshot {
+                            queue.push_snapshot_data(payload);
                             continue;
                         }
-                        let sent = client
-                            .sent
-                            .fetch_add(payload.len() as u64, Ordering::Relaxed)
-                            + payload.len() as u64;
-                        if sent.saturating_sub(client.acked.load(Ordering::Relaxed)) > ACK_WATERMARK
+                        if client.overflow.load(Ordering::Relaxed) {
+                            if !client.snapshot_requested.swap(true, Ordering::Relaxed) {
+                                client.request_snapshot();
+                            }
+                            continue;
+                        }
+                        let prospective =
+                            client.sent.load(Ordering::Relaxed) + payload.len() as u64;
+                        if prospective.saturating_sub(client.acked.load(Ordering::Relaxed))
+                            > ACK_WATERMARK
                         {
                             client.overflow.store(true, Ordering::Relaxed);
+                            client.snapshot_requested.store(true, Ordering::Relaxed);
                             client.request_snapshot();
                             continue;
                         }
+                        client
+                            .sent
+                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
                         if queue.push_data_overflowing(payload) {
-                            // 积压溢出：丢弃后向宿主端请求快照；快照内容会以
-                            // SnapshotBegin/End 包裹重新送来
-                            client.request_snapshot();
+                            // 本地 ForwardQueue 也溢出（前端 sink 卡死）——同样
+                            // 只请求一次快照兜底
+                            if !client.snapshot_requested.swap(true, Ordering::Relaxed) {
+                                client.request_snapshot();
+                            }
                         }
                     }
                     Ok(Some((FrameType::ReplayEnd, _))) => {
@@ -387,10 +437,9 @@ pub fn attach(
                             .unwrap_or_else(|| client.offset.load(Ordering::Relaxed));
                         client.offset.store(offset, Ordering::Relaxed);
                         pending_offset = offset;
-                        // 快照重对齐：信用账本清零、溢出解除
-                        client.sent.store(0, Ordering::Relaxed);
-                        client.acked.store(0, Ordering::Relaxed);
-                        client.overflow.store(false, Ordering::Relaxed);
+                        // F-TERM-71：快照结束只对齐偏移——账本与溢出位保持
+                        //（解除只经 ack 的低水位路径），否则每个溢出周期重新
+                        // 放行 1 MiB，前端卡死时内存仍无界
                         queue.push_event(ClientEvent::SnapshotEnd { offset });
                     }
                     Ok(Some((FrameType::Exit, payload))) => {
@@ -627,6 +676,15 @@ mod tests {
         );
         let (seen, sink) = events_sink();
         let attached = attach(tmp.path(), "exec-loop", 0, 80, 24, sink).expect("attach");
+        // F-TERM-51：Hello 恒为首条事件（回放/数据不可能抢在前面）
+        {
+            let events = seen.lock().unwrap();
+            assert!(
+                matches!(events.first(), Some(ClientEvent::Hello { .. })),
+                "首事件必须是 Hello（实际第 {} 类事件）",
+                events.len()
+            );
+        }
         attached.client.write_input(b"ping\r").unwrap();
         wait_for(
             || {
@@ -709,6 +767,70 @@ mod tests {
             "新客户端收到数据",
         );
         host.stop_and_join();
+    }
+
+    /// F-TERM-71/72/73/30 守护：永不 ack 的快 sink + yes 洪泛——
+    /// · 转发的 Data 字节有界（≤ 水位 + 一个快照周期；回退「SnapshotEnd
+    ///   清零账本」后每个周期再放行 1 MiB，2 秒内远超界）；
+    /// · 收到至少一份**非空**快照（回退「水位检查不看 in_snapshot」后快照
+    ///   内容被丢成空屏）；
+    /// · 快照 Begin 只出现一次（回退「逐帧请求快照」后每秒数十次）。
+    #[test]
+    fn never_acking_sink_stays_bounded_with_one_nonempty_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = HostGuard::spawn(tmp.path(), "exec-bounded", "/usr/bin/yes");
+        wait_for(
+            || {
+                crate::pty_host::socket_path(tmp.path(), "exec-bounded")
+                    .exists()
+                    .then_some(())
+            },
+            "socket 出现",
+        );
+        // 快 sink、从不 ack（前端不存在的极端形态）
+        let events: Arc<Mutex<Vec<ClientEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink = Box::new(move |event: ClientEvent| {
+            seen.lock().unwrap().push(event);
+        }) as Box<dyn Fn(ClientEvent) + Send>;
+        let _attached = attach(tmp.path(), "exec-bounded", 0, 80, 24, sink).expect("attach");
+        std::thread::sleep(Duration::from_secs(2));
+
+        let (begins, snapshot_content, data_bytes) = {
+            let events = events.lock().unwrap();
+            let begins = events
+                .iter()
+                .filter(|e| matches!(e, ClientEvent::SnapshotBegin))
+                .count();
+            let mut content = 0usize;
+            let mut in_snapshot = false;
+            for event in events.iter() {
+                match event {
+                    ClientEvent::SnapshotBegin => in_snapshot = true,
+                    ClientEvent::SnapshotEnd { .. } => in_snapshot = false,
+                    ClientEvent::Data(bytes) if in_snapshot => content += bytes.len(),
+                    _ => {}
+                }
+            }
+            let data_bytes = events
+                .iter()
+                .filter_map(|e| match e {
+                    ClientEvent::Data(bytes) => Some(bytes.len()),
+                    _ => None,
+                })
+                .sum::<usize>();
+            (begins, content, data_bytes)
+        };
+        host.stop_and_join();
+        assert!(
+            data_bytes <= ACK_WATERMARK as usize + 128 * 1024,
+            "转发的 Data 字节必须有界（F-TERM-71）：{data_bytes}"
+        );
+        assert!(snapshot_content > 0, "快照内容必须非空（F-TERM-72）");
+        assert!(
+            begins <= 1,
+            "每个溢出周期只请求一次快照（F-TERM-73）：{begins} 次"
+        );
     }
 
     /// KTD15：webview 消费停滞（sink 阻塞）+ yes 洪泛 → 前向队列溢出、清空
