@@ -382,6 +382,7 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
                 shim_version: env!("CARGO_PKG_VERSION").to_string(),
                 exec_id: shared.exec_id.clone(),
                 offset: 0,
+                generation: 0,
             }),
         );
         return;
@@ -419,6 +420,7 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
                         shim_version,
                         exec_id: shared.exec_id.clone(),
                         offset: hello.last_offset,
+                        generation: 0,
                     }),
                 ));
                 for chunk in delta.chunks(READ_CHUNK) {
@@ -435,6 +437,7 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
                         shim_version,
                         exec_id: shared.exec_id.clone(),
                         offset: screen.ring.end,
+                        generation: 0,
                     }),
                 ));
                 client.send_snapshot_locked(&screen.parser, screen.ring.end);

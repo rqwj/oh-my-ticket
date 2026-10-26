@@ -81,11 +81,11 @@ export function derivedTerminalConn(
   // 再选中时按 attached attach 得到 stale，又把正常退出误报成「无法恢复」。
   const terminal = agent.status === 'exited' || agent.status === 'killed' || agent.status === 'failed'
   if (terminal) {
-    // agent 记录的 failed（含 exitCode null、failureDetail 形态）就是异常
-    // 退出；exited/killed 按 exitCode/killReason 分正常 / 异常
+    // F-TERM-90：killReason 只把 user（用户主动停止）算正常退出，其余
+    //（maxduration / external-N / orphan 的 SIGKILL 等）都是异常终止；
+    // agent 记录的 failed（含 exitCode null、failureDetail 形态）同理。
     const failed = agent.status === 'failed'
-      || killReason === 'maxduration'
-      || (killReason !== null && killReason.startsWith('external-'))
+      || (killReason !== null && killReason !== 'user')
       || (code !== null && code !== 0)
     if (failed) {
       return { conn: 'failed', exit: { code, killReason } }

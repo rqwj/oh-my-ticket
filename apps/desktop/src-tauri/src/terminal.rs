@@ -135,6 +135,9 @@ fn event_message(event: ClientEvent) -> InvokeResponseBody {
         ClientEvent::Hello { offset } => {
             json(serde_json::json!({ "type": "hello", "offset": offset }))
         }
+        ClientEvent::HelloWithGeneration { offset, generation } => {
+            json(serde_json::json!({ "type": "hello", "offset": offset, "generation": generation }))
+        }
         ClientEvent::ReplayEnd => json(serde_json::json!({ "type": "replayEnd" })),
         ClientEvent::Data(bytes) => InvokeResponseBody::Raw(bytes),
         ClientEvent::SnapshotBegin => json(serde_json::json!({ "type": "snapshotBegin" })),
@@ -168,10 +171,25 @@ pub async fn terminal_attach(
 ) -> Result<AttachStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let runtime_dir = daemon::runtime_dir();
+        // F-TERM-87：代号在 attach 之前预分配，并由 sink 注入 Hello 帧——
+        // 前端在回放期（attach resolve 之前）就能带上正确代号回报 ack，
+        // 回放字节的 ack 不再因「代 0 被拒」永久丢失（账本不清零后那会让
+        // 首次溢出永不解除、终端冻结）。attach 失败只是浪费一个序号，无害。
+        let generation = with_clients(|clients| {
+            clients
+                .get(&exec_id)
+                .map(|entry| entry.generation + 1)
+                .unwrap_or(1)
+        });
         let sink = {
             let channel = channel.clone();
-            Box::new(move |event: ClientEvent| channel_event(&channel, event))
-                as Box<dyn Fn(ClientEvent) + Send>
+            Box::new(move |event: ClientEvent| match event {
+                ClientEvent::Hello { offset } => channel_event(
+                    &channel,
+                    ClientEvent::HelloWithGeneration { offset, generation },
+                ),
+                other => channel_event(&channel, other),
+            }) as Box<dyn Fn(ClientEvent) + Send>
         };
         match pty_client::attach(
             &runtime_dir,
@@ -183,15 +201,12 @@ pub async fn terminal_attach(
         ) {
             Ok(attached) => {
                 // Hello 由 pty_client 作为队列首项发出（F-TERM-51：回放字节
-                // 不可能先于它到达前端）；这里只登记连接代与客户端。
+                // 不可能先于它到达前端）；这里登记预分配的代号与客户端。
                 let offset = attached.client.offset();
-                let generation = with_clients(|clients| {
+                with_clients(|clients| {
                     // F-TERM-31：被替换的旧客户端显式关闭（其读线程随 EOF
-                    // 退出，宿主端也因对端关闭清掉旧连接）
-                    let generation = clients
-                        .get(&exec_id)
-                        .map(|entry| entry.generation + 1)
-                        .unwrap_or(1);
+                    // 退出，宿主端也因对端关闭清掉旧连接）。并发 attach 时
+                    // 后插入者赢——与宿主「后连者赢」同向。
                     if let Some(old) = clients.insert(
                         exec_id.clone(),
                         ClientEntry {
@@ -199,9 +214,10 @@ pub async fn terminal_attach(
                             client: attached.client.clone(),
                         },
                     ) {
-                        old.client.detach();
+                        if old.generation < generation {
+                            old.client.detach();
+                        }
                     }
-                    generation
                 });
                 Ok(AttachStatus::Attached { offset, generation })
             }

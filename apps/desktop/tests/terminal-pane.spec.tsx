@@ -13,7 +13,7 @@ import type { Terminal } from '@xterm/xterm'
 afterEach(cleanup)
 
 // vi.hoisted：mock 工厂与测试体共享的 holder（先于工厂求值）
-const { invokeMock, channelRegistry, observerRegistry } = vi.hoisted(() => ({
+const { invokeMock, channelRegistry, observerRegistry, ackRegistry } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   channelRegistry: {
     instances: [] as Array<{ onmessage: ((message: unknown) => void) | null; send: (message: unknown) => void }>,
@@ -21,6 +21,7 @@ const { invokeMock, channelRegistry, observerRegistry } = vi.hoisted(() => ({
   observerRegistry: {
     callbacks: [] as Array<() => void>,
   },
+  ackRegistry: { mock: undefined as undefined | ((...args: unknown[]) => Promise<void>) },
 }))
 // §3.6.8：类定义收在工厂内（vi.mock 工厂先于模块体求值，外部声明踩 TDZ）
 vi.mock('@tauri-apps/api/core', () => {
@@ -55,7 +56,7 @@ vi.mock('../src/bridge', async importOriginal => {
     terminalWrite: (...args: Parameters<typeof original.terminalWrite>) => writeMock(...args),
     terminalResize: (...args: Parameters<typeof original.terminalResize>) => resizeMock(...args),
     terminalDetach: (...args: Parameters<typeof original.terminalDetach>) => detachMock(...args),
-    terminalAck: (...args: unknown[]) => Promise.resolve(undefined),
+    terminalAck: (...args: unknown[]) => ackRegistry.mock?.(...args) ?? Promise.resolve(undefined),
     terminalScreen: (...args: Parameters<typeof original.terminalScreen>) => screenMock(...args),
   }
 })
@@ -128,6 +129,9 @@ vi.mock('../src/terminalCache', () => ({
 }))
 
 import { TerminalPane, type TerminalConn } from '../src/TerminalPane'
+
+const ackMock = vi.fn().mockResolvedValue(undefined)
+ackRegistry.mock = (...args: unknown[]) => ackMock(args[0] as string, args[1] as number, args[2] as number)
 
 function renderPane(over: {
   execId?: string
@@ -317,6 +321,42 @@ describe('TerminalPane', () => {
     expect(screen.getByRole('button', { name: '接管' })).toBeInTheDocument()
   })
 
+  it('F-TERM-85：快照路径（无 ReplayEnd）attach 后输入仍可用——SnapshotEnd 落地即解除暂停', async () => {
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    // attach 起暂停；走快照路径（Begin..End，没有 ReplayEnd）
+    act(() => {
+      lastChannel().send({ type: 'snapshotBegin' })
+      lastChannel().send(new TextEncoder().encode('screen').buffer as ArrayBuffer)
+      lastChannel().send({ type: 'snapshotEnd', offset: 42 })
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    act(() => {
+      fake.dataHandlers.forEach(h => h('after-snapshot'))
+    })
+    await waitFor(() =>
+      expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('after-snapshot')),
+    )
+  })
+
+  it('F-TERM-87：hello 帧携带代号——回放期（attach resolve 前）的 ack 不再带代 0', async () => {
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    // hello（首帧）先于 attach resolve 到达：前端应立即采用帧内代号
+    act(() => {
+      lastChannel().send({ type: 'hello', offset: 0, generation: 12 })
+    })
+    // 推超过 ack 批量的数据 → write 回调触发 terminal_ack，须带代 12
+    const chunk = new Uint8Array(160 * 1024)
+    act(() => {
+      lastChannel().send(chunk.buffer as ArrayBuffer)
+    })
+    await waitFor(() =>
+      expect(ackMock).toHaveBeenCalledWith('exec-1', 12, expect.any(Number)),
+    )
+  })
+
   it('F-TERM-70：attach resolve 的瞬时 offset 不覆盖帧累计的偏移', async () => {
     attachMock.mockResolvedValue({ status: 'attached', offset: 999, generation: 3 })
     renderPane()
@@ -471,6 +511,8 @@ describe('TerminalPane', () => {
   it('U9：拖 ticket 投放（已连接）→ terminal_write 收到 bracketed paste；未连接不接受', async () => {
     const { rerender } = renderPane({ conn: 'attached' })
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    // F-TERM-90：attach 起回放暂停、拖放同样受约束——回放结束后投放
+    await unpauseViaReplayEnd()
     const pane = document.querySelector('.terminal-pane') as HTMLElement
     const dataTransfer = {
       getData: (type: string) =>

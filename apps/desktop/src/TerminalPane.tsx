@@ -137,7 +137,9 @@ export function TerminalPane({
       writeChainRef.current = writeChainRef.current.then(
         () =>
           new Promise<void>(resolve => {
-            const size = typeof bytes === 'string' ? bytes.length : bytes.byteLength
+            // F-TERM-87：ack 只计二进制写入——后端 sent 只累计 Data 字节，
+            // 控制序列（字符串）计入会让 acked 超过 sent、水位变松
+            const size = typeof bytes === 'string' ? 0 : bytes.byteLength
             terminal.write(bytes, () => {
               ackPendingRef.current += size
               if (ackPendingRef.current >= ACK_BATCH_BYTES) {
@@ -179,11 +181,14 @@ export function TerminalPane({
         }
         return
       }
-      const control = message as { type: string; offset?: unknown; code?: unknown; killReason?: unknown; remainSec?: unknown }
+      const control = message as { type: string; offset?: unknown; generation?: unknown; code?: unknown; killReason?: unknown; remainSec?: unknown }
       switch (control.type) {
         case 'hello':
-          // F-TERM-51：Hello 恒为首条（后端保证）——回放起点
+          // F-TERM-51：Hello 恒为首条（后端保证）——回放起点；F-TERM-87：
+          // 代号也从这里取（attach resolve 之前的 ack 不再带代 0 被拒，
+          // 回放字节的 ack 重新有效）
           if (typeof control.offset === 'number') noteOffset(execId, control.offset)
+          if (typeof control.generation === 'number') generationRef.current = control.generation
           break
         case 'replayEnd':
           // F-TERM-37：增量回放结束——恢复输入转发（回放里的 DA/DSR 查询
@@ -197,10 +202,13 @@ export function TerminalPane({
           break
         case 'snapshotEnd':
           if (typeof control.offset === 'number') noteOffset(execId, control.offset)
-          // F-TERM-38：解除暂停在**写回调**里——最后一屏真实落地后输入才
-          // 恢复（此前固定 50ms，大快照时 DA 应答仍会被注入）
+          // F-TERM-38/85：解除暂停在**写回调**里——最后一屏真实落地后输入才
+          // 恢复（此前固定 50ms，大快照时 DA 应答仍会被注入）。快照路径没有
+          // ReplayEnd，回放暂停也在这里一并解除（否则快照 attach 后键盘
+          // 输入永久失效）。
           writeChunk('\x1b[?2026l', () => {
             inSnapshotRef.current = false
+            replayPausedRef.current = false
             flushAck()
           })
           break
@@ -233,9 +241,12 @@ export function TerminalPane({
     if (initialStatus !== 'exited' && initialStatus !== 'failed') {
       // F-TERM-27：先 fit 拿到面板实际尺寸，attach 与 resize 都用它
       try { fit.fit() } catch { /* jsdom/隐藏容器下无害 */ }
-      // F-TERM-37：attach 起即暂停输入转发——增量回放 / 快照里的 DA/DSR
+      // F-TERM-37/90：attach 起即暂停输入转发——增量回放 / 快照里的 DA/DSR
       // 查询不得被 xterm 应答注入 agent；ReplayEnd / SnapshotEnd 的写回调
-      // 里恢复（非正常到达的 stale/error/exit 路径就地恢复）
+      // 里恢复（非正常到达的 stale/error/exit 路径就地恢复）。开头先复位：
+      // 上一连接若在快照中途被踢，接管不能继承暂停（旧 channel 排队的
+      // ReplayEnd 回调还可能提前解除新 attach 的暂停，也一并清掉）。
+      inSnapshotRef.current = false
       replayPausedRef.current = true
       void terminalAttach({
         execId,
@@ -328,7 +339,8 @@ export function TerminalPane({
     unrecoverable: '无法恢复（升级后协议不兼容或会话已消失）',
   }
 
-  const dropAccepts = () => statusRef.current === 'attached' && !inSnapshotRef.current
+  const dropAccepts = () =>
+    statusRef.current === 'attached' && !inSnapshotRef.current && !replayPausedRef.current
   const handleDrop = (event: React.DragEvent) => {
     event.preventDefault()
     setDropArmed(false)

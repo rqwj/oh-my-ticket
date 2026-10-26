@@ -81,6 +81,10 @@ pub struct HelloServer {
     /// 随后 Data 帧的起始偏移（增量回放 = 客户端 lastOffset；快照路径无意义，
     /// 以 SnapshotEnd 为准）。
     pub offset: u64,
+    /// 桌面端连接代（F-TERM-87）——由 terminal.rs 的 sink 在转发时注入
+    /// （协议层透传，旧客户端忽略）；attach resolve 之前前端就能带上正确
+    /// 的代号回报 ack，回放字节的 ack 不再丢失。默认 0 = 未注入。
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,11 +240,12 @@ impl<'de> serde::Deserialize<'de> for HelloClient {
 impl serde::Serialize for HelloServer {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("HelloServer", 4)?;
+        let mut s = serializer.serialize_struct("HelloServer", 5)?;
         s.serialize_field("proto", &self.proto)?;
         s.serialize_field("shimVersion", &self.shim_version)?;
         s.serialize_field("execId", &self.exec_id)?;
         s.serialize_field("offset", &self.offset)?;
+        s.serialize_field("generation", &self.generation)?;
         s.end()
     }
 }
@@ -256,6 +261,8 @@ impl<'de> serde::Deserialize<'de> for HelloServer {
             exec_id: String,
             #[serde(default)]
             offset: u64,
+            #[serde(default)]
+            generation: u64,
         }
         let raw = Raw::deserialize(deserializer)?;
         Ok(HelloServer {
@@ -263,6 +270,7 @@ impl<'de> serde::Deserialize<'de> for HelloServer {
             shim_version: raw.shim_version,
             exec_id: raw.exec_id,
             offset: raw.offset,
+            generation: raw.generation,
         })
     }
 }
@@ -408,6 +416,7 @@ mod tests {
             shim_version: "0.6.6".into(),
             exec_id: "exec-x".into(),
             offset: 99,
+            generation: 0,
         });
         assert_eq!(
             decode_hello_server(&hello_s).unwrap(),
@@ -415,7 +424,8 @@ mod tests {
                 proto: 1,
                 shim_version: "0.6.6".into(),
                 exec_id: "exec-x".into(),
-                offset: 99
+                offset: 99,
+                generation: 0
             }
         );
 
