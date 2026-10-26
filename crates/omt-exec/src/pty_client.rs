@@ -131,14 +131,21 @@ impl PtyClient {
     /// 直接发出、不经 snapshot_requested 门（该门只约束溢出周期内的重复
     /// 请求）。
     pub fn ack(&self, bytes: u64) {
-        self.acked.fetch_add(bytes, Ordering::Relaxed);
+        self.acked.fetch_add(bytes, Ordering::Release);
         if self.in_flight() < ACK_LOW_WATERMARK {
             self.snapshot_requested.store(false, Ordering::Relaxed);
-            if self.overflow.swap(false, Ordering::Relaxed) {
-                self.resync.store(true, Ordering::Relaxed);
+            // F-TERM-94：先置 resync 再清 overflow（Release/Acquire）——先清
+            // 后置在 ARM 上有「两者皆假」的窗口，reader 会放过一帧实时
+            if self.overflow.swap(false, Ordering::AcqRel) {
+                self.resync.store(true, Ordering::Release);
                 self.request_snapshot();
             }
         }
+    }
+
+    /// 累计已转发字节（含快照内容）——测试与诊断用（F-TERM-93 的 M5 守护）。
+    pub fn sent_bytes(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// 未确认（在途）字节数——背压判定与诊断共用。
@@ -421,8 +428,8 @@ pub fn attach(
                             queue.push_snapshot_data(payload);
                             continue;
                         }
-                        if client.overflow.load(Ordering::Relaxed)
-                            || client.resync.load(Ordering::Relaxed)
+                        if client.overflow.load(Ordering::Acquire)
+                            || client.resync.load(Ordering::Acquire)
                         {
                             if client.overflow.load(Ordering::Relaxed)
                                 && !client.snapshot_requested.swap(true, Ordering::Relaxed)
@@ -866,6 +873,201 @@ mod tests {
             begins <= 1,
             "每个溢出周期只请求一次快照（F-TERM-73）：{begins} 次"
         );
+    }
+
+    /// F-TERM-93：剧本化假宿主——确定性驱动背压状态机，守护三个回退形态：
+    /// M1「解除时不置 resync」/ M4「reader 不看 resync」（重对齐窗口内的
+    /// 实时 Data 必须被丢弃）、M5「快照字节不计 sent」（in_flight 必须包含
+    /// 快照内容）。假宿主精确控制每一帧，不依赖洪泛时序。
+    #[test]
+    fn scripted_resync_window_drops_live_and_snapshot_counts_into_sent() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let socket = crate::pty_host::socket_path(&runtime, "exec-scripted");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        // 假宿主线程：读 Hello → 回 Hello → 进入剧本循环（读客户端帧，
+        // 按需发 Begin..End；剧本由通道指令驱动）
+        enum Script {
+            SendData(Vec<u8>),
+            SendSnapshot { content: Vec<u8>, end_offset: u64 },
+            Finish,
+        }
+        let (script_tx, script_rx) = std::sync::mpsc::channel::<Script>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = pty_proto::read_frame(&mut stream); // 客户端 Hello
+            let _ = pty_proto::write_frame(
+                &mut stream,
+                FrameType::Hello,
+                &pty_proto::encode_hello_server(&pty_proto::HelloServer {
+                    proto: pty_proto::PROTO_VERSION,
+                    shim_version: "test".into(),
+                    exec_id: "exec-scripted".into(),
+                    offset: 0,
+                    generation: 0,
+                }),
+            );
+            // 后台读客户端帧（SnapshotRequest 到达时通知）
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+            let mut reader = stream.try_clone().unwrap();
+            std::thread::spawn(move || loop {
+                match pty_proto::read_frame(&mut reader) {
+                    Ok(Some((FrameType::SnapshotRequest, _))) => {
+                        let _ = req_tx.send(());
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            });
+            while let Ok(cmd) = script_rx.recv() {
+                match cmd {
+                    Script::SendData(bytes) => {
+                        let _ = pty_proto::write_frame(&mut stream, FrameType::Data, &bytes);
+                    }
+                    Script::SendSnapshot {
+                        content,
+                        end_offset,
+                    } => {
+                        // 等 SnapshotRequest 到达（至多 2s）再发，模拟真实宿主
+                        let _ = req_rx.recv_timeout(Duration::from_secs(2));
+                        let _ = pty_proto::write_frame(&mut stream, FrameType::SnapshotBegin, b"");
+                        for chunk in content.chunks(64 * 1024) {
+                            let _ = pty_proto::write_frame(&mut stream, FrameType::Data, chunk);
+                        }
+                        let _ = pty_proto::write_frame(
+                            &mut stream,
+                            FrameType::SnapshotEnd,
+                            &pty_proto::encode_snapshot_end(end_offset),
+                        );
+                    }
+                    Script::Finish => break,
+                }
+            }
+        });
+
+        let events: Arc<Mutex<Vec<ClientEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink = Box::new(move |event: ClientEvent| {
+            seen.lock().unwrap().push(event);
+        }) as Box<dyn Fn(ClientEvent) + Send>;
+        let attached = attach(&runtime, "exec-scripted", 0, 80, 24, sink).expect("attach");
+        wait_for(
+            || {
+                matches!(
+                    events.lock().unwrap().first(),
+                    Some(ClientEvent::Hello { .. })
+                )
+                .then_some(())
+            },
+            "Hello 事件",
+        );
+
+        // ── 阶段 1：分帧推送直到越过水位 → 溢出置位（越界帧被丢，其余入账）
+        let chunk = vec![b'x'; 64 * 1024];
+        let total_push = ACK_WATERMARK + 4 * 64 * 1024; // 越界后仍多推几帧
+        let mut pushed: u64 = 0;
+        while pushed < total_push {
+            let _ = script_tx.send(Script::SendData(chunk.clone()));
+            pushed += chunk.len() as u64;
+        }
+        wait_for(
+            || (attached.client.sent_bytes() + 64 * 1024 >= ACK_WATERMARK).then_some(()),
+            "水位以下的帧全部入账（溢出置位）",
+        );
+        let sent_before_snapshot = attached.client.sent_bytes();
+        // 水位以下的帧全部入账（越界的那一帧被丢，sent 停在水位附近）
+        assert!(
+            sent_before_snapshot + 64 * 1024 >= ACK_WATERMARK,
+            "实时字节入 sent（{sent_before_snapshot}）"
+        );
+
+        // ── 阶段 2：溢出触发的快照（宿主按请求发）——快照字节也须入 sent（M5）──
+        let snapshot_content = vec![b's'; 64 * 1024];
+        let _ = script_tx.send(Script::SendSnapshot {
+            content: snapshot_content.clone(),
+            end_offset: pushed,
+        });
+        wait_for(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, ClientEvent::SnapshotEnd { .. }))
+                    .then_some(())
+            },
+            "第一份快照 End",
+        );
+        let sent_after_snapshot = attached.client.sent_bytes();
+        assert!(
+            sent_after_snapshot >= sent_before_snapshot + snapshot_content.len() as u64,
+            "F-TERM-93/M5：快照内容字节计入 sent（前 {sent_before_snapshot} 后 {sent_after_snapshot}）"
+        );
+
+        // ── 阶段 3：ack 追平 → 溢出解除 + resync 置位 + 请求新快照 ──
+        attached
+            .client
+            .ack(attached.client.sent_bytes() + 4 * ACK_WATERMARK);
+
+        // ── 阶段 4：resync 窗口内发实时 Data——必须被丢弃（M1/M4）──
+        let data_bytes_at_release: usize = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::Data(bytes) => Some(bytes.len()),
+                _ => None,
+            })
+            .sum();
+        let leaked = vec![b'L'; 8192];
+        let _ = script_tx.send(Script::SendData(leaked.clone()));
+        std::thread::sleep(Duration::from_millis(200));
+        let data_bytes_in_window: usize = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::Data(bytes) => Some(bytes.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            data_bytes_in_window, data_bytes_at_release,
+            "F-TERM-93/M1/M4：resync 窗口内的实时 Data 必须被丢弃"
+        );
+
+        // ── 阶段 5：重对齐快照 End 落地 → 实时恢复 ──
+        let _ = script_tx.send(Script::SendSnapshot {
+            content: snapshot_content.clone(),
+            end_offset: pushed + leaked.len() as u64,
+        });
+        // End 落地后再推实时帧——恢复转发
+        let _ = script_tx.send(Script::SendData(vec![b'R'; 4096]));
+        wait_for(
+            || {
+                let events = events.lock().unwrap();
+                if let Some(pos) = events
+                    .iter()
+                    .rposition(|e| matches!(e, ClientEvent::SnapshotEnd { .. }))
+                {
+                    events[pos + 1..]
+                        .iter()
+                        .any(|e| matches!(e, ClientEvent::Data(_)))
+                        .then_some(())
+                } else {
+                    None
+                }
+            },
+            "重对齐 End 后实时恢复",
+        );
+
+        attached.client.detach();
+        let _ = script_tx.send(Script::Finish);
+        let _ = handle.join();
     }
 
     /// F-TERM-86/M4/M5 守护：溢出（第一份快照）→ ack 追平解除 → **重对齐**

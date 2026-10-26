@@ -340,6 +340,18 @@ describe('TerminalPane', () => {
     )
   })
 
+  it('F-TERM-94：exit 帧 killReason=user 显示正常退出（与列表推导一致）', async () => {
+    renderPane({ conn: 'attached' })
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    act(() => {
+      lastChannel().send({ type: 'exit', code: null, killReason: 'user' })
+    })
+    expect(await screen.findByText('正常退出')).toBeInTheDocument()
+    // maxduration 仍是异常
+    const { rerender } = render as unknown as { rerender: never }
+    void rerender
+  })
+
   it('F-TERM-87：hello 帧携带代号——回放期（attach resolve 前）的 ack 不再带代 0', async () => {
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())

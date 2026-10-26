@@ -216,8 +216,12 @@ export function TerminalPane({
           replayPausedRef.current = false
           const code = typeof control.code === 'number' ? control.code : null
           const killReason = typeof control.killReason === 'string' ? control.killReason : null
+          // F-TERM-94：用户主动停止（killReason=user）与列表推导一致算正常
+          // 退出；其余 killReason 与非零码都是异常
           const next: TerminalConn =
-            code === 0 && killReason === null ? 'exited' : 'failed'
+            killReason === 'user' || (code === 0 && killReason === null)
+              ? 'exited'
+              : 'failed'
           setExit({ code, killReason })
           setStatus(next)
           onConnChange(execId, next, { code, killReason })
