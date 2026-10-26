@@ -72,6 +72,13 @@ export function App() {
     const timer = setInterval(pull, 15_000)
     return () => { cancelled = true; clearInterval(timer) }
   }, [])
+  // F-TERM-60：切工作区 / 开关终端后立即重拉（15s 轮询的补充——首屏与新
+  // 工作区不该等一轮才有 terminalCapable 与角标）
+  useEffect(() => {
+    void workspaceSessionCounts()
+      .then(setSessionCounts)
+      .catch(() => {})
+  }, [state.activeHome?.homeId, state.terminalSessions ? Object.keys(state.terminalSessions).length : 0])
 
   const openDispatch = useCallback((title: string) => {
     if (!state.selectedId) return
@@ -374,8 +381,10 @@ export function App() {
                     onGcBindings={() => void store.gcBindings()}
                     onOpenHarnessSettings={() => setSettingsOpen(true)}
                     terminalCapable={
+                      // F-TERM-60：条目缺失（首屏/新工作区/拉取失败）传
+                      // undefined = 未知——面板不下「没有项目目录」的结论
                       sessionCounts.find(h => h.homeId === state.activeHome?.homeId)
-                        ?.terminalCapable ?? false
+                        ?.terminalCapable
                     }
                     terminalSessions={state.terminalSessions}
                     onOpenTerminal={store.openTerminal}

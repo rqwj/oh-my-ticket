@@ -62,6 +62,33 @@ function OriginChip({ origin }: { origin?: 'desktop' | 'cli' | 'mcp' | null }) {
   return <span className="chip origin-chip" title={title} aria-label={title}>{text}</span>
 }
 
+/**
+ * F-TERM-40(1)(2)：终端会话状态的推导口径——会话条目优先；无条目（重启后
+ * /面板没看过）时从 agent 记录推导：运行中 = 重连中（attach 后升级为已连
+ * 接），终态按 exitCode/killReason 分正常退出 / 异常退出，不再一律
+ * 「已连接」或误报「无法恢复」。exit 信息一并带给面板。
+ */
+export function derivedTerminalConn(
+  agent: AgentRecord,
+  sessions: Record<string, TerminalSessionState>,
+): { conn: TerminalSessionState['conn']; exit: { code: number | null; killReason: string | null } | undefined } {
+  const exec = latestExecOf(agent)
+  const session = exec ? sessions[exec.execId] : undefined
+  if (session) return { conn: session.conn, exit: session.exit }
+  const code = exec?.exitCode ?? null
+  const killReason = exec?.killReason ?? null
+  if (agent.status === 'running' || agent.status === 'starting') {
+    return { conn: 'reconnecting', exit: undefined }
+  }
+  if (killReason === 'maxduration' || killReason === 'external-9' || (code !== null && code !== 0)) {
+    return { conn: 'failed', exit: { code, killReason } }
+  }
+  if (agent.status === 'exited' || agent.status === 'killed' || agent.status === 'failed') {
+    return { conn: killReason ? 'failed' : 'exited', exit: { code, killReason } }
+  }
+  return { conn: 'reconnecting', exit: undefined }
+}
+
 /** R28：终端连接状态的列表行文案（与面板 statusText 同源语义）。 */
 const TERMINAL_CONN_LABEL: Record<TerminalSessionState['conn'], string> = {
   starting: '启动中',
@@ -378,8 +405,10 @@ export function AgentsPanel({
       {terminalError && <p className="error-banner">{terminalError}</p>}
     </div>
   ) : null
-  const terminalHint = onOpenTerminal && !terminalCapable ? (
-    <p className="empty-hint">该工作区没有项目目录，不能打开终端（KTD19）</p>
+  // F-TERM-60：只在**明确** terminalCapable=false（全局 home 等）时提示；
+  // undefined（首屏未知）不下结论
+  const terminalHint = onOpenTerminal && terminalCapable === false ? (
+    <p className="empty-hint">该工作区没有项目目录，不能打开终端</p>
   ) : null
   const [stopAllAlert, setStopAllAlert] = useState<string | null>(null)
   const noticeSeqRef = useRef(0)
@@ -697,9 +726,9 @@ export function AgentsPanel({
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
           <OriginChip origin={exec?.launchedBy} />
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
-          {exec?.mode === 'interactive' && terminalSessions[exec.execId] && (
-            <span className={`chip terminal-status ts-${terminalSessions[exec.execId].conn}`}>
-              {TERMINAL_CONN_LABEL[terminalSessions[exec.execId].conn]}
+          {exec?.mode === 'interactive' && (
+            <span className={`chip terminal-status ts-${derivedTerminalConn(agent, terminalSessions).conn}`}>
+              {TERMINAL_CONN_LABEL[derivedTerminalConn(agent, terminalSessions).conn]}
             </span>
           )}
           {agent.attachment === 'orphan' && (
@@ -801,8 +830,8 @@ export function AgentsPanel({
             key={selectedExec.execId}
             execId={selectedExec.execId}
             harness={selected.harness}
-            conn={terminalSessions[selectedExec.execId]?.conn ?? 'starting'}
-            exitInfo={terminalSessions[selectedExec.execId]?.exit ?? null}
+            conn={derivedTerminalConn(selected, terminalSessions).conn}
+            exitInfo={derivedTerminalConn(selected, terminalSessions).exit ?? null}
             approvalHint={selected.harness === 'pi'}
             onConnChange={(execId, conn, exit) => onTerminalConn?.(execId, conn, exit)}
             onResumeSession={

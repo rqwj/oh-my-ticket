@@ -16,6 +16,11 @@ export interface CachedTerminal {
   fit: FitAddon
   /** 实例自己的挂载容器（切走时从 DOM 摘下、隐藏，不销毁） */
   container: HTMLDivElement
+  /** F-TERM-37：字节偏移跟实例走（而非组件实例）——重挂载时增量重连从
+   * 缓存的 offset 继续，不整段重放；也用于背压 ack 的对账。 */
+  offset: number
+  /** F-TERM-37：是否已有回放内容（决定重挂载时是否走快照/允许直接写） */
+  hasContent: boolean
 }
 
 interface CacheEntry {
@@ -34,7 +39,9 @@ export function createTerminal(harness: string): CachedTerminal {
     // KTD15：DOM 渲染器是 xterm 6 的默认（spike：WebGL resize 闪烁明显）
     convertEol: false,
     cursorBlink: true,
-    fontFamily: 'var(--mono-font, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    // F-TERM-61：字面字体栈——canvas 测宽不认 CSS var()，`var(--mono-font)`
+    // 会令测得宽度与 DOM 渲染不一致（中文格子错位）
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
     fontSize: 13,
     scrollback: 10_000,
     // macOS 的 option 键作为字符输入（中文输入法组合）——不劫持成 Alt 前缀
@@ -48,7 +55,7 @@ export function createTerminal(harness: string): CachedTerminal {
   terminal.unicode.activeVersion = '11'
   // harness 标记进 dataset：测试与调试可定位实例归属
   container.dataset.terminalHarness = harness
-  return { terminal, fit, container }
+  return { terminal, fit, container, offset: 0, hasContent: false }
 }
 
 /** 取（或建）execId 的终端实例并挂进目标父容器；LRU 触碰 + 超限淘汰。 */
@@ -101,6 +108,24 @@ export function dropTerminal(execId: string): void {
   cache.delete(execId)
   entry.cached.container.remove()
   entry.cached.terminal.dispose()
+}
+
+/** F-TERM-37：记录该实例当前的字节偏移（Data 前进 / SnapshotEnd 权威）。 */
+export function noteOffset(execId: string, offset: number, hasContent = true): void {
+  const entry = cache.get(execId)
+  if (!entry) return
+  entry.cached.offset = offset
+  if (hasContent) entry.cached.hasContent = true
+}
+
+/** F-TERM-37：读实例偏移（无缓存条目时 0）。 */
+export function offsetOf(execId: string): number {
+  return cache.get(execId)?.cached.offset ?? 0
+}
+
+/** F-TERM-40(3)：实例是否已有内容（无内容且已结束时用 .screen 回放）。 */
+export function hasContent(execId: string): boolean {
+  return cache.get(execId)?.cached.hasContent ?? false
 }
 
 /** 测试辅助：当前缓存的 execId 集合。 */

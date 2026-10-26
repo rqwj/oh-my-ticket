@@ -24,8 +24,13 @@ export function payloadFromDataTransfer(dataTransfer: DataTransfer): NodeDropPay
   if (custom) {
     try {
       const parsed = JSON.parse(custom) as { id?: unknown; title?: unknown }
-      if (typeof parsed.id === 'string' && parsed.id.length > 0) {
-        return { id: parsed.id, title: typeof parsed.title === 'string' ? parsed.title : '' }
+      if (typeof parsed.id === 'string') {
+        // F-TERM-36：id 也净化 + 白名单——自定义 MIME 可能来自任意拖拽源
+        const id = sanitizeNodeId(parsed.id)
+        if (id) {
+          return { id, title: typeof parsed.title === 'string' ? parsed.title : '' }
+        }
+        return null
       }
     } catch {
       /* 损坏载荷走 text/plain 兜底 */
@@ -33,8 +38,9 @@ export function payloadFromDataTransfer(dataTransfer: DataTransfer): NodeDropPay
   }
   const plain = dataTransfer.getData('text/plain')
   if (plain && plain.trim().length > 0) {
-    // 纯文本兜底：整段按 id 处理（title 为空——无从知晓）
-    const id = plain.trim().split(/\s+/)[0] ?? ''
+    // 纯文本兜底：第一个词须匹配 ticket ID 形态，否则拒收（外部任意文本
+    // 不当 ID 写入）
+    const id = sanitizeNodeId(plain.trim().split(/\s+/)[0] ?? '')
     return id ? { id, title: '' } : null
   }
   return null
@@ -46,6 +52,18 @@ export function payloadFromDataTransfer(dataTransfer: DataTransfer): NodeDropPay
 export function sanitizeTitle(title: string): string {
   // eslint-disable-next-line no-control-regex
   return title.replace(/[\u0000-\u001f\u007f\u0080-\u009f]/g, '')
+}
+
+/** ticket ID 的形态白名单：字母数字开头，随后字母数字 / `-_`（TICKET-0084、
+ * 短横线形态都接受）。F-TERM-36：id 与 text/plain 兜底都必须匹配——否则从
+ * 外部应用拖入的任意文本（含 `ESC[201~^C^D`）会被当成 ID 写进终端。 */
+const TICKET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+
+/** id 净化 + 校验：先剥控制字符，再按形态白名单校验；不匹配返回 null。 */
+export function sanitizeNodeId(raw: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f\u0080-\u009f]/g, '')
+  return TICKET_ID_PATTERN.test(cleaned) ? cleaned : null
 }
 
 /** 组装一次 bracketed paste 的写入内容：`ID（标题）`（标题为空时只有 ID）。

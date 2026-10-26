@@ -41,6 +41,9 @@ pub enum FrameType {
     Evicted = 8,
     /// c2s {}：客户端积压溢出后主动请求快照。
     SnapshotRequest = 9,
+    /// s2c {}：增量回放结束、实时流开始（F-TERM-37：回放期间客户端暂停
+    /// 输入转发，收到本帧后恢复——回放里的 DA/DSR 查询不应被应答）。
+    ReplayEnd = 10,
 }
 
 impl FrameType {
@@ -55,6 +58,7 @@ impl FrameType {
             7 => FrameType::CapWarning,
             8 => FrameType::Evicted,
             9 => FrameType::SnapshotRequest,
+            10 => FrameType::ReplayEnd,
             _ => return None,
         })
     }

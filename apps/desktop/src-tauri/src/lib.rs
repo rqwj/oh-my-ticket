@@ -81,30 +81,37 @@ fn stop_all_execs(runtime_dir: &Path, include_terminals: bool) {
 /// 停止——单个失败继续其余（与 stop_all 的最小诚实语义一致）。
 fn stop_headless_of_home(runtime_dir: &Path, home_id: &str) -> Result<(), String> {
     let (agents, _) = omt_exec::agents::list_agents(runtime_dir, home_id)?;
-    for agent in agents {
-        if !matches!(
-            agent.status,
-            omt_exec::agents::AgentRecordStatus::Starting
-                | omt_exec::agents::AgentRecordStatus::Running
-        ) {
-            continue;
-        }
-        let Some(exec_id) = agent.last_exec_id else {
-            continue;
-        };
-        let interactive = agent
-            .execs
-            .iter()
-            .find(|e| e.exec_id == exec_id)
-            .is_some_and(|e| e.mode == omt_exec::agents::ExecMode::Interactive);
-        if interactive {
-            continue; // 终端会话由用户单独决定（R33 勾选项）
-        }
+    for exec_id in headless_active_exec_ids(&agents) {
         if let Err(err) = omt_exec::control::stop_exec(runtime_dir, &exec_id) {
             eprintln!("退出停止（exec {exec_id}）失败：{err}");
         }
     }
     Ok(())
+}
+
+/// R33 的选择内核（F-PB-3 抽出以便单测）：活跃 agent 的最新 exec 里，非
+/// interactive 的那些 exec id。终端会话由用户经「同时停止终端会话」勾选项
+/// 单独决定，默认不动。
+fn headless_active_exec_ids(agents: &[omt_exec::agents::AgentRecord]) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|agent| {
+            matches!(
+                agent.status,
+                omt_exec::agents::AgentRecordStatus::Starting
+                    | omt_exec::agents::AgentRecordStatus::Running
+            )
+        })
+        .filter_map(|agent| {
+            let exec_id = agent.last_exec_id.as_deref()?;
+            let interactive = agent
+                .execs
+                .iter()
+                .find(|e| e.exec_id == exec_id)
+                .is_some_and(|e| e.mode == omt_exec::agents::ExecMode::Interactive);
+            (!interactive).then(|| exec_id.to_string())
+        })
+        .collect()
 }
 
 /// §49 quit-stop-off-main：Stop 分支的「停止全部 → 退出」序列放到工作线程。
@@ -395,6 +402,8 @@ pub fn run() {
             terminal::terminal_resize,
             terminal::terminal_detach,
             terminal::terminal_resume,
+            terminal::terminal_ack,
+            terminal::terminal_screen,
         ])
         .build(tauri::generate_context!())
         .expect("error while building oh-my-ticket desktop")
@@ -524,9 +533,9 @@ fn parse_allow_multi_instance(v: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_allow_multi_instance, quit_checkbox, quit_message, quit_stop_branch,
-        run_quit_stop_worker, stop_all_execs, stop_and_exit_off_main, QUIT_CONFIRMED,
-        QUIT_STOPPING,
+        headless_active_exec_ids, parse_allow_multi_instance, quit_checkbox, quit_message,
+        quit_stop_branch, run_quit_stop_worker, stop_all_execs, stop_and_exit_off_main,
+        QUIT_CONFIRMED, QUIT_STOPPING,
     };
     use std::sync::atomic::Ordering;
 
@@ -786,6 +795,49 @@ mod tests {
     ///   闭包其余部分（含 Cancel 与 match 之后的尾部）两者皆无。
     ///
     ///（needle 运行时拼接，避免本测的字面量被自己扫到。）
+    /// F-PB-3：R33 的「全部停止（不勾终端）」选择内核——活跃 agent 的最新
+    /// exec 中只挑 headless；终态 agent 与 interactive（终端）都不选。
+    #[test]
+    fn headless_active_exec_selection_skips_terminals_and_finished() {
+        use omt_exec::agents::{AgentRecord, AgentRecordStatus, ExecMode, ExecRecord};
+        let exec = |id: &str, mode: ExecMode| ExecRecord {
+            exec_id: id.into(),
+            mode,
+            ..Default::default()
+        };
+        let agent = |id: &str, status: AgentRecordStatus, execs: Vec<ExecRecord>| AgentRecord {
+            id: id.into(),
+            status,
+            last_exec_id: execs.last().map(|e| e.exec_id.clone()),
+            execs,
+            ..Default::default()
+        };
+        let agents = vec![
+            agent(
+                "headless",
+                AgentRecordStatus::Running,
+                vec![exec("exec-h1", ExecMode::Headless)],
+            ),
+            agent(
+                "terminal",
+                AgentRecordStatus::Running,
+                vec![exec("exec-t1", ExecMode::Interactive)],
+            ),
+            agent(
+                "finished",
+                AgentRecordStatus::Exited,
+                vec![exec("exec-f1", ExecMode::Headless)],
+            ),
+            // 活跃但 last_exec_id 悬空（防御）：不选
+            agent("dangling", AgentRecordStatus::Running, vec![]),
+        ];
+        assert_eq!(
+            headless_active_exec_ids(&agents),
+            vec!["exec-h1".to_string()],
+            "只停 headless 的活跃 exec；终端与终态不动"
+        );
+    }
+
     /// CF8/R33：确认框正文按终端与其他 exec 分开计数；勾选项只在有终端时
     /// 提供。源文本断言（run_quit_stop_arms_never_touch_quit_confirmed_in_any_form）
     /// 已由 quit_dialog 的具名动作函数单测取代（quit_action_close/exit 不碰

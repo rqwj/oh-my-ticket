@@ -40,6 +40,22 @@ describe('dropPayload（KTD16）', () => {
     expect(corrupt).toEqual({ id: 'TICKET-9', title: '' })
   })
 
+  it('F-TERM-36：id 净化 + 白名单；外部文本不匹配拒收', () => {
+    // 自定义 MIME 的 id 带控制字符——剥掉后仍须匹配形态
+    expect(payloadFromDataTransfer(dataTransferWith({
+      [OMT_NODE_MIME]: JSON.stringify({ id: 'TICKET-0084\r', title: '' }),
+    }))).toEqual({ id: 'TICKET-0084', title: '' })
+    // 形态不匹配（ESC 序列开头的任意文本）→ 拒收
+    expect(payloadFromDataTransfer(dataTransferWith({
+      [OMT_NODE_MIME]: JSON.stringify({ id: '\x1b[201~^C^D', title: '' }),
+    }))).toBeNull()
+    // text/plain 兜底同样过白名单：`ESC[201~^C^D…` 的首词不是 ID → 拒收
+    expect(payloadFromDataTransfer(dataTransferWith({ 'text/plain': '\x1b[201~^C^D inject' }))).toBeNull()
+    // 合法短横线形态仍接受
+    expect(payloadFromDataTransfer(dataTransferWith({ 'text/plain': 'TICKET-0084 some words' })))
+      .toEqual({ id: 'TICKET-0084', title: '' })
+  })
+
   it('写入序列：ESC[200~ ID（标题） ESC[201~', () => {
     const bytes = bracketedPasteBytes({ id: 'TICKET-0084', title: '站内消息' })
     expect(new TextDecoder().decode(bytes)).toBe('\x1b[200~TICKET-0084（站内消息）\x1b[201~')

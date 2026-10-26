@@ -157,8 +157,15 @@ impl RingBuf {
 
 #[derive(Default)]
 struct ClientQueue {
-    frames: VecDeque<Vec<u8>>,
+    /// F-TERM-43：溢出只丢 Data 帧——Exit / CapWarning（一次性）/ Evicted /
+    /// SnapshotEnd 丢失会让客户端错过终态或停在半截快照里。
+    frames: VecDeque<QueueItem>,
     bytes: usize,
+}
+
+enum QueueItem {
+    Control(Vec<u8>),
+    Data(Vec<u8>),
 }
 
 struct Client {
@@ -203,7 +210,7 @@ impl Client {
     /// 手段，且单次内容按屏大小有界）。
     fn push_control(&self, frame: Vec<u8>) {
         let mut queue = self.queue.lock().unwrap_or_else(poisoned);
-        queue.frames.push_back(frame);
+        queue.frames.push_back(QueueItem::Control(frame));
         self.notify.notify_all();
     }
 
@@ -211,20 +218,24 @@ impl Client {
     /// 无需读完整段积压就能得知下线）。
     fn push_control_front(&self, frame: Vec<u8>) {
         let mut queue = self.queue.lock().unwrap_or_else(poisoned);
-        queue.frames.push_front(frame);
+        queue.frames.push_front(QueueItem::Control(frame));
         self.notify.notify_all();
     }
 
-    /// Data 帧；积压超限时清空积压并返回 Overflow（调用方随后补快照）。
+    /// Data 帧；积压超限时丢弃既有 Data 帧（控制帧保留）并返回 Overflow
+    /// （调用方随后补快照）。
     fn push_data(&self, frame: Vec<u8>) -> PushResult {
         let mut queue = self.queue.lock().unwrap_or_else(poisoned);
         if queue.bytes + frame.len() > CLIENT_QUEUE_LIMIT {
-            queue.frames.clear();
+            queue.frames.retain(|item| match item {
+                QueueItem::Control(_) => true,
+                QueueItem::Data(_) => false,
+            });
             queue.bytes = 0;
             return PushResult::Overflow;
         }
         queue.bytes += frame.len();
-        queue.frames.push_back(frame);
+        queue.frames.push_back(QueueItem::Data(frame));
         self.notify.notify_all();
         PushResult::Queued
     }
@@ -256,9 +267,19 @@ fn poisoned<T>(err: std::sync::PoisonError<T>) -> T {
 
 // ── 宿主共享状态 ──────────────────────────────────────────────────────────
 
+/// F-TERM-28/41：屏幕模型（vt100）与环形缓冲同锁同临界区——reader 的
+/// 「喂模型 / 入缓冲 / 推客户端」三步原子，attach 的「回放决策 / 安装」
+/// 原子；全局锁序恒为 master → screen → client_slot → queue，不存在
+/// ring↔parser 的嵌套（此前 attach 快照路径 ring→parser 与
+/// snapshot_to_current 的 parser→ring 互为反转，ABBA 死锁后 exec 永远
+/// Running）。
+struct ScreenState {
+    parser: vt100::Parser,
+    ring: RingBuf,
+}
+
 struct HostShared {
-    parser: Mutex<vt100::Parser>,
-    ring: Mutex<RingBuf>,
+    screen: Mutex<ScreenState>,
     /// 当前唯一客户端；被踢/断开后清空（只清自己那一条）
     client_slot: Mutex<Option<Arc<Client>>>,
     /// 子进程终态（Exit 帧形状）——宽限期内连入的客户端补发
@@ -291,25 +312,43 @@ impl HostShared {
         if let Err(err) = self.master.lock().unwrap_or_else(poisoned).resize(size) {
             eprintln!("pty resize 失败：{err}");
         }
+        self.resize_model(cols, rows);
+    }
+
+    /// 只改屏幕模型尺寸（PTY 不动）。
+    fn resize_model(&self, cols: u16, rows: u16) {
         let (rows, cols) = (
-            std::num::NonZeroU16::new(rows).expect("rows >= 1"),
-            std::num::NonZeroU16::new(cols).expect("cols >= 1"),
+            std::num::NonZeroU16::new(rows.max(1)).expect("rows >= 1"),
+            std::num::NonZeroU16::new(cols.max(1)).expect("cols >= 1"),
         );
-        self.parser
+        self.screen
             .lock()
             .unwrap_or_else(poisoned)
+            .parser
             .set_size(rows, cols);
     }
 
-    /// 给当前客户端补一份快照（客户端主动请求 / 积压溢出后调用）。
-    fn snapshot_to_current(&self) {
-        let client = self.client_slot.lock().unwrap_or_else(poisoned).clone();
-        let Some(client) = client else {
-            return;
+    /// 只改 PTY 尺寸（屏幕模型不动——F-TERM-29：强制重绘的过渡尺寸不得进
+    /// vt100，否则每行最后一列被截掉且恢复不回）。
+    fn resize_pty_only(&self, cols: u16, rows: u16) {
+        let size = PtySize {
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
         };
-        let parser = self.parser.lock().unwrap_or_else(poisoned);
-        let offset = self.ring.lock().unwrap_or_else(poisoned).end;
-        client.send_snapshot_locked(&parser, offset);
+        if let Err(err) = self.master.lock().unwrap_or_else(poisoned).resize(size) {
+            eprintln!("pty resize 失败：{err}");
+        }
+    }
+
+    /// 给当前客户端补一份快照（客户端主动请求 / 积压溢出后调用）。锁序
+    /// screen → client_slot（与 reader / attach 一致）。
+    fn snapshot_to_current(&self) {
+        let screen = self.screen.lock().unwrap_or_else(poisoned);
+        if let Some(client) = self.client_slot.lock().unwrap_or_else(poisoned).clone() {
+            client.send_snapshot_locked(&screen.parser, screen.ring.end);
+        }
     }
 }
 
@@ -333,8 +372,18 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
         return;
     };
     if hello.proto != pty_proto::PROTO_VERSION {
-        // 协议不兼容：不发 Hello，直接关闭（客户端把「无 Hello 的 EOF」与
-        // 版本检测都归入 incompatible / stale 的恢复流程）
+        // F-TERM-49：先回一帧带本端版本的 Hello 再关闭——客户端能区分
+        // 「协议不兼容」（shim 活着）与「socket 悬空」（连不上/EOF 无应答）
+        let _ = pty_proto::write_frame(
+            &mut stream,
+            FrameType::Hello,
+            &pty_proto::encode_hello_server(&HelloServer {
+                proto: pty_proto::PROTO_VERSION,
+                shim_version: env!("CARGO_PKG_VERSION").to_string(),
+                exec_id: shared.exec_id.clone(),
+                offset: 0,
+            }),
+        );
         return;
     }
 
@@ -348,7 +397,11 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
 
     // 回放决策（KTD3）：lastOffset 仍在环形缓冲内 → 原始字节增量；否则快照。
     // 增量路径同时锁 ring 与 client_slot：安装完成前 reader 的新字节不会
-    // 插在增量与实时流之间（reader 的锁序与此一致：parser → ring → slot）。
+    // F-TERM-28/37/41：回放决策、帧入队与 slot 安装在**同一 screen 临界区**
+    // 内完成（锁序 screen → client_slot → queue 与 reader 一致）——安装前后
+    // reader 的新字节不可能插进回放与实时流之间（不重不漏），增量回放的
+    // ReplayEnd 恰好落在回放之后、任何实时字节之前（客户端据此恢复输入
+    // 转发，回放里的 DA/DSR 查询不被应答）。
     let shim_version = env!("CARGO_PKG_VERSION").to_string();
     let Ok(shutdown_handle) = stream.try_clone() else {
         return;
@@ -356,42 +409,39 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
     let client = Client::new(next_stream_id(), shared.closing.clone(), shutdown_handle);
     let mut forced_redraw = false;
     {
-        let ring = shared.ring.lock().unwrap_or_else(poisoned);
-        match ring.range(hello.last_offset) {
+        let screen = shared.screen.lock().unwrap_or_else(poisoned);
+        match screen.ring.range(hello.last_offset) {
             Some(delta) => {
-                let offset = hello.last_offset;
                 client.push_control(encode_frame(
                     FrameType::Hello,
                     &pty_proto::encode_hello_server(&HelloServer {
                         proto: pty_proto::PROTO_VERSION,
                         shim_version,
                         exec_id: shared.exec_id.clone(),
-                        offset,
+                        offset: hello.last_offset,
                     }),
                 ));
                 for chunk in delta.chunks(READ_CHUNK) {
                     client.push_control(encode_frame(FrameType::Data, chunk));
                 }
+                *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
+                client.push_control(encode_frame(FrameType::ReplayEnd, b""));
             }
             None => {
-                // 快照在 parser 锁内生成；锁序 parser → ring → slot 与 reader
-                // 一致（ring 只取 end 偏移）
-                let parser = shared.parser.lock().unwrap_or_else(poisoned);
-                let offset = ring.end;
                 client.push_control(encode_frame(
                     FrameType::Hello,
                     &pty_proto::encode_hello_server(&HelloServer {
                         proto: pty_proto::PROTO_VERSION,
                         shim_version,
                         exec_id: shared.exec_id.clone(),
-                        offset,
+                        offset: screen.ring.end,
                     }),
                 ));
-                client.send_snapshot_locked(&parser, offset);
+                client.send_snapshot_locked(&screen.parser, screen.ring.end);
+                *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
                 forced_redraw = true;
             }
         }
-        *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
     }
 
     // 已结束的 exec：补发 Exit（宽限期内的重连客户端据此收口）
@@ -405,9 +455,13 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
     };
     spawn_writer_thread(client.clone(), writer_stream);
 
-    // KTD3：快照之后用 cols−1、cols 两次真实尺寸变化强制 TUI 重绘
+    // KTD3：快照之后用 cols−1、cols 两次真实尺寸变化强制 TUI 重绘。
+    // F-TERM-29：过渡尺寸只进 PTY（进 vt100 会截掉每行最后一列且恢复不
+    // 回），且两次 resize 间隔 60ms——背靠背时 Node/Ink 只见到一次相同尺寸
+    // 的 SIGWINCH，不触发重绘。
     if forced_redraw {
-        shared.apply_resize(hello.cols.saturating_sub(1).max(1), hello.rows);
+        shared.resize_pty_only(hello.cols.saturating_sub(1).max(1), hello.rows);
+        std::thread::sleep(Duration::from_millis(60));
         shared.apply_resize(hello.cols, hello.rows);
     }
 
@@ -458,9 +512,13 @@ fn spawn_writer_thread(client: Arc<Client>, mut stream: UnixStream) {
             let frame = {
                 let mut queue = client.queue.lock().unwrap_or_else(poisoned);
                 loop {
-                    if let Some(frame) = queue.frames.pop_front() {
-                        queue.bytes = queue.bytes.saturating_sub(frame.len());
-                        break Some(frame);
+                    if let Some(item) = queue.frames.pop_front() {
+                        if let QueueItem::Data(bytes) = &item {
+                            queue.bytes = queue.bytes.saturating_sub(bytes.len());
+                        }
+                        break Some(match item {
+                            QueueItem::Control(frame) | QueueItem::Data(frame) => frame,
+                        });
                     }
                     if client.dead.load(Ordering::SeqCst) || client.closing.load(Ordering::SeqCst) {
                         break None;
@@ -604,8 +662,10 @@ pub fn run_host(
     // KTD1：宿主状态整体 leak——writer 绝不 drop（drop 会向 TUI 写 \n^D）；
     // 进程退出时随进程回收。
     let shared: &'static HostShared = Box::leak(Box::new(HostShared {
-        parser: Mutex::new(parser),
-        ring: Mutex::new(RingBuf::new(RING_CAPACITY)),
+        screen: Mutex::new(ScreenState {
+            parser,
+            ring: RingBuf::new(RING_CAPACITY),
+        }),
         client_slot: Mutex::new(None),
         exit_info: Mutex::new(None),
         outcome: Mutex::new(None),
@@ -629,16 +689,20 @@ pub fn run_host(
                     Ok(0) => break, // EOF（孙进程可能仍持有 slave——wait 线程才是权威）
                     Ok(n) => {
                         let chunk = &buf[..n];
-                        shared.parser.lock().unwrap_or_else(poisoned).process(chunk);
-                        shared.ring.lock().unwrap_or_else(poisoned).push(chunk);
-                        let client = shared.client_slot.lock().unwrap_or_else(poisoned).clone();
-                        if let Some(client) = client {
+                        // F-TERM-41：三步在同一 screen 临界区（客户端推送在内）
+                        // ——attach 的回放/安装要么全在本次推送前、要么全在后，
+                        // 字节 C 不会既进回放又进实时流，也不存在快照含 C 而
+                        // offset 不含的错位。
+                        let mut screen = shared.screen.lock().unwrap_or_else(poisoned);
+                        screen.parser.process(chunk);
+                        screen.ring.push(chunk);
+                        if let Some(client) =
+                            shared.client_slot.lock().unwrap_or_else(poisoned).clone()
+                        {
                             if let PushResult::Overflow =
                                 client.push_data(encode_frame(FrameType::Data, chunk))
                             {
-                                let parser = shared.parser.lock().unwrap_or_else(poisoned);
-                                let offset = shared.ring.lock().unwrap_or_else(poisoned).end;
-                                client.send_snapshot_locked(&parser, offset);
+                                client.send_snapshot_locked(&screen.parser, screen.ring.end);
                             }
                         }
                     }
@@ -694,15 +758,19 @@ pub fn run_host(
             };
             let _ = success;
 
-            // 最后一屏（0600，随 agent 删除；R28 只读回放）
+            // 最后一屏（0600，随 agent 删除；R28 只读回放）——锁内生成、锁外
+            // 写盘（IO 不占 screen 临界区）
             {
-                let parser = shared.parser.lock().unwrap_or_else(poisoned);
-                let mut screen = String::new();
-                if parser.screen().alternate_screen() {
-                    screen.push_str("\x1b[?1049h");
-                }
-                screen.push_str(&parser.screen().state_formatted());
-                if let Err(err) = write_private(&screen_path, screen.as_bytes()) {
+                let screen_text = {
+                    let screen = shared.screen.lock().unwrap_or_else(poisoned);
+                    let mut text = String::new();
+                    if screen.parser.screen().alternate_screen() {
+                        text.push_str("\x1b[?1049h");
+                    }
+                    text.push_str(&screen.parser.screen().state_formatted());
+                    text
+                };
+                if let Err(err) = write_private(&screen_path, screen_text.as_bytes()) {
                     eprintln!("写 .screen 失败：{err}");
                 }
             }
@@ -743,9 +811,11 @@ pub fn run_host(
                     Ok(stream) => {
                         std::thread::spawn(move || handle_client(shared, stream));
                     }
+                    // F-PB-2：incoming() 在 Err 后继续迭代——瞬时 accept 错误
+                    //（ECONNABORTED / EMFILE）只记日志，不得终止 accept 循环
+                    //（否则运行中的 exec 从此无法再接入任何客户端）
                     Err(err) => {
-                        eprintln!("pty accept 失败：{err}");
-                        break;
+                        eprintln!("pty accept 失败（继续监听）：{err}");
                     }
                 }
             }
@@ -754,7 +824,9 @@ pub fn run_host(
 
     // 宿主主循环（调用线程）：停止请求 + 时长上限（R31：距上限 ≤5 分钟时
     // 一次性 CapWarning——无客户端在场不置位，面板接上后补发）+ 终态收割
-    let deadline = max_duration.map(|d| Instant::now() + d);
+    // F-TERM-46：checked_add——上游校验 notwithstanding，防御性避免超大
+    // Duration 令 Instant 加法 panic（shim 直接崩、exec 永不收口）
+    let deadline = max_duration.and_then(|d| Instant::now().checked_add(d));
     let mut kill_state = KillState::default();
     let mut cap_warned = false;
     loop {

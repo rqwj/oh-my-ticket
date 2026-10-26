@@ -480,7 +480,13 @@ fn run_interactive(
         && !plan.session_prealloc_args.is_empty()
         && spec.role == crate::agents::ExecRole::Master
     {
-        Some(omt_harness::harness::new_session_uuid())
+        let uuid = omt_harness::harness::new_session_uuid();
+        // F-TERM-35：预分配 ID 先落 harnessSessionRef 作基线——hook 不触发
+        //（被打断、禁用、信任框未确认）时 resume_terminal 仍有可用的会话
+        // 句柄，R13 不因 hook 缺席而静默开空会话；hook 上报后覆盖。
+        let _ =
+            crate::agents::set_harness_session_ref(runtime_dir, home_id, agent_id, exec_id, &uuid);
+        Some(uuid)
     } else {
         None
     };

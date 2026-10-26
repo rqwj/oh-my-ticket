@@ -21,6 +21,11 @@ use omt_domain::error::Problem;
 /// 桌面端派发上限的出厂默认（R24：现在是写死的 120 分钟）。
 pub const DEFAULT_DESKTOP_MAX_DURATION_SEC: u64 = 120 * 60;
 
+/// F-TERM-46：时长上限（30 天）——超大值会让 `Instant + Duration` panic
+///（shim 直接崩、waiter 线程死后 exec 永不进终态），正是 KTD5 要防的
+/// 那类哨兵事故。
+pub const MAX_DURATION_SEC: u64 = 30 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DesktopSettings {
@@ -102,6 +107,12 @@ fn check_duration(field: &'static str, secs: Option<u64>) -> Result<(), InvalidF
                     "不得小于 {} 秒（当前值 {secs}），null 表示不限时",
                     crate::policy::MIN_DURATION_SEC
                 ),
+            ));
+        }
+        if secs > MAX_DURATION_SEC {
+            return Err(InvalidField(
+                field,
+                format!("不得大于 {MAX_DURATION_SEC} 秒（30 天，当前值 {secs}）"),
             ));
         }
     }
@@ -233,6 +244,29 @@ mod tests {
         let loaded = load(tmp.path());
         assert_eq!(loaded.settings, DesktopSettings::default());
         assert!(loaded.warning.unwrap().contains("desktopMaxDurationSec"));
+    }
+
+    #[test]
+    fn oversized_duration_rejected_on_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = save(
+            tmp.path(),
+            &DesktopSettings {
+                desktop_max_duration_sec: Some(u64::MAX),
+                ..DesktopSettings::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("不得大于"), "{err}");
+        let err = save(
+            tmp.path(),
+            &DesktopSettings {
+                interactive_max_duration_sec: Some(10_000_000_000),
+                ..DesktopSettings::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("30 天"), "{err}");
     }
 
     #[test]

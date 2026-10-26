@@ -544,9 +544,11 @@ export async function execPolicySet(policy: ExecPolicy): Promise<ExecPolicyView>
 
 // ── U8 内嵌终端（KTD15；wire = terminal_* 命令）──────────────────────────
 
-/** terminal_attach 的结构化结果（R13/R28 恢复流程的分支依据）。 */
+/** terminal_attach 的结构化结果（R13/R28 恢复流程的分支依据）。generation
+ * 是连接代（F-TERM-31）：write/resize/detach/ack 携带它，旧面板迟到的
+ * 操作不作用于新连接。 */
 export type TerminalAttachResult =
-  | { status: 'attached'; offset: number }
+  | { status: 'attached'; offset: number; generation: number }
   | { status: 'incompatible'; detail: string }
   | { status: 'stale' }
 
@@ -588,16 +590,42 @@ export async function terminalAttach(input: {
   })
 }
 
-export async function terminalWrite(execId: string, bytes: Uint8Array): Promise<void> {
-  return invoke<void>('terminal_write', { execId, bytes: Array.from(bytes) })
+export async function terminalWrite(
+  execId: string,
+  generation: number,
+  bytes: Uint8Array,
+): Promise<void> {
+  return invoke<void>('terminal_write', { execId, generation, bytes: Array.from(bytes) })
 }
 
-export async function terminalResize(execId: string, cols: number, rows: number): Promise<void> {
-  return invoke<void>('terminal_resize', { execId, cols, rows })
+/** F-TERM-30 credit/ack：xterm write 回调落地后回报已消费字节数。 */
+export async function terminalAck(
+  execId: string,
+  generation: number,
+  bytes: number,
+): Promise<void> {
+  return invoke<void>('terminal_ack', { execId, generation, bytes })
 }
 
-export async function terminalDetach(execId: string): Promise<void> {
-  return invoke<void>('terminal_detach', { execId })
+export async function terminalResize(
+  execId: string,
+  generation: number,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  return invoke<void>('terminal_resize', { execId, generation, cols, rows })
+}
+
+export async function terminalDetach(
+  execId: string,
+  generation: number,
+): Promise<void> {
+  return invoke<void>('terminal_detach', { execId, generation })
+}
+
+/** F-TERM-40(3)：读取 shim 收尾写出的最后一屏（`<execId>.screen`）。 */
+export async function terminalScreen(execId: string): Promise<string> {
+  return invoke<string>('terminal_screen', { execId })
 }
 
 /** U10/R13：恢复会话——旧 shim 仍存活时先停止（等待 finalize），再在同一

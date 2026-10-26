@@ -688,6 +688,10 @@ export function useTreeStore() {
   const deferredAttachRef = useRef<Map<string, string>>(new Map())
   // R13/F2：交互式 exec 自动接回（refreshAgents 定义在前——经 ref 调用）
   const reconnectSessionsRef = useRef<((agents: AgentRecord[]) => void) | null>(null)
+  // F-PB-1：每个 execId 只发起一次 store 侧 attach——refreshAgents 每次都会
+  // 重跑（窗口聚焦 / 派发后重拉），无守卫时重复 attach 会踢掉面板的活跃
+  // 连接（宿主端单客户端语义，U8 面板出现「已在别处连接」）
+  const reconnectedExecsRef = useRef<Set<string>>(new Set())
 
   const bumpTranscriptVersion = useCallback(() => {
     setState(s => ({ ...s, transcriptVersion: s.transcriptVersion + 1 }))
@@ -909,6 +913,8 @@ export function useTreeStore() {
         }
         const exec = agent.execs.find(e => e.execId === agent.lastExecId) ?? agent.execs[0]
         if (!exec || exec.mode !== 'interactive') continue
+        if (reconnectedExecsRef.current.has(exec.execId)) continue
+        reconnectedExecsRef.current.add(exec.execId)
         setState(s => {
           if (s.terminalSessions[exec.execId]) return s
           return {

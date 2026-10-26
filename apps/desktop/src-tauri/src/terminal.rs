@@ -25,11 +25,18 @@ use tauri::State;
 use crate::daemon;
 use crate::state::SharedSession;
 
-/// 每个 exec 的活跃客户端（输入 / resize / detach 用）。attach 被接管时
-/// 覆盖旧条目——旧客户端的读线程由宿主端 Evicted 或 EOF 收尾。
-static CLIENTS: Mutex<BTreeMap<String, Arc<pty_client::PtyClient>>> = Mutex::new(BTreeMap::new());
+/// F-TERM-31：每个 exec 的活跃客户端 + 连接代（generation）。宿主端「最后
+/// 连上的赢」；本地表同样以 generation 仲裁——write/resize/detach 带发起
+/// attach 时的代，旧面板迟到的操作不作用于新连接；被替换的旧客户端显式
+/// detach（关 socket，其读线程随即退出）。
+struct ClientEntry {
+    generation: u64,
+    client: Arc<pty_client::PtyClient>,
+}
 
-fn with_clients<T>(f: impl FnOnce(&mut BTreeMap<String, Arc<pty_client::PtyClient>>) -> T) -> T {
+static CLIENTS: Mutex<BTreeMap<String, ClientEntry>> = Mutex::new(BTreeMap::new());
+
+fn with_clients<T>(f: impl FnOnce(&mut BTreeMap<String, ClientEntry>) -> T) -> T {
     let mut clients = CLIENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -93,11 +100,12 @@ pub async fn terminal_open(
 pub enum AttachStatus {
     Attached {
         offset: u64,
+        /// F-TERM-31：连接代——write/resize/detach/ack 携带，旧面板的迟到
+        /// 操作不作用于新连接
+        generation: u64,
     },
     /// 协议不兼容（升级后的旧 shim）→ 提示「恢复会话」
-    Incompatible {
-        detail: String,
-    },
+    Incompatible { detail: String },
     /// shim 已死（socket 悬空）→ 对账后按异常退出处理
     Stale,
 }
@@ -124,6 +132,10 @@ fn event_message(event: ClientEvent) -> InvokeResponseBody {
         InvokeResponseBody::Json(serde_json::to_string(&value).unwrap_or_default())
     };
     match event {
+        ClientEvent::Hello { offset } => {
+            json(serde_json::json!({ "type": "hello", "offset": offset }))
+        }
+        ClientEvent::ReplayEnd => json(serde_json::json!({ "type": "replayEnd" })),
         ClientEvent::Data(bytes) => InvokeResponseBody::Raw(bytes),
         ClientEvent::SnapshotBegin => json(serde_json::json!({ "type": "snapshotBegin" })),
         ClientEvent::SnapshotEnd { offset } => {
@@ -170,18 +182,28 @@ pub async fn terminal_attach(
             sink,
         ) {
             Ok(attached) => {
-                // 首条 Json 消息：起始偏移（前端据此初始化 offset 跟踪）
-                let _ = channel.send(InvokeResponseBody::Json(
-                    serde_json::to_string(&serde_json::json!({
-                        "type": "hello", "offset": attached.initial_offset,
-                    }))
-                    .unwrap_or_default(),
-                ));
+                // Hello 由 pty_client 作为队列首项发出（F-TERM-51：回放字节
+                // 不可能先于它到达前端）；这里只登记连接代与客户端。
                 let offset = attached.client.offset();
-                with_clients(|clients| {
-                    clients.insert(exec_id.clone(), attached.client.clone());
+                let generation = with_clients(|clients| {
+                    // F-TERM-31：被替换的旧客户端显式关闭（其读线程随 EOF
+                    // 退出，宿主端也因对端关闭清掉旧连接）
+                    let generation = clients
+                        .get(&exec_id)
+                        .map(|entry| entry.generation + 1)
+                        .unwrap_or(1);
+                    if let Some(old) = clients.insert(
+                        exec_id.clone(),
+                        ClientEntry {
+                            generation,
+                            client: attached.client.clone(),
+                        },
+                    ) {
+                        old.client.detach();
+                    }
+                    generation
                 });
-                Ok(AttachStatus::Attached { offset })
+                Ok(AttachStatus::Attached { offset, generation })
             }
             Err(failure) => Ok(AttachStatus::from(failure)),
         }
@@ -190,13 +212,25 @@ pub async fn terminal_attach(
     .map_err(|err| format!("terminal attach task failed: {err}"))?
 }
 
+/// F-TERM-31：按代取客户端——旧面板迟到的 write/resize/detach 不作用于
+/// 新连接（静默忽略；被接管的一方没有可写的连接）。
+fn client_of_generation(exec_id: &str, generation: u64) -> Option<Arc<pty_client::PtyClient>> {
+    with_clients(|clients| {
+        let entry = clients.get(exec_id)?;
+        (entry.generation == generation).then(|| entry.client.clone())
+    })
+}
+
 /// 终端输入（原始字节）。写 socket 在阻塞线程池（CF5）。
 #[tauri::command(async)]
-pub async fn terminal_write(exec_id: String, bytes: Vec<u8>) -> Result<(), String> {
+pub async fn terminal_write(
+    exec_id: String,
+    generation: u64,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let client = with_clients(|clients| clients.get(&exec_id).cloned());
-        let Some(client) = client else {
-            return Err(format!("exec {exec_id} 没有活跃的终端连接"));
+        let Some(client) = client_of_generation(&exec_id, generation) else {
+            return Err(format!("exec {exec_id} 没有本代的终端连接"));
         };
         client.write_input(&bytes)
     })
@@ -204,18 +238,54 @@ pub async fn terminal_write(exec_id: String, bytes: Vec<u8>) -> Result<(), Strin
     .map_err(|err| format!("terminal write task failed: {err}"))?
 }
 
+/// F-TERM-30 credit/ack：前端在 xterm write 回调落地后回报已消费字节数；
+/// 未确认超水位时后端丢 Data 换快照（pty_client 内实施）。
+#[tauri::command(async)]
+pub async fn terminal_ack(exec_id: String, generation: u64, bytes: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(client) = client_of_generation(&exec_id, generation) {
+            client.ack(bytes);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("terminal ack task failed: {err}"))?
+}
+
 /// 窗口尺寸变化（防抖在前端，KTD15 的 150ms）。
 #[tauri::command(async)]
-pub async fn terminal_resize(exec_id: String, cols: u16, rows: u16) -> Result<(), String> {
+pub async fn terminal_resize(
+    exec_id: String,
+    generation: u64,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let client = with_clients(|clients| clients.get(&exec_id).cloned());
-        let Some(client) = client else {
-            return Err(format!("exec {exec_id} 没有活跃的终端连接"));
+        let Some(client) = client_of_generation(&exec_id, generation) else {
+            return Err(format!("exec {exec_id} 没有本代的终端连接"));
         };
         client.resize(cols.max(1), rows.max(1))
     })
     .await
     .map_err(|err| format!("terminal resize task failed: {err}"))?
+}
+
+/// F-TERM-40(3)：读取 `<execId>.screen`（shim 收尾写出的最后一屏）——重启
+/// 或 LRU 淘汰后「最后一屏只读输出」的数据源（R28）。
+#[tauri::command(async)]
+pub fn terminal_screen(exec_id: String) -> Result<String, String> {
+    let runtime_dir = daemon::runtime_dir();
+    let loc = omt_exec::control::find_exec(&runtime_dir, &exec_id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+    let dir = omt_exec::layout::agent_dir(&runtime_dir, &loc.home_id, &loc.agent.id)
+        .map_err(|err| err.to_string())?;
+    let screen = omt_exec::layout::exec_file(&dir, &exec_id, omt_exec::layout::ExecFile::Screen);
+    match std::fs::read(&screen) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(format!("读 {} 失败：{err}", screen.display())),
+    }
 }
 
 /// U10 / R13 / AE5：恢复会话——读 exec 记录定位 home/agent，shim 仍存活时
@@ -264,14 +334,24 @@ pub async fn terminal_resume(
 }
 
 /// 主动断开（面板销毁 / 切走时不保留连接；会话继续由 detached shim 持有）。
+/// 带代仲裁：旧面板迟到的 detach 不会关掉新连接（F-TERM-31）。
 #[tauri::command(async)]
-pub async fn terminal_detach(exec_id: String) -> Result<(), String> {
+pub async fn terminal_detach(exec_id: String, generation: u64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let client = with_clients(|clients| clients.remove(&exec_id));
-        if let Some(client) = client {
+        let removed = with_clients(|clients| {
+            if clients
+                .get(&exec_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                clients.remove(&exec_id)
+            } else {
+                None
+            }
+        });
+        if let Some(entry) = removed {
             // 关闭写端即可：reader 线程随 EOF 退出，宿主端也因对端关闭清掉
             // 当前客户端
-            client.detach();
+            entry.client.detach();
         }
         Ok(())
     })

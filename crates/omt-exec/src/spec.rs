@@ -76,6 +76,25 @@ impl LaunchSpec {
         omt_harness::atomic_json::write_atomic(path, &text)
     }
 
+    /// F-TERM-33：对账与强制删除用的宽松读取——只要 `schemaVersion ∈ 1..=2`
+    /// 且能取出 `homePath` 即可（升级前启动的 v1 exec 在升级后异常结束时，
+    /// 租约释放不能因为 spec 版本被拒而永久卡住）。shim 的启动路径仍走
+    /// 严格的 [`LaunchSpec::read`]。
+    pub fn read_home_path_lenient(path: &Path) -> Result<PathBuf, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read spec {}: {e}", path.display()))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("parse spec: {e}"))?;
+        let version = value["schemaVersion"].as_u64().unwrap_or(0);
+        if version == 0 || version > u64::from(SPEC_SCHEMA_VERSION) {
+            return Err(format!(
+                "spec schemaVersion {version} 不受支持（期望 1..={SPEC_SCHEMA_VERSION}）"
+            ));
+        }
+        let home = value["homePath"].as_str().ok_or("spec 缺少 homePath")?;
+        Ok(PathBuf::from(home))
+    }
+
     pub fn read(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("read spec {}: {e}", path.display()))?;

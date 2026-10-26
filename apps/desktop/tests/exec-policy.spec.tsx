@@ -142,6 +142,23 @@ describe('ExecPolicySection', () => {
 
   // ── U3（KTD5）：三项时长上限 ─────────────────────────────────────────────
 
+  it('F-TERM-32：取消「交互式终端不限时」后数值框可编辑（回填 3600 而非 null）', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    const unlimited = await screen.findByLabelText('交互式终端不限时')
+    expect(unlimited).toBeChecked()
+    const field = screen.getByLabelText('交互式终端时长上限（秒）') as HTMLInputElement
+    expect(field).toBeDisabled()
+    fireEvent.click(unlimited)
+    expect(unlimited).not.toBeChecked()
+    expect(field).not.toBeDisabled()
+    expect(field.value).toBe('3600')
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('desktop_settings_set', {
+      patch: { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: 3600, terminalMasterDispatch: false },
+    }))
+  })
+
   it('shows the three duration caps with the only-new-execs note and desktop.json defaults', async () => {
     invokeMock.mockImplementation(bothMocks())
     render(<ExecPolicySection />)

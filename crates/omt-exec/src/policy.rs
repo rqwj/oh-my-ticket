@@ -50,6 +50,9 @@ pub enum ApprovalMode {
 /// INVALID_INPUT——0/30 会被 watchdog 首个 tick 以 MaxDuration 杀掉）。
 pub(crate) const MIN_DURATION_SEC: u64 = 60;
 const MAX_CONCURRENT_CAP: u32 = 32;
+/// F-TERM-46：`maxDurationSec` 上限（30 天）——超大值让 waiter 的
+/// `Instant + Duration` panic。桌面设置同款上限（desktop_settings）。
+const MAX_DURATION_SEC: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -145,6 +148,12 @@ pub fn validate(policy: &ExecPolicy) -> Result<(), PolicyDenial> {
         return Err(denial(
             "maxDurationSec",
             format!("不得小于 {MIN_DURATION_SEC} 秒"),
+        ));
+    }
+    if policy.max_duration_sec > MAX_DURATION_SEC {
+        return Err(denial(
+            "maxDurationSec",
+            format!("不得大于 {MAX_DURATION_SEC} 秒（30 天）"),
         ));
     }
     if let Some(unknown) = policy

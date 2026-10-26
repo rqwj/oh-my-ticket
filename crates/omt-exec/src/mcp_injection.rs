@@ -210,12 +210,19 @@ fn prepare_claude(
             }
         }
     });
+    // F-TERM-34：命令经 shell 执行——路径与 runtime 目录都单引号转义
+    //（空格安全），并写死 --runtime-dir：登录 shell 的 rc 文件可能 export
+    // 了指向别的环境的 OMT_RUNTIME_DIR
     let settings = serde_json::json!({
         "hooks": {
             "SessionStart": [{
                 "hooks": [{
                     "type": "command",
-                    "command": format!("{} exec-hook session-start", omt_path.display()),
+                    "command": format!(
+                        "{} --runtime-dir {} exec-hook session-start",
+                        posix_single_quote(&omt_path.display().to_string()),
+                        posix_single_quote(&runtime_dir.display().to_string()),
+                    ),
                 }]
             }]
         }
@@ -234,6 +241,13 @@ fn prepare_claude(
         config_path,
         settings_path,
     })
+}
+
+/// POSIX 单引号转义：`'` → `'"'"'`。hook 命令经 `sh -c` 执行，打包版
+/// sidecar 路径含空格（`/Applications/Oh My Ticket.app/...`）时未转义会让
+/// hook 永远报 `No such file or directory`（F-TERM-34）。
+fn posix_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
@@ -961,6 +975,12 @@ mod tests {
         assert!(
             hook_command.contains("exec-hook session-start"),
             "{hook_command}"
+        );
+        // F-TERM-34：路径经 POSIX 单引号转义 + 写死 --runtime-dir——打包版
+        // sidecar 路径含空格时 hook 不再报 No such file or directory
+        assert!(
+            hook_command.contains("--runtime-dir '"),
+            "runtime-dir 已写入并转义：{hook_command}"
         );
         // argv 追加参数（shim 的 compose_interactive_args 消费）
         assert_eq!(

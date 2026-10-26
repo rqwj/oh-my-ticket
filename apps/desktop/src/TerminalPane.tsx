@@ -1,27 +1,39 @@
 /**
  * U8 / KTD15：内嵌终端面板。xterm.js（DOM 渲染器）实例按 execId 缓存
- * （terminalCache：切走隐藏不销毁、LRU ≤ 8），attach 后字节经 Channel 的
- * ArrayBuffer 送达、输入与 resize 回传；R28 的状态条与「恢复会话」入口在
- * 顶部。快照恢复期间暂停转发 onData——xterm 对快照里 DA/DSR 查询的应答
- * 不得注入 agent。resize 防抖 150ms；写入用回调水位链（write 回调衔接下
- * 一块，避免一次性堆积）。
+ * （terminalCache：切走隐藏不销毁、LRU ≤ 8，字节偏移也随实例走——
+ * F-TERM-37），attach 后字节经 Channel 的 ArrayBuffer 送达、输入与 resize
+ * 回传；R28 的状态条与「恢复会话」入口在顶部。
+ *
+ * 修复要点（阶段 B 评审）：
+ * - F-TERM-25：onData / attachCustomKeyEventHandler 的 disposable 在 effect
+ *   清理时释放——缓存实例复用不叠加监听（否则 M1→M2→M1 后按键双发）。
+ * - F-TERM-27：挂载与防抖回调里先 fit() 再取尺寸——终端跟随面板尺寸，
+ *   resize 不再恒 80×24。
+ * - F-TERM-37/38：回放与快照期间暂停输入转发（ReplayEnd / SnapshotEnd 的
+ *   **写回调**里恢复，控制序列走同一水位链）；重挂载用缓存偏移增量重连。
+ * - F-TERM-30：write 回调落地后按批回报 terminal_ack（credit/ack 背压的
+ *   前端半边）。
+ * - F-TERM-39：attach 尝试计数进 effect 依赖——「接管」与重试真的重连。
+ * - F-TERM-40：已结束的会话不再 attach（stale 被如实映射为终态），缓存
+ *   无内容时读 `.screen` 只读回放。
  */
 import { useEffect, useRef, useState } from 'react'
 import { Channel } from '@tauri-apps/api/core'
 import {
+  terminalAck,
   terminalAttach,
   terminalDetach,
   terminalResize,
+  terminalScreen,
   terminalWrite,
   type TerminalChannelMessage,
 } from './bridge'
-import { acquireTerminal, hideTerminal } from './terminalCache'
+import { acquireTerminal, hasContent, hideTerminal, noteOffset, offsetOf } from './terminalCache'
 import { handleTerminalKey } from './terminalKeymap'
 import { bracketedPasteBytes, payloadFromDataTransfer } from './dropPayload'
 
-import type { TerminalConn } from './types'
-
 export type { TerminalConn } from './types'
+import type { TerminalConn } from './types'
 
 export interface TerminalPaneProps {
   execId: string
@@ -37,6 +49,8 @@ export interface TerminalPaneProps {
 }
 
 const RESIZE_DEBOUNCE_MS = 150
+/** F-TERM-30：ack 按批回报的粒度（字节数） */
+const ACK_BATCH_BYTES = 128 * 1024
 
 export function TerminalPane({
   execId,
@@ -48,19 +62,28 @@ export function TerminalPane({
   onResumeSession,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
-  const offsetRef = useRef(0)
   const inSnapshotRef = useRef(false)
+  /** 连接代（F-TERM-31）：write/resize/detach/ack 都带上 */
+  const generationRef = useRef(0)
   /** 写入水位链：上一块 write 回调落地后再写下一块 */
   const writeChainRef = useRef<Promise<void>>(Promise.resolve())
+  /** ack 批量累计（F-TERM-30） */
+  const ackPendingRef = useRef(0)
   const [status, setStatus] = useState<TerminalConn>(conn)
   const [exit, setExit] = useState(exitInfo ?? null)
   const [hintShown, setHintShown] = useState(approvalHint ?? false)
   /** R31：距时长上限的预警（宿主端 CapWarning 帧） */
   const [capNotice, setCapNotice] = useState<number | null>(null)
-  /** U9/KTD16：拖放高亮——只在已连接且非快照恢复期接受投放 */
+  /** F-TERM-39：attach 尝试计数——effect 依赖它，「接管」/重试真的重连 */
+  const [attachAttempt, setAttachAttempt] = useState(0)
+  /** F-TERM-40(3)：缓存无内容且已结束时的只读最后一屏 */
+  const [screenText, setScreenText] = useState<string | null>(null)
+  /** U9/KTD16：拖放高亮——只在已连接且非回放/快照恢复期接受投放 */
   const [dropArmed, setDropArmed] = useState(false)
   const statusRef = useRef(status)
   statusRef.current = status
+  const exitRef = useRef(exit)
+  exitRef.current = exit
 
   useEffect(() => {
     setStatus(conn)
@@ -69,19 +92,26 @@ export function TerminalPane({
     setExit(exitInfo ?? null)
   }, [exitInfo])
 
-  // 挂载：取缓存实例 + attach + 输入/尺寸回传
+  const ended = status === 'exited' || status === 'failed' || status === 'unrecoverable'
+
+  // 挂载：取缓存实例 + attach + 输入/尺寸回传。attachAttempt 递增触发重连。
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    const { terminal } = acquireTerminal(execId, harness, host)
+    const { terminal, fit } = acquireTerminal(execId, harness, host)
 
     const paused = () => inSnapshotRef.current
-    terminal.onData(data => {
+    // F-TERM-25：disposable 在清理时释放——缓存实例复用不叠加监听
+    const dataDisp = terminal.onData(data => {
       if (paused()) return
       const bytes = new TextEncoder().encode(data)
-      void terminalWrite(execId, bytes).catch(() => {/* 断开中——用户输入丢弃 */})
+      void terminalWrite(execId, generationRef.current, bytes).catch(() => {/* 断开中——丢弃 */})
     })
+    // xterm 6 的 attachCustomKeyEventHandler 不返回 disposable——用失效标志
+    // 拦截：旧 effect 的 handler 直接放行（false），不再发送
+    let keyHandlerAlive = true
     terminal.attachCustomKeyEventHandler(event => {
+      if (!keyHandlerAlive) return false
       const domEvent = event as KeyboardEvent & { type: 'keydown' | 'keypress' | 'keyup' }
       return handleTerminalKey(harness, {
         type: domEvent.type,
@@ -92,25 +122,43 @@ export function TerminalPane({
         metaKey: domEvent.metaKey,
       }, sequence => {
         if (paused()) return
-        void terminalWrite(execId, new TextEncoder().encode(sequence)).catch(() => {})
+        void terminalWrite(execId, generationRef.current, new TextEncoder().encode(sequence)).catch(() => {})
       })
     })
 
-    // 字节写入走水位链：每块的 write 回调落地后才写下一块
-    const writeChunk = (bytes: Uint8Array) => {
+    // 写入水位链 + ack 批量回报（F-TERM-30：write 回调落地才写下一块，并
+    // 按批回报已消费字节——后端据此实施丢 Data 换快照的背压）
+    const writeChunk = (bytes: Uint8Array | string, onDone?: () => void) => {
       writeChainRef.current = writeChainRef.current.then(
         () =>
           new Promise<void>(resolve => {
-            terminal.write(bytes, () => resolve())
+            const size = typeof bytes === 'string' ? bytes.length : bytes.byteLength
+            terminal.write(bytes, () => {
+              ackPendingRef.current += size
+              if (ackPendingRef.current >= ACK_BATCH_BYTES) {
+                const batch = ackPendingRef.current
+                ackPendingRef.current = 0
+                void terminalAck(execId, generationRef.current, batch).catch(() => {})
+              }
+              onDone?.()
+              resolve()
+            })
           }),
       )
+    }
+    const flushAck = () => {
+      const batch = ackPendingRef.current
+      if (batch > 0) {
+        ackPendingRef.current = 0
+        void terminalAck(execId, generationRef.current, batch).catch(() => {})
+      }
     }
 
     const channel = new Channel<TerminalChannelMessage>()
     channel.onmessage = message => {
-      // Raw 帧 = ArrayBuffer（binary chunk）；Json 帧 = 带 `type` 字符串字段
-      // 的对象。不用 instanceof ArrayBuffer——vitest/jsdom 的双 realm 下两个
-      // ArrayBuffer 构造器互不 instanceof。
+      // Raw 帧 = ArrayBuffer（binary chunk）；Json 帧 = 带 `type` 字符串字
+      // 段的对象。不用 instanceof ArrayBuffer——vitest/jsdom 双 realm 下两
+      // 个 ArrayBuffer 构造器互不 instanceof。
       const isRaw =
         typeof message === 'object' &&
         message !== null &&
@@ -119,26 +167,34 @@ export function TerminalPane({
         const buffer = message as ArrayBuffer
         writeChunk(new Uint8Array(buffer))
         if (!inSnapshotRef.current) {
-          offsetRef.current += buffer.byteLength
+          noteOffset(execId, offsetOf(execId) + buffer.byteLength)
         }
         return
       }
       const control = message as { type: string; offset?: unknown; code?: unknown; killReason?: unknown; remainSec?: unknown }
       switch (control.type) {
         case 'hello':
-          offsetRef.current = typeof control.offset === 'number' ? control.offset : offsetRef.current
+          // F-TERM-51：Hello 恒为首条（后端保证）——回放起点
+          if (typeof control.offset === 'number') noteOffset(execId, control.offset)
+          break
+        case 'replayEnd':
+          // F-TERM-37：增量回放结束——恢复输入转发（回放里的 DA/DSR 查询
+          // 已随回放写入，不再被应答）
+          writeChunk('', () => { inSnapshotRef.current = false })
           break
         case 'snapshotBegin':
           inSnapshotRef.current = true
-          terminal.write('\x1b[?2026h') // 同步更新提示：恢复期间冻结渲染
+          // F-TERM-38：控制序列走同一水位链（绕过链会打乱同步更新语义）
+          writeChunk('\x1b[?2026h')
           break
         case 'snapshotEnd':
-          if (typeof control.offset === 'number') offsetRef.current = control.offset
-          terminal.write('\x1b[?2026l')
-          // 快照尾部强制重绘完成后才恢复输入转发（DA/DSR 应答已落在快照内）
-          setTimeout(() => {
+          if (typeof control.offset === 'number') noteOffset(execId, control.offset)
+          // F-TERM-38：解除暂停在**写回调**里——最后一屏真实落地后输入才
+          // 恢复（此前固定 50ms，大快照时 DA 应答仍会被注入）
+          writeChunk('\x1b[?2026l', () => {
             inSnapshotRef.current = false
-          }, 50)
+            flushAck()
+          })
           break
         case 'exit': {
           const code = typeof control.code === 'number' ? control.code : null
@@ -148,6 +204,7 @@ export function TerminalPane({
           setExit({ code, killReason })
           setStatus(next)
           onConnChange(execId, next, { code, killReason })
+          flushAck()
           break
         }
         case 'evicted':
@@ -155,47 +212,63 @@ export function TerminalPane({
           onConnChange(execId, 'evicted')
           break
         case 'capWarning':
-          // R31：时长上限预警（U10 起宿主端发出）——就地提示条
-          setCapNotice(typeof control.remainSec === 'number' ? control.remainSec : null)
+          setCapNotice(typeof control.remainSec === 'number' ? control.remainSec : 0)
           break
       }
     }
 
-    // attach（增量：offsetRef 里是本会话累计的偏移）
+    // F-TERM-40(2)：已结束的会话不 attach（shim 的 socket 只保留 3s，重挂
+    // 载只会得到 stale——被如实映射为终态，而不是「无法恢复」）
+    const initialStatus = statusRef.current
     let cancelled = false
-    void terminalAttach({
-      execId,
-      cols: Math.max(1, terminal.cols || 80),
-      rows: Math.max(1, terminal.rows || 24),
-      lastOffset: offsetRef.current,
-      channel,
-    }).then(result => {
-      if (cancelled) return
-      if (result.status === 'attached') {
-        offsetRef.current = result.offset
-        setStatus(current => (current === 'starting' || current === 'reconnecting' ? 'attached' : current))
-        onConnChange(execId, 'attached')
-      } else if (result.status === 'stale') {
-        setStatus('unrecoverable')
-        onConnChange(execId, 'unrecoverable')
-      } else {
-        setStatus('unrecoverable')
-        onConnChange(execId, 'unrecoverable')
-      }
-    }).catch(() => {
-      if (!cancelled) {
-        setStatus('reconnecting')
-        onConnChange(execId, 'reconnecting')
-      }
-    })
+    if (initialStatus !== 'exited' && initialStatus !== 'failed') {
+      // F-TERM-27：先 fit 拿到面板实际尺寸，attach 与 resize 都用它
+      try { fit.fit() } catch { /* jsdom/隐藏容器下无害 */ }
+      void terminalAttach({
+        execId,
+        cols: Math.max(1, terminal.cols || 80),
+        rows: Math.max(1, terminal.rows || 24),
+        lastOffset: offsetOf(execId),
+        channel,
+      }).then(result => {
+        if (cancelled) return
+        if (result.status === 'attached') {
+          generationRef.current = result.generation
+          noteOffset(execId, result.offset, offsetOf(execId) > 0)
+          setStatus(current => (current === 'starting' || current === 'reconnecting' ? 'attached' : current))
+          onConnChange(execId, 'attached')
+        } else if (result.status === 'stale') {
+          // F-TERM-40(2)：shim 已死——对已结束的会话是终态（exitInfo 由父级
+          // 从 exec 记录推导），对仍在跑的会话才是异常
+          const known = exitRef.current
+          const next: TerminalConn = known
+            ? (known.killReason || (known.code !== null && known.code !== 0) ? 'failed' : 'exited')
+            : 'unrecoverable'
+          setStatus(next)
+          onConnChange(execId, next)
+        } else {
+          setStatus('unrecoverable')
+          onConnChange(execId, 'unrecoverable')
+        }
+      }).catch(() => {
+        if (!cancelled) {
+          setStatus('reconnecting')
+          onConnChange(execId, 'reconnecting')
+        }
+      })
+    } else if (!hasContent(execId)) {
+      // F-TERM-40(3)：缓存无内容（重启 / LRU 淘汰）——读 .screen 回放最后一屏
+      void terminalScreen(execId).then(setScreenText).catch(() => setScreenText(''))
+    }
 
-    // resize 防抖 150ms
+    // resize 防抖 150ms——先 fit() 再上报（F-TERM-27）
     let resizeTimer: ReturnType<typeof setTimeout> | null = null
     const observer = new ResizeObserver(() => {
       if (resizeTimer !== null) clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
         resizeTimer = null
-        void terminalResize(execId, Math.max(1, terminal.cols), Math.max(1, terminal.rows)).catch(() => {})
+        try { fit.fit() } catch { /* 无害 */ }
+        void terminalResize(execId, generationRef.current, Math.max(1, terminal.cols), Math.max(1, terminal.rows)).catch(() => {})
       }, RESIZE_DEBOUNCE_MS)
     })
     observer.observe(host)
@@ -204,12 +277,15 @@ export function TerminalPane({
       cancelled = true
       observer.disconnect()
       if (resizeTimer !== null) clearTimeout(resizeTimer)
+      dataDisp.dispose()
+      keyHandlerAlive = false
+      flushAck()
       hideTerminal(execId)
-      void terminalDetach(execId).catch(() => {})
+      void terminalDetach(execId, generationRef.current).catch(() => {})
     }
-    // execId/harness 变化 = 换面板；conn 由独立 effect 同步
+    // attachAttempt 变化 = 重连（F-TERM-39）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [execId, harness])
+  }, [execId, harness, attachAttempt])
 
   const statusText: Record<TerminalConn, string> = {
     starting: '启动中…',
@@ -220,10 +296,7 @@ export function TerminalPane({
     failed: exit?.killReason === 'maxduration' ? '被时长上限终止' : '异常退出',
     unrecoverable: '无法恢复（升级后协议不兼容或会话已消失）',
   }
-  const ended = status === 'exited' || status === 'failed' || status === 'unrecoverable'
 
-  // U9/KTD16：拖 ticket 进终端——只在已连接时接受；写入为一次 bracketed
-  // paste 的 ID 引用（标题净化后随行），拖放本身从不提交输入
   const dropAccepts = () => statusRef.current === 'attached' && !inSnapshotRef.current
   const handleDrop = (event: React.DragEvent) => {
     event.preventDefault()
@@ -231,7 +304,7 @@ export function TerminalPane({
     if (!dropAccepts()) return
     const payload = payloadFromDataTransfer(event.dataTransfer)
     if (!payload) return
-    void terminalWrite(execId, bracketedPasteBytes(payload)).catch(() => {})
+    void terminalWrite(execId, generationRef.current, bracketedPasteBytes(payload)).catch(() => {})
   }
 
   return (
@@ -270,6 +343,8 @@ export function TerminalPane({
             onClick={() => {
               setStatus('reconnecting')
               onConnChange(execId, 'reconnecting')
+              // F-TERM-39：递增 attach 尝试——effect 真正重连
+              setAttachAttempt(n => n + 1)
             }}
           >
             接管
@@ -283,10 +358,10 @@ export function TerminalPane({
         </p>
       )}
       {/* R28：已结束的会话保留最后一屏只读输出——容器不销毁，仅遮罩提示 */}
-      <div
-        className={`terminal-host${ended ? ' readonly' : ''}${dropArmed ? ' drop-armed' : ''}`}
-        ref={hostRef}
-      />
+      <div className={`terminal-host${ended ? ' readonly' : ''}${dropArmed ? ' drop-armed' : ''}`} ref={hostRef} />
+      {screenText !== null && (
+        <pre className="terminal-screen-fallback" aria-label="最后一屏">{screenText}</pre>
+      )}
       {ended && (
         <div className="terminal-ended-overlay">
           <span>会话已结束——最后一屏保留在上方</span>

@@ -1190,3 +1190,123 @@ fn stop_all_without_terminals_leaves_interactive_sessions_running() {
     assert_eq!(agent.execs[0].kill_reason.as_deref(), Some("user"));
     wait_socket_gone(&runtime, &outcome.exec_id);
 }
+
+/// F-TERM-34：打包形态（sidecar 路径含空格）下 settings hook 命令仍可执行
+/// ——假 claude 解析 `--settings` 并经 `sh -c` 跑 SessionStart 命令，ref 写
+/// 回主 agent 记录（链路即生产路径：转义 + --runtime-dir）。
+#[test]
+fn claude_hook_command_survives_paths_with_spaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(
+        tmp.path(),
+        "printf 'ARGV-BEGIN\n'; printf '%s\\n' \"$@\"; printf 'ARGV-END\n'; sleep 5",
+    );
+    // 把 omt 复制到带空格的目录（模拟 /Applications/Oh My Ticket.app/...）
+    let spaced = tmp.path().join("Oh My Ticket.app").join("Contents");
+    std::fs::create_dir_all(&spaced).unwrap();
+    let spaced_omt = spaced.join("omt");
+    std::fs::copy(env!("CARGO_BIN_EXE_omt"), &spaced_omt).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&spaced_omt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let omt = spaced_omt.clone();
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("启动");
+
+    // settings 文件里的 hook 命令必须能被 sh 执行（路径已转义）
+    let settings_path = runtime
+        .join("harness/claude-mcp")
+        .join(format!("{}.settings.json", outcome.exec_id));
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(command.contains("'"), "命令已转义：{command}");
+    // sh -c 执行该命令（hook 输入为合法事件 JSON，目标经 OMT_EXEC_ID 定位）
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .env("OMT_EXEC_ID", &outcome.exec_id)
+        .env("OMT_RUNTIME_DIR", &runtime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"session_id":"ses-spaced-1"}"#)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "带空格路径的 hook 命令应可执行：{status:?}（{command}）"
+    );
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    assert_eq!(
+        agent.execs[0].harness_session_ref.as_deref(),
+        Some("ses-spaced-1"),
+        "hook 链路端到端写回"
+    );
+
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}
+
+/// F-TERM-35：预分配 UUID 在 spawn 前写入 harnessSessionRef（hook 缺席时
+/// resume 仍有句柄）。
+#[test]
+fn preallocated_session_ref_is_the_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), "sleep 5");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("启动");
+
+    let agent = agent_of(&runtime, &outcome.agent_id);
+    let exec = &agent.execs[0];
+    let prealloc = exec
+        .harness_session_ref
+        .as_deref()
+        .expect("预分配基线已写入");
+    assert!(
+        prealloc.split('-').map(str::len).eq(vec![8, 4, 4, 4, 12]),
+        "基线是预分配的 UUID：{prealloc}"
+    );
+    // argv 里的 --session-id 与基线一致
+    let spec_path = {
+        let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
+        omt_exec::layout::exec_file(&dir, &outcome.exec_id, omt_exec::layout::ExecFile::Spec)
+    };
+    let spec_raw = std::fs::read_to_string(&spec_path).unwrap();
+    assert!(!spec_raw.contains(prealloc), "secrets 纪律：UUID 不进 spec");
+
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    wait_status(
+        &runtime,
+        &outcome.agent_id,
+        omt_exec::agents::AgentRecordStatus::Killed,
+    );
+    wait_socket_gone(&runtime, &outcome.exec_id);
+}

@@ -22,6 +22,8 @@ use crate::pty_proto::{
 
 /// 前向队列的积压上限（KTD15：超过即丢弃积压、请求快照）。
 pub const FORWARD_QUEUE_LIMIT: usize = 1024 * 1024;
+/// F-TERM-30：credit/ack 水位——未确认字节超过 1 MiB 即丢 Data 换快照。
+pub const ACK_WATERMARK: u64 = 1024 * 1024;
 /// 服务端 Hello 的等待上限。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -51,8 +53,15 @@ impl AttachFailure {
 
 /// 上抛给宿主面（桌面端命令层）的事件。
 pub enum ClientEvent {
+    /// 连接建立、回放起点确定——**恒为第一个事件**（F-TERM-51：此前桌面层
+    /// 在 attach 返回后才补发 hello，回放字节可能已先行）。
+    Hello {
+        offset: u64,
+    },
     /// PTY 字节（含快照内容——快照边界由 SnapshotBegin/End 事件包裹）。
     Data(Vec<u8>),
+    /// 增量回放结束、实时流开始（F-TERM-37：回放期间前端暂停输入转发）。
+    ReplayEnd,
     SnapshotBegin,
     SnapshotEnd {
         offset: u64,
@@ -78,6 +87,12 @@ pub struct PtyClient {
     /// 作为 lastOffset 带回。
     offset: AtomicU64,
     alive: AtomicBool,
+    /// F-TERM-30 credit/ack 背压：Tauri Channel 非阻塞，后端队列在生产线程
+    /// 即刻排干——`sent - acked` 超过水位（1 MiB）时丢弃 Data 帧并向宿主
+    /// 请求快照，快照结束后重新对齐。
+    sent: AtomicU64,
+    acked: AtomicU64,
+    overflow: AtomicBool,
 }
 
 impl PtyClient {
@@ -87,6 +102,18 @@ impl PtyClient {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// 前端在 xterm write 回调落地后回报已消费字节数（F-TERM-30）。
+    pub fn ack(&self, bytes: u64) {
+        self.acked.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// 未确认（在途）字节数——背压判定与诊断共用。
+    pub fn in_flight(&self) -> u64 {
+        self.sent
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.acked.load(Ordering::Relaxed))
     }
 
     /// 终端输入（原始字节直写 PTY）。
@@ -240,16 +267,6 @@ pub fn attach(
         .set_read_timeout(None)
         .map_err(|e| AttachFailure::Io(e.to_string()))?;
 
-    let client = Arc::new(PtyClient {
-        writer: Mutex::new(Some(
-            stream
-                .try_clone()
-                .map_err(|e| AttachFailure::Io(e.to_string()))?,
-        )),
-        offset: AtomicU64::new(initial_offset),
-        alive: AtomicBool::new(true),
-    });
-
     // sender：有界队列 → on_event
     let queue = Arc::new(ForwardQueue {
         items: Mutex::new(VecDequeLike {
@@ -259,6 +276,25 @@ pub fn attach(
         notify: Condvar::new(),
         closing: Arc::new(AtomicBool::new(false)),
     });
+    let client = Arc::new(PtyClient {
+        writer: Mutex::new(Some(
+            stream
+                .try_clone()
+                .map_err(|e| AttachFailure::Io(e.to_string()))?,
+        )),
+        offset: AtomicU64::new(initial_offset),
+        alive: AtomicBool::new(true),
+        sent: AtomicU64::new(0),
+        acked: AtomicU64::new(0),
+        overflow: AtomicBool::new(false),
+    });
+
+    // F-TERM-51：Hello 恒为队列首项——reader 尚未启动，回放字节不可能
+    // 抢在前面；桌面层不再自行补发。
+    queue.push_event(ClientEvent::Hello {
+        offset: initial_offset,
+    });
+
     {
         let queue = queue.clone();
         let on_event = on_event;
@@ -286,6 +322,7 @@ pub fn attach(
                 break;
             };
             match &event {
+                ClientEvent::Hello { .. } | ClientEvent::ReplayEnd => {}
                 ClientEvent::Data(_)
                 | ClientEvent::SnapshotBegin
                 | ClientEvent::SnapshotEnd { .. } => {}
@@ -298,7 +335,7 @@ pub fn attach(
         });
     }
 
-    // reader：socket 帧 → 队列 / 偏移跟踪
+    // reader：socket 帧 → 队列 / 偏移跟踪 / 背压（F-TERM-30）
     {
         let queue = queue.clone();
         let client = client.clone();
@@ -313,11 +350,32 @@ pub fn attach(
                             pending_offset += payload.len() as u64;
                             client.offset.store(pending_offset, Ordering::Relaxed);
                         }
+                        // F-TERM-30 credit/ack：sent−acked 超水位即进入溢出——
+                        // 丢弃 Data 帧直到快照重对齐（快照内容在 Begin/End 间
+                        // 恒转发）；本地 ForwardQueue 的溢出（前端 sink 卡死）
+                        // 同样请求快照兜底。
+                        if client.overflow.load(Ordering::Relaxed) && !in_snapshot {
+                            client.request_snapshot();
+                            continue;
+                        }
+                        let sent = client
+                            .sent
+                            .fetch_add(payload.len() as u64, Ordering::Relaxed)
+                            + payload.len() as u64;
+                        if sent.saturating_sub(client.acked.load(Ordering::Relaxed)) > ACK_WATERMARK
+                        {
+                            client.overflow.store(true, Ordering::Relaxed);
+                            client.request_snapshot();
+                            continue;
+                        }
                         if queue.push_data_overflowing(payload) {
                             // 积压溢出：丢弃后向宿主端请求快照；快照内容会以
                             // SnapshotBegin/End 包裹重新送来
                             client.request_snapshot();
                         }
+                    }
+                    Ok(Some((FrameType::ReplayEnd, _))) => {
+                        queue.push_event(ClientEvent::ReplayEnd);
                     }
                     Ok(Some((FrameType::SnapshotBegin, _))) => {
                         in_snapshot = true;
@@ -329,6 +387,10 @@ pub fn attach(
                             .unwrap_or_else(|| client.offset.load(Ordering::Relaxed));
                         client.offset.store(offset, Ordering::Relaxed);
                         pending_offset = offset;
+                        // 快照重对齐：信用账本清零、溢出解除
+                        client.sent.store(0, Ordering::Relaxed);
+                        client.acked.store(0, Ordering::Relaxed);
+                        client.overflow.store(false, Ordering::Relaxed);
                         queue.push_event(ClientEvent::SnapshotEnd { offset });
                     }
                     Ok(Some((FrameType::Exit, payload))) => {

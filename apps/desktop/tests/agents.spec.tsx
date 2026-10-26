@@ -63,6 +63,9 @@ vi.mock('../src/terminalCache', () => {
     dropTerminal: () => {},
     cachedExecIds: () => [],
     isSameInstance: () => true,
+    noteOffset: () => {},
+    offsetOf: () => 0,
+    hasContent: () => false,
   }
 })
 // jsdom 没有 ResizeObserver
@@ -1143,6 +1146,44 @@ describe('U10 store：终端重连与恢复', () => {
     await waitFor(() => {
       expect(result.current.state.terminalSessions['exec-t1']?.conn).toBe('attached')
     })
+  })
+
+  it('F-PB-1：重复 refreshAgents 不重复 attach（不踢掉面板的活跃连接）', async () => {
+    const interactiveAgent: AgentRecord = {
+      ...makeAgent('agent-t9', 'exec-t9', { status: 'running' }),
+      harness: 'claude',
+      execs: [{
+        ...makeAgent('agent-t9', 'exec-t9').execs[0],
+        mode: 'interactive',
+        role: 'master',
+      }],
+    }
+    const attachCalls: string[] = []
+    invokeMock.mockImplementation((cmd: string, args?: { execId?: string }) => {
+      if (cmd === 'agents_list') {
+        return Promise.resolve({ agents: [interactiveAgent], agentSeq: 1, parseFailed: false })
+      }
+      if (cmd === 'terminal_attach') {
+        attachCalls.push(args?.execId ?? '?')
+        return Promise.resolve({ status: 'attached', offset: 0 })
+      }
+      return Promise.resolve({})
+    })
+    const { result } = await setupStore()
+    await act(async () => {
+      await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+    })
+    await waitFor(() => expect(attachCalls).toEqual(['exec-t9']))
+    // 再次非静默刷新（窗口聚焦 / 派发后重拉的形态）——宿主端单客户端语义
+    // 下，重复 attach 会踢掉面板的活跃连接
+    await act(async () => {
+      await result.current.refreshAgents()
+    })
+    await act(async () => {
+      await result.current.refreshAgents()
+    })
+    expect(attachCalls).toEqual(['exec-t9'], '同一 exec 只应 attach 一次（F-PB-1）')
+    expect(result.current.state.terminalSessions['exec-t9']?.conn).toBe('attached')
   })
 
   it('resumeTerminalSession：成功后登记新会话并选中；失败返回 false', async () => {

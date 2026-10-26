@@ -1911,10 +1911,17 @@ pub fn reconcile_with_connector(
             };
             let spec_path =
                 crate::layout::exec_file(&dir, &t.exec_id, crate::layout::ExecFile::Spec);
-            let Ok(spec) = crate::spec::LaunchSpec::read(&spec_path) else {
+            // F-TERM-33：对账用宽松读取（v1/v2 都接受，只取 home_path）——
+            // 升级窗口内已在运行的旧 exec 不能因 spec 版本被拒而漏释放租约
+            let Ok(home_path) = crate::spec::LaunchSpec::read_home_path_lenient(&spec_path) else {
+                eprintln!(
+                    "对账：exec {} 的 spec 无法宽松读取（{}），保留为对账目标",
+                    t.exec_id,
+                    spec_path.display()
+                );
                 continue;
             };
-            let outcome = connector(&spec.home_path, &t.home_id)
+            let outcome = connector(&home_path, &t.home_id)
                 .and_then(|rpc| release_items_for_exec(&*rpc, &t.home_id, &t.run_id, &t.exec_id));
             if let Err(err) = outcome {
                 eprintln!(
@@ -2023,9 +2030,10 @@ pub(crate) fn force_release_agent_leases_within(
                 let dir = crate::layout::agent_dir(&runtime_dir, &home_id, &agent_id)?;
                 let spec_path =
                     crate::layout::exec_file(&dir, &exec_id, crate::layout::ExecFile::Spec);
-                let spec = crate::spec::LaunchSpec::read(&spec_path)
+                // F-TERM-33：同对账路径——宽松读取（v1/v2 都接受）
+                let home_path = crate::spec::LaunchSpec::read_home_path_lenient(&spec_path)
                     .map_err(|err| format!("无 launch spec（{err}）——无法定位 home"))?;
-                let rpc = connector(&spec.home_path, &home_id)?;
+                let rpc = connector(&home_path, &home_id)?;
                 release_items_for_exec(&*rpc, &home_id, &run_id, &exec_id)
             }
         };

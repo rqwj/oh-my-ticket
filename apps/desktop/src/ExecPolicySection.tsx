@@ -42,6 +42,9 @@ function validateDesktop(d: DesktopSettings): FieldError | null {
 const numberOrNaN = (raw: string) => (raw.trim() === '' ? Number.NaN : Number(raw))
 
 const DESKTOP_DEFAULTS: DesktopSettings = { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: false }
+/** F-TERM-32：取消「不限时」时的回填值——`interactiveMaxDurationSec` 的默认
+ * 恰是 null，按默认回填会让复选框立刻又变回勾选、数值框永远禁用。 */
+const UNLIMITED_OFF_DEFAULT = 3600
 
 export function ExecPolicySection() {
   const [view, setView] = useState<ExecPolicyView | null>(null)
@@ -141,7 +144,7 @@ export function ExecPolicySection() {
         </label>
         <label className="unlimited">
           <input type="checkbox" checked={unlimited}
-            onChange={e => updateDesktop({ [field]: e.target.checked ? null : DESKTOP_DEFAULTS[field] } as Partial<DesktopSettings>)} />
+            onChange={e => updateDesktop({ [field]: e.target.checked ? null : UNLIMITED_OFF_DEFAULT } as Partial<DesktopSettings>)} />
           {unlimitedLabel}
         </label>
       </div>

@@ -46,6 +46,7 @@ const attachMock = vi.fn()
 const writeMock = vi.fn()
 const resizeMock = vi.fn()
 const detachMock = vi.fn()
+const screenMock = vi.fn().mockResolvedValue('')
 vi.mock('../src/bridge', async importOriginal => {
   const original = await importOriginal<typeof import('../src/bridge')>()
   return {
@@ -54,6 +55,8 @@ vi.mock('../src/bridge', async importOriginal => {
     terminalWrite: (...args: Parameters<typeof original.terminalWrite>) => writeMock(...args),
     terminalResize: (...args: Parameters<typeof original.terminalResize>) => resizeMock(...args),
     terminalDetach: (...args: Parameters<typeof original.terminalDetach>) => detachMock(...args),
+    terminalAck: (...args: unknown[]) => Promise.resolve(undefined),
+    terminalScreen: (...args: Parameters<typeof original.terminalScreen>) => screenMock(...args),
   }
 })
 
@@ -67,11 +70,19 @@ class FakeTerminal {
   rows = 24
   onData(handler: (data: string) => void) {
     this.dataHandlers.push(handler)
-    return { dispose: () => {} }
+    return {
+      dispose: () => {
+        this.dataHandlers = this.dataHandlers.filter(h => h !== handler)
+      },
+    }
   }
   attachCustomKeyEventHandler(handler: (event: unknown) => boolean) {
     this.keyHandlers.push(handler)
-    return { dispose: () => {} }
+    return {
+      dispose: () => {
+        this.keyHandlers = this.keyHandlers.filter(h => h !== handler)
+      },
+    }
   }
   write(data: string | Uint8Array, callback?: () => void) {
     this.writes.push(data)
@@ -81,22 +92,39 @@ class FakeTerminal {
   dispose() {/* 由缓存管理 */}
 }
 
+let fitCalls = 0
+const offsets = new Map<string, { offset: number; hasContent: boolean }>()
 const acquireMock = vi.fn((execId: string, _harness: string, _parent: HTMLElement) => {
   let fake = FakeTerminal.byExec.get(execId)
   if (!fake) {
     fake = new FakeTerminal()
     FakeTerminal.byExec.set(execId, fake)
   }
+  if (!offsets.has(execId)) offsets.set(execId, { offset: 0, hasContent: false })
   return {
     terminal: fake as unknown as Terminal,
-    fit: { fit: () => {} },
+    fit: {
+      fit: () => { fitCalls += 1 },
+    },
     container: document.createElement('div'),
+    get offset() { return offsets.get(execId)!.offset },
+    get hasContent() { return offsets.get(execId)!.hasContent },
   }
 })
 const hideMock = vi.fn()
 vi.mock('../src/terminalCache', () => ({
   acquireTerminal: (...args: unknown[]) => acquireMock(...(args as [string, string, HTMLElement])),
   hideTerminal: (...args: unknown[]) => hideMock(...(args as [string])),
+  noteOffset: (execId: string, offset: number, hasContent?: boolean) => {
+    const entry = offsets.get(execId)
+    if (entry) {
+      entry.offset = offset
+      if (hasContent !== undefined) entry.hasContent = hasContent
+      else entry.hasContent = true
+    }
+  },
+  offsetOf: (execId: string) => offsets.get(execId)?.offset ?? 0,
+  hasContent: (execId: string) => offsets.get(execId)?.hasContent ?? false,
 }))
 
 import { TerminalPane, type TerminalConn } from '../src/TerminalPane'
@@ -132,13 +160,15 @@ beforeEach(() => {
   vi.clearAllMocks()
   channelRegistry.instances.length = 0
   FakeTerminal.byExec.clear()
+  offsets.clear()
+  fitCalls = 0
   invokeMock.mockImplementation((cmd: string) => {
     if (cmd === 'terminal_attach') {
       return Promise.resolve({ status: 'attached', offset: 0 })
     }
     return Promise.resolve({})
   })
-  attachMock.mockResolvedValue({ status: 'attached', offset: 0 })
+  attachMock.mockResolvedValue({ status: 'attached', offset: 0, generation: 7 })
   writeMock.mockResolvedValue(undefined)
   resizeMock.mockResolvedValue(undefined)
   detachMock.mockResolvedValue(undefined)
@@ -176,6 +206,66 @@ describe('TerminalPane', () => {
       lastChannel().send(bytes.buffer)
     })
     await waitFor(() => expect(fake.writes).toContainEqual(bytes))
+  })
+
+  it('F-TERM-25：重挂载（execId 切回）不叠加 onData 监听——按键只写一遍', async () => {
+    const first = renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    act(() => {
+      fake.dataHandlers.forEach(h => h('x'))
+    })
+    await waitFor(() => expect(writeMock).toHaveBeenCalledTimes(1))
+    // 卸载 → 重挂同一 execId：旧监听已 dispose，总数回到 1
+    first.unmount()
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    writeMock.mockClear()
+    act(() => {
+      fake.dataHandlers.forEach(h => h('x'))
+    })
+    await waitFor(() => expect(writeMock).toHaveBeenCalledTimes(1))
+  })
+
+  it('F-TERM-27：防抖回调先 fit 再上报 resize（非 80×24）', async () => {
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    vi.useFakeTimers()
+    try {
+      const fake = FakeTerminal.byExec.get('exec-1')!
+      fake.cols = 132
+      fake.rows = 41
+      observerRegistry.callbacks.at(-1)!()
+      act(() => {
+        vi.advanceTimersByTime(160)
+      })
+      expect(fitCalls).toBeGreaterThanOrEqual(1)
+      expect(resizeMock).toHaveBeenCalledWith('exec-1', 7, 132, 41)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-39：「接管」触发真正的重连（attach 再次发起）', async () => {
+    renderPane()
+    await waitFor(() => expect(attachMock).toHaveBeenCalledTimes(1))
+    act(() => {
+      lastChannel().send({ type: 'evicted' })
+    })
+    expect(await screen.findByText('已在别处连接')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '接管' }))
+    await waitFor(() => expect(attachMock).toHaveBeenCalledTimes(2))
+  })
+
+  it('F-TERM-40(2)：已结束（exitInfo 传入）不 attach；stale 映射终态', async () => {
+    renderPane({
+      conn: 'exited',
+      exitInfo: { code: 0, killReason: null },
+    })
+    await waitFor(() => expect(screen.getByText('正常退出')).toBeInTheDocument())
+    expect(attachMock).not.toHaveBeenCalled()
+    // screen 回放路径（缓存无内容）
+    await waitFor(() => expect(screenMock).toHaveBeenCalledWith('exec-1'))
   })
 
   it('exit frame (code 1) → 异常退出 + 恢复会话入口', async () => {
@@ -217,6 +307,20 @@ describe('TerminalPane', () => {
     expect(screen.getByRole('button', { name: '接管' })).toBeInTheDocument()
   })
 
+  it('F-TERM-37：回放期间暂停输入转发，replayEnd 落地后恢复', async () => {
+    renderPane()
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    act(() => {
+      lastChannel().send({ type: 'replayEnd' })
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    act(() => {
+      fake.dataHandlers.forEach(h => h('after-replay'))
+    })
+    await waitFor(() => expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('after-replay')))
+  })
+
   it('forwards onData to terminal_write, paused during snapshot restore', async () => {
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
@@ -253,12 +357,15 @@ describe('TerminalPane', () => {
     act(() => {
       handler({ type: 'keydown', key: 'Enter', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false })
     })
-    await waitFor(() => expect(writeMock).toHaveBeenCalledWith('exec-1', new TextEncoder().encode('\x1b\r')))
+    await waitFor(() => expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('\x1b\r')))
   })
 
   it('debounces resize to one terminal_resize per 150ms window', async () => {
     renderPane()
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    fake.cols = 100
+    fake.rows = 30
     vi.useFakeTimers()
     try {
       // 同一 150ms 窗口内连续两次尺寸变化：只发一次 terminal_resize
@@ -268,14 +375,16 @@ describe('TerminalPane', () => {
         vi.advanceTimersByTime(160)
       })
       expect(resizeMock).toHaveBeenCalledTimes(1)
-      expect(resizeMock).toHaveBeenCalledWith('exec-1', 80, 24)
+      expect(resizeMock).toHaveBeenCalledWith('exec-1', 7, 100, 30)
       // 下一窗口再次触发照常工作
       resizeMock.mockClear()
+      fake.cols = 120
       observerRegistry.callbacks.at(-1)!()
       act(() => {
         vi.advanceTimersByTime(160)
       })
       expect(resizeMock).toHaveBeenCalledTimes(1)
+      expect(resizeMock).toHaveBeenCalledWith('exec-1', 7, 120, 30)
     } finally {
       vi.useRealTimers()
     }
@@ -317,6 +426,7 @@ describe('TerminalPane', () => {
     await waitFor(() =>
       expect(writeMock).toHaveBeenCalledWith(
         'exec-1',
+        7,
         new TextEncoder().encode('\x1b[200~TICKET-0084（站内消息）\x1b[201~'),
       ),
     )
