@@ -12,7 +12,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -103,14 +103,69 @@ pub struct PtyClient {
     /// 请求快照，快照结束后重新对齐。
     sent: AtomicU64,
     acked: AtomicU64,
-    overflow: AtomicBool,
-    /// 溢出周期内只向宿主请求一次快照（F-TERM-73：逐帧请求 = 每秒数十次
-    /// 全屏 state_formatted）。
-    snapshot_requested: AtomicBool,
-    /// F-TERM-86：溢出解除后的重对齐——丢弃实时 Data 直到新快照的 End。
-    /// 直接恢复转发会留下「上次快照末尾 → 恢复点」的永久缺口（探针实测
-    /// 每周期约 1.2 MB）；新快照把当前屏幕状态补齐。
-    resync: AtomicBool,
+    /// F-TERM-99：背压相位合成的**单状态原子**——三个独立布尔（overflow /
+    /// resync / snapshot_requested）的任何交错组合都有非法窗口（先置后清
+    /// 的两相窗口、跨快照往返的迟到置位会让实时流永久卡死）。相位机：
+    /// `Normal`（正常转发）→ `Overflow`（丢 Data；进入时请求一次快照）→
+    /// ack 低水位时 CAS `Overflow→Resync`（赢家请求重对齐快照）→ 收到
+    /// 重对齐快照的 End 时 CAS `Resync→Normal`。所有迁移都 CAS——并发
+    /// ack / 迟到 End 至多让某次请求白做，不会停在无快照将来清的相位。
+    phase: AtomicBackpressurePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackpressurePhase {
+    /// 正常转发。
+    Normal,
+    /// 在途超水位：丢弃实时 Data。进入时请求一份溢出快照（只此一次）。
+    Overflow,
+    /// 溢出已由 ack 解除、等待重对齐快照落地：仍丢弃实时 Data，直到收到
+    /// 重对齐快照的 End（F-TERM-86：屏幕状态由新快照补齐，不留缺口）。
+    Resync,
+}
+
+impl BackpressurePhase {
+    fn as_u8(self) -> u8 {
+        match self {
+            BackpressurePhase::Normal => 0,
+            BackpressurePhase::Overflow => 1,
+            BackpressurePhase::Resync => 2,
+        }
+    }
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => BackpressurePhase::Overflow,
+            2 => BackpressurePhase::Resync,
+            _ => BackpressurePhase::Normal,
+        }
+    }
+}
+
+/// 相位原语：u8 打包 + compare_exchange（AcqRel——相位迁移与 sent/acked
+/// 的 Release/Acquire 序对齐）。
+#[derive(Debug, Default)]
+struct AtomicBackpressurePhase {
+    raw: AtomicU8,
+}
+
+impl AtomicBackpressurePhase {
+    fn new() -> Self {
+        AtomicBackpressurePhase::default()
+    }
+    fn load(&self) -> BackpressurePhase {
+        BackpressurePhase::from_u8(self.raw.load(Ordering::Acquire))
+    }
+    /// CAS 迁移；返回迁移前的相位（失败时 None 带当前值语义由调用方重读）。
+    fn cas(&self, from: BackpressurePhase, to: BackpressurePhase) -> bool {
+        self.raw
+            .compare_exchange(
+                from.as_u8(),
+                to.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
 }
 
 impl PtyClient {
@@ -133,17 +188,15 @@ impl PtyClient {
     pub fn ack(&self, bytes: u64) {
         self.acked.fetch_add(bytes, Ordering::Release);
         if self.in_flight() < ACK_LOW_WATERMARK {
-            self.snapshot_requested.store(false, Ordering::Relaxed);
-            // F-TERM-94/96：先置 resync **再**清 overflow——顺序反过来的话
-            // 「overflow 已清、resync 未置」的交错窗口里 reader 会放过一帧
-            // 实时（画在有缺口的屏幕上，瞬时错乱）；换内存序关不掉线程交错
-            // 窗口，必须按这个顺序写。预置后 swap 失败（别的路径已清）只是
-            // 多带一次 resync，下一次 SnapshotEnd 照常解除。
-            if self.overflow.load(Ordering::Acquire) {
-                self.resync.store(true, Ordering::Release);
-                if self.overflow.swap(false, Ordering::AcqRel) {
-                    self.request_snapshot();
-                }
+            // F-TERM-99：CAS `Overflow→Resync`——只有赢家请求重对齐快照。
+            // 并发 ack 的输家 CAS 失败即返回，不会在跨快照往返后迟到置位
+            // （旧三布尔形态会让 resync=true 却无快照将来清，实时流永久
+            // 卡死）；迟到的 End 也 CAS 不动 Normal。
+            if self
+                .phase
+                .cas(BackpressurePhase::Overflow, BackpressurePhase::Resync)
+            {
+                self.request_snapshot();
             }
         }
     }
@@ -341,9 +394,7 @@ pub fn attach(
         alive: AtomicBool::new(true),
         sent: AtomicU64::new(0),
         acked: AtomicU64::new(0),
-        overflow: AtomicBool::new(false),
-        snapshot_requested: AtomicBool::new(false),
-        resync: AtomicBool::new(false),
+        phase: AtomicBackpressurePhase::new(),
     });
 
     // F-TERM-51：Hello 恒为队列首项——reader 尚未启动，回放字节不可能
@@ -433,24 +484,23 @@ pub fn attach(
                             queue.push_snapshot_data(payload);
                             continue;
                         }
-                        if client.overflow.load(Ordering::Acquire)
-                            || client.resync.load(Ordering::Acquire)
-                        {
-                            if client.overflow.load(Ordering::Relaxed)
-                                && !client.snapshot_requested.swap(true, Ordering::Relaxed)
-                            {
-                                client.request_snapshot();
-                            }
-                            continue;
+                        match client.phase.load() {
+                            BackpressurePhase::Normal => {}
+                            // 溢出期丢 Data；只在 Normal→Overflow 的迁移者
+                            // 请求快照（F-TERM-73：每周期一次）
+                            _ => continue,
                         }
                         let prospective =
                             client.sent.load(Ordering::Relaxed) + payload.len() as u64;
                         if prospective.saturating_sub(client.acked.load(Ordering::Relaxed))
                             > ACK_WATERMARK
                         {
-                            client.overflow.store(true, Ordering::Relaxed);
-                            client.snapshot_requested.store(true, Ordering::Relaxed);
-                            client.request_snapshot();
+                            if client
+                                .phase
+                                .cas(BackpressurePhase::Normal, BackpressurePhase::Overflow)
+                            {
+                                client.request_snapshot();
+                            }
                             continue;
                         }
                         client
@@ -458,8 +508,11 @@ pub fn attach(
                             .fetch_add(payload.len() as u64, Ordering::Relaxed);
                         if queue.push_data_overflowing(payload) {
                             // 本地 ForwardQueue 也溢出（前端 sink 卡死）——同样
-                            // 只请求一次快照兜底
-                            if !client.snapshot_requested.swap(true, Ordering::Relaxed) {
+                            // 只在相位迁移时请求一次快照兜底
+                            if client
+                                .phase
+                                .cas(BackpressurePhase::Normal, BackpressurePhase::Overflow)
+                            {
                                 client.request_snapshot();
                             }
                         }
@@ -477,12 +530,15 @@ pub fn attach(
                             .unwrap_or_else(|| client.offset.load(Ordering::Relaxed));
                         client.offset.store(offset, Ordering::Relaxed);
                         pending_offset = offset;
-                        // F-TERM-71：快照结束只对齐偏移——账本与溢出位保持
-                        //（解除只经 ack 的低水位路径），否则每个溢出周期重新
-                        // 放行 1 MiB，前端卡死时内存仍无界。F-TERM-86：重对齐
-                        // 的新快照落地，实时流从这里恢复（无缺口）。
-                        client.resync.store(false, Ordering::Relaxed);
+                        // F-TERM-71：快照结束只对齐偏移——账本保持（解除只经
+                        // ack 的低水位路径），否则每个溢出周期重新放行 1 MiB，
+                        // 前端卡死时内存仍无界。F-TERM-86/99：重对齐快照落地，
+                        // CAS `Resync→Normal` 恢复实时流——迟到的溢出期快照
+                        // End（状态是 Overflow）清不动它，也不会把 Normal 错拉
                         queue.push_event(ClientEvent::SnapshotEnd { offset });
+                        let _ = client
+                            .phase
+                            .cas(BackpressurePhase::Resync, BackpressurePhase::Normal);
                     }
                     Ok(Some((FrameType::Exit, payload))) => {
                         let exit: Option<pty_proto::ExitFrame> =
@@ -980,7 +1036,7 @@ mod tests {
             pushed += chunk.len() as u64;
         }
         wait_for(
-            || (attached.client.sent_bytes() + 64 * 1024 >= ACK_WATERMARK).then_some(()),
+            || (attached.client.sent_bytes() == ACK_WATERMARK).then_some(()),
             "水位以下的帧全部入账（溢出置位）",
         );
         let sent_before_snapshot = attached.client.sent_bytes();
@@ -1164,6 +1220,165 @@ mod tests {
             "重对齐后实时数据恢复",
         );
         host.stop_and_join();
+    }
+
+    /// F-TERM-99 守护：相位机在并发交错下不卡死。三个形态：
+    /// 1) 双 ack 并发 CAS Overflow→Resync——只有一个请求快照、相位单步迁移；
+    /// 2) 模拟「输家迟到」：快照往返完成（Resync→Normal）后，迟到的第二个
+    ///    ack 再跑一遍——旧三布尔形态会在此置 resync=true 且无快照将来清
+    ///    （实时流永久卡死），相位机 CAS 失败即无操作；
+    /// 3) 迟到的溢出期快照 End（相位已是 Resync/Normal）不产生非法迁移。
+    ///    全程用真 PtyClient（假宿主）驱动真实 reader 线程。
+    #[test]
+    fn concurrent_ack_interleave_never_wedges_live_output() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let socket = crate::pty_host::socket_path(&runtime, "exec-scripted2");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        enum Script {
+            Data(Vec<u8>),
+            Snapshot,
+            Finish,
+        }
+        let (script_tx, script_rx) = std::sync::mpsc::channel::<Script>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = pty_proto::read_frame(&mut stream);
+            let _ = pty_proto::write_frame(
+                &mut stream,
+                FrameType::Hello,
+                &pty_proto::encode_hello_server(&pty_proto::HelloServer {
+                    proto: pty_proto::PROTO_VERSION,
+                    shim_version: "test".into(),
+                    exec_id: "exec-scripted2".into(),
+                    offset: 0,
+                    generation: 0,
+                }),
+            );
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+            let mut reader = stream.try_clone().unwrap();
+            std::thread::spawn(move || loop {
+                match pty_proto::read_frame(&mut reader) {
+                    Ok(Some((FrameType::SnapshotRequest, _))) => {
+                        let _ = req_tx.send(());
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            });
+            while let Ok(cmd) = script_rx.recv() {
+                match cmd {
+                    Script::Data(bytes) => {
+                        let _ = pty_proto::write_frame(&mut stream, FrameType::Data, &bytes);
+                    }
+                    Script::Snapshot => {
+                        let _ = req_rx.recv_timeout(Duration::from_secs(2));
+                        let _ = pty_proto::write_frame(&mut stream, FrameType::SnapshotBegin, b"");
+                        let content = vec![b's'; 4096];
+                        let _ = pty_proto::write_frame(&mut stream, FrameType::Data, &content);
+                        let _ = pty_proto::write_frame(
+                            &mut stream,
+                            FrameType::SnapshotEnd,
+                            &pty_proto::encode_snapshot_end(4096),
+                        );
+                    }
+                    Script::Finish => break,
+                }
+            }
+        });
+
+        let events: Arc<Mutex<Vec<ClientEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink = Box::new(move |event: ClientEvent| {
+            seen.lock().unwrap().push(event);
+        }) as Box<dyn Fn(ClientEvent) + Send>;
+        let attached = attach(&runtime, "exec-scripted2", 0, 80, 24, sink).expect("attach");
+        wait_for(
+            || {
+                matches!(
+                    events.lock().unwrap().first(),
+                    Some(ClientEvent::Hello { .. })
+                )
+                .then_some(())
+            },
+            "Hello 事件",
+        );
+
+        // 推过水位 → Overflow（快照到达、End 不动相位——溢出期 End 不迁移）
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut pushed = 0u64;
+        while pushed < ACK_WATERMARK + 4 * 64 * 1024 {
+            let _ = script_tx.send(Script::Data(chunk.clone()));
+            pushed += chunk.len() as u64;
+        }
+        wait_for(
+            || (attached.client.sent_bytes() == ACK_WATERMARK).then_some(()),
+            "水位以下的帧入账（Overflow 置位）",
+        );
+        let _ = script_tx.send(Script::Snapshot);
+        wait_for(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, ClientEvent::SnapshotEnd { .. }))
+                    .then_some(())
+            },
+            "溢出期快照 End（相位仍是 Overflow）",
+        );
+
+        // 并发双 ack（乱序完成）+ 模拟输家迟到一整个快照往返
+        let ack_amount = attached.client.sent_bytes() + 4 * ACK_WATERMARK;
+        let c1 = attached.client.clone();
+        let c2 = attached.client.clone();
+        let t1 = std::thread::spawn(move || c1.ack(ack_amount));
+        let t2 = std::thread::spawn(move || c2.ack(ack_amount));
+        t1.join().unwrap();
+        t2.join().unwrap();
+        // 赢家请求的重对齐快照落地（Resync→Normal）
+        let _ = script_tx.send(Script::Snapshot);
+        wait_for(
+            || {
+                let events = events.lock().unwrap();
+                (events
+                    .iter()
+                    .filter(|e| matches!(e, ClientEvent::SnapshotEnd { .. }))
+                    .count()
+                    >= 2)
+                    .then_some(())
+            },
+            "重对齐快照 End（Resync→Normal）",
+        );
+        // 输家迟到：跨整个快照往返后再跑一遍 ack——相位机必须无操作，不得
+        // 回到「丢弃实时」的相位（F-TERM-99 的卡死形态：resync=true 却无
+        // 快照将来清）。此刻**没有**在途快照——实时帧到达与否就是判据，
+        // 不能再靠后续快照救场。
+        attached.client.ack(0);
+        let live = vec![b'L'; 8192];
+        let _ = script_tx.send(Script::Data(live.clone()));
+        wait_for(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|e| match e {
+                        ClientEvent::Data(bytes) if bytes.as_slice() == live.as_slice() => Some(()),
+                        _ => None,
+                    })
+                    .next()
+            },
+            "迟到 ack 后实时 Data 恢复到达（F-TERM-99：不得永久卡死）",
+        );
+
+        attached.client.detach();
+        let _ = script_tx.send(Script::Finish);
+        let _ = handle.join();
     }
 
     /// KTD15：webview 消费停滞（sink 阻塞）+ yes 洪泛 → 前向队列溢出、清空
