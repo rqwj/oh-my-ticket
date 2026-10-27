@@ -122,7 +122,8 @@ fn with_clients<T>(f: impl FnOnce(&mut BTreeMap<String, ClientEntry>) -> T) -> T
 pub async fn terminal_open(
     shared: State<'_, SharedSession>,
     home_id: String,
-    home_path: String,
+    // 旧调用方兼容参数：服务端按 homeId 解析路径（F-TERM-50），不再使用
+    _home_path: String,
     harness: String,
     cols: u16,
     rows: u16,
@@ -133,6 +134,20 @@ pub async fn terminal_open(
             let rpc = scope.rpc();
             let omt_bin = daemon::omt_sidecar_path()?;
             let runtime_dir = daemon::runtime_dir();
+            // F-TERM-50/KTD19：home 归属在服务端解析——按 homeId 从握手
+            // homes 取 kind/path（不信任前端传来的路径），命中 scope denial
+            //（全局 home / 非 `.omt` 的 OMT_HOME）则拒绝。前端仍传
+            // home_path 兼容旧调用，但其值不再被使用。
+            let (kind, resolved_path) = resolve_home_for_terminal(scope, &home_id)?;
+            if let Some(denial) = omt_exec::local::workspace_scope_denial(
+                &kind,
+                Path::new(&resolved_path),
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .as_deref(),
+            ) {
+                return Err(format!("该工作区不能打开终端：{}", denial.reason));
+            }
             let loaded = omt_exec::desktop_settings::load(&runtime_dir);
             if let Some(warning) = &loaded.warning {
                 eprintln!("desktop.json 读取警告：{warning}");
@@ -143,7 +158,7 @@ pub async fn terminal_open(
                     runtime_dir: &runtime_dir,
                     omt_bin: &omt_bin,
                     home_id: &home_id,
-                    home_path: Path::new(&home_path),
+                    home_path: Path::new(&resolved_path),
                     target: omt_exec::executor::LaunchTarget::Workspace,
                     origin: omt_exec::policy::LaunchOrigin::Desktop,
                     harness: &harness,
@@ -301,6 +316,65 @@ fn attach_via_kernel(
     }
 }
 
+/// F-TERM-50：按 homeId 从握手 homes 解析 `(kind, path)`——服务端权威，
+/// 不信任 renderer 传来的路径。找不到（未声明 / id 轮换）如实报错。
+fn resolve_home_for_terminal(
+    scope: &crate::state::BlockingScope,
+    home_id: &str,
+) -> Result<(String, String), String> {
+    let homes = scope.with_session(|session| session.handshake_homes())?;
+    resolve_home_from_handshake(&homes, home_id)
+}
+
+/// 解析内核（terminal_open / terminal_resume / 测试共用同一路径）。
+fn resolve_home_from_handshake(
+    homes: &serde_json::Value,
+    home_id: &str,
+) -> Result<(String, String), String> {
+    homes
+        .as_array()
+        .and_then(|list| {
+            list.iter().find_map(|h| {
+                let id = h["homeId"].as_str()?;
+                if id != home_id {
+                    return None;
+                }
+                let kind = h["kind"].as_str()?.to_string();
+                let path = h["path"].as_str()?.to_string();
+                Some((kind, path))
+            })
+        })
+        .ok_or_else(|| format!("home {home_id} 不在 daemon 已开列表中"))
+}
+
+/// F-TERM-101(3) 测试缝：走真 `attach_via_kernel`，sink 捕获
+/// HelloWithGeneration 的代号（内核不做改写时 sink 收到裸 Hello、捕获为
+/// None）。返回 (客户端, 捕获到的代号)。
+#[cfg(test)]
+fn attach_via_kernel_and_capture(
+    runtime: &Path,
+    exec_id: &str,
+) -> (Arc<pty_client::PtyClient>, Arc<Mutex<Option<u64>>>) {
+    let captured: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let mirror = captured.clone();
+    let sink = Box::new(move |event: ClientEvent| {
+        if let ClientEvent::HelloWithGeneration { generation, .. } = event {
+            *mirror.lock().unwrap() = Some(generation);
+        }
+    }) as Box<dyn Fn(ClientEvent) + Send>;
+    match attach_via_kernel(runtime, exec_id, 0, 80, 24, sink) {
+        AttachStatus::Attached { .. } => {
+            let client =
+                with_clients(|clients| clients.get(exec_id).map(|entry| entry.client.clone()))
+                    .expect("注册后可取");
+            // Hello 由 sender 线程异步投递——返回共享句柄，调用方等待 Some
+            (client, captured)
+        }
+        other => panic!("attach 内核应成功：{other:?}"),
+    }
+}
+
+/// F-TERM-99：ack 的内芯
 /// F-TERM-31：按代取客户端——旧面板迟到的 write/resize/detach 不作用于
 /// 新连接（静默忽略；被接管的一方没有可写的连接）。
 fn client_of_generation(exec_id: &str, generation: u64) -> Option<Arc<pty_client::PtyClient>> {
@@ -394,18 +468,8 @@ pub async fn terminal_resume(
             let runtime_dir = daemon::runtime_dir();
             let loc = omt_exec::control::find_exec(&runtime_dir, &exec_id)?
                 .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
-            let home_path = scope.with_session(|session| {
-                session
-                    .handshake_homes()?
-                    .as_array()
-                    .and_then(|homes| {
-                        homes
-                            .iter()
-                            .find(|h| h["homeId"].as_str() == Some(loc.home_id.as_str()))
-                            .and_then(|h| h["path"].as_str().map(str::to_string))
-                    })
-                    .ok_or_else(|| format!("home {} 不在 daemon 已开列表中", loc.home_id))
-            })?;
+            // F-TERM-50：与 terminal_open 同一解析路径
+            let (_kind, home_path) = resolve_home_for_terminal(scope, &loc.home_id)?;
             let omt_bin = daemon::omt_sidecar_path()?;
             // F-TERM-47：恢复沿用 desktop.json 的交互式上限（与 terminal_open
             // 首开同源），不再写死不限时
@@ -500,13 +564,21 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
         });
     }
 
+    // F-TERM-101(3)：sink 捕获 Hello 改写——attach_one 返回内核发来的
+    // HelloWithGeneration 代号，供断言
     let attach_one = || {
-        let sink = Box::new(|_event: ClientEvent| {}) as Box<dyn Fn(ClientEvent) + Send>;
-        pty_client::attach(&runtime, "exec-race", 0, 80, 24, sink).expect("attach")
+        let hello_gen: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let captured = hello_gen.clone();
+        let sink = Box::new(move |event: ClientEvent| {
+            if let ClientEvent::HelloWithGeneration { generation, .. } = event {
+                *captured.lock().unwrap() = Some(generation);
+            }
+        }) as Box<dyn Fn(ClientEvent) + Send>;
+        let attached = pty_client::attach(&runtime, "exec-race", 0, 80, 24, sink).expect("attach");
+        (attached, hello_gen)
     };
-    // ── 1) 两线程并发跑命令层内核：发号 + register_attached 乱序完成 ──
-    // （连接先串行建立——假宿主的 UDS 并发 accept 在 macOS 上偶发 EINVAL，
-    // 竞态要测的是仲裁本身：两个线程各持已建立的连接，乱序完成注册）
+    // ── 1) 两线程并发跑命令层内核（attach_via_kernel：发号 → 握手 →
+    // register_attached 仲裁，全程真路径、真并发）──
     let mut joins = Vec::new();
     for _ in 0..2 {
         joins.push(std::thread::spawn(move || {
@@ -580,11 +652,13 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
         );
     });
 
-    // ── 2c) 替换关闭旧客户端（D6 的另一半：仲裁存在但绕过关闭路径）——
-    // 串行确定序：先小代号、再大代号，旧客户端必须被显式关闭
+    // ── 2c) 替换关闭旧客户端 + Hello 改写（D6 的另一半 / 101(3)）——
+    // 串行确定序、**全走真内核**：先小代号、再大代号，旧客户端必须被
+    // 显式关闭；两次 attach 的 sink 都必须收到带匹配代号的
+    // HelloWithGeneration（内核不做改写时 10/10 存活——现在在此咬住）
     {
-        let client_small = attach_one();
-        let client_big = attach_one();
+        let (client_small, _) = attach_one();
+        let (client_big, _) = attach_one();
         let gen_small = next_generation();
         let gen_big = next_generation();
         assert!(gen_big > gen_small, "串行发号递增");
@@ -596,14 +670,41 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
             !client_small.client.is_alive(),
             "被替换的旧客户端必须关闭（D6：不得只插入不关闭）"
         );
+        // Hello 改写经真内核验证：sink 必须收到 HelloWithGeneration（内核
+        // 不做改写时收到裸 Hello、捕获为 None——F-TERM-101(3) 的回退在此
+        // 咬住），代号互不相同且单调
+        let (client_c, gen_c) = attach_via_kernel_and_capture(&runtime, "exec-race");
+        let (client_d, gen_d) = attach_via_kernel_and_capture(&runtime, "exec-race");
+        // Hello 由 sender 线程异步投递——等待捕获生效（有界 2s；内核不做
+        // 改写时永远等不到，expect 超时即败——F-TERM-101(3) 的回退咬点）
+        let wait_capture = |handle: &Arc<Mutex<Option<u64>>>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(g) = *handle.lock().unwrap() {
+                    return g;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sink 必须收到 HelloWithGeneration（101(3)：内核不做改写时捕获恒为 None）"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let gen_c = wait_capture(&gen_c);
+        let gen_d = wait_capture(&gen_d);
+        assert_ne!(gen_c, gen_d, "Hello 注入的代号互不相同");
+        assert!(gen_d > gen_c, "Hello 注入的代号单调");
+        // 捕获值即内核发号——绕过改写的形态（sink 收到裸 Hello）在此为 None
+        drop(client_c);
+        drop(client_d);
     }
 
     // ── 3) 同代不互踢（D5：<= 仲裁的回归形态）──
     let gen = next_generation();
-    let client_a = attach_one();
+    let (client_a, _) = attach_one();
     register_attached("exec-race", gen, client_a.client.clone());
     // 同代号再注册：should_replace 为假 → 后来者输、自关，先注册者不动
-    let client_b = attach_one();
+    let (client_b, _) = attach_one();
     register_attached("exec-race", gen, client_b.client.clone());
     assert!(
         !client_b.client.is_alive(),
@@ -635,6 +736,28 @@ static CONCURRENT_TEST_RUNTIME: Mutex<Option<std::path::PathBuf>> = Mutex::new(N
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// F-TERM-50：home 归属服务端解析——握手 homes 是唯一来源，前端路径
+    /// 不再被信任；全局 home（kind=global）命中 KTD19 拒绝。
+    #[test]
+    fn terminal_home_resolves_from_handshake_and_rejects_global() {
+        let homes = serde_json::json!([
+            { "homeId": "h_ws", "kind": "workspace", "path": "/tmp/ws/.omt" },
+            { "homeId": "h_g", "kind": "global", "path": "/Users/tester/.omt" },
+        ]);
+        assert_eq!(
+            resolve_home_from_handshake(&homes, "h_ws").unwrap(),
+            ("workspace".to_string(), "/tmp/ws/.omt".to_string())
+        );
+        assert!(resolve_home_from_handshake(&homes, "h_x").is_err());
+        let (kind, path) = resolve_home_from_handshake(&homes, "h_g").unwrap();
+        let denial = omt_exec::local::workspace_scope_denial(
+            &kind,
+            Path::new(&path),
+            Some(std::path::Path::new("/Users/tester")),
+        );
+        assert!(denial.is_some(), "全局 home 不得开终端");
+    }
 
     /// attach 状态映射：stale / incompatible / io 都进结构化结果，不报 Err。
     #[test]
