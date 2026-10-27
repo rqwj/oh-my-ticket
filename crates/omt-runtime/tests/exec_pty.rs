@@ -94,6 +94,7 @@ fn interactive_request<'a>(
         max_duration: None,
         mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
         role: omt_exec::agents::ExecRole::Master,
+        master_dispatch: false,
     }
 }
 
@@ -786,6 +787,7 @@ fn claude_request<'a>(
             rows: 30,
         },
         role: omt_exec::agents::ExecRole::Master,
+        master_dispatch: false,
     }
 }
 

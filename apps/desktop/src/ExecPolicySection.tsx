@@ -182,6 +182,15 @@ export function ExecPolicySection() {
         允许经 MCP 派发
       </label>
       <p className="muted">开启后，接入 omt mcp 的主控 agent 可在下面的并发与时长上限内启动 harness 进程。</p>
+      {/* R27：终端主 agent 的派发授权——按会话身份识别（KTD6/KTD7），与上面的
+          全局 MCP 开关相互独立 */}
+      <label>
+        <input type="checkbox" checked={desktop.terminalMasterDispatch} onChange={e => updateDesktop({ terminalMasterDispatch: e.target.checked })} />
+        允许内嵌终端主 agent 派发
+      </label>
+      <p className="muted">
+        只授权内嵌终端里的主 agent 会话（按会话身份识别，关闭只影响终端里的派发）；终端照常运行。注意：上面的「允许经 MCP 派发」是全局开关——打开它会让其他 MCP 客户端也能发起无人值守的 exec，与本项无关。
+      </p>
       <fieldset>
         <legend>允许的 harness</legend>
         {HARNESS_IDS.map(id => (

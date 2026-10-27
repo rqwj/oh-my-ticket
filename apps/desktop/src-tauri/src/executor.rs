@@ -167,6 +167,7 @@ pub async fn exec_start(
                     ),
                     mode: omt_exec::spec::LaunchMode::Headless,
                     role: omt_exec::agents::ExecRole::Worker,
+                    master_dispatch: false,
                 },
             )?;
             follow(

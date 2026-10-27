@@ -92,6 +92,7 @@ fn request<'a>(
         max_duration: Some(Duration::from_secs(60)),
         mode: omt_exec::spec::LaunchMode::Headless,
         role: omt_exec::agents::ExecRole::Worker,
+        master_dispatch: false,
     }
 }
 

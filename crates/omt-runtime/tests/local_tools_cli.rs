@@ -223,3 +223,73 @@ fn cli_exec_start_launches_tails_and_records_origin() {
     let node: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(node["node"]["status"], "open");
 }
+
+/// KTD6：伪造 / 已死的 OMT_MASTER_EXEC 标记——按嵌套派发处理（POLICY_DENIED
+/// nestedDispatch）。CLI 直调与 MCP 桥走同一 LocalImpl 闸门。
+#[test]
+fn forged_master_marker_denies_dispatch_as_nested() {
+    let ctx = TestCtx::spawn_named("local-cli-forged-master");
+    // 不落地任何 agent 记录：标记指向不存在的 exec —— 伪造形态
+    let out = std::process::Command::new(omt_path())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(["exec", "start", "--harness", "pi", "--node", "TICKET-1"])
+        .env("OMT_RUNTIME_DIR", &ctx.runtime_dir)
+        .env("OMT_MASTER_EXEC", "h_ghost/agent-none/exec-none")
+        .output()
+        .expect("run omt");
+    assert_eq!(out.status.code(), Some(3));
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED");
+    assert_eq!(problem["details"]["field"], "nestedDispatch");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("master"),
+        "拒绝信息应说明 master 校验失败：{problem}"
+    );
+
+    // 已死形态：记录存在（headless+worker），shim 从未存活——同样按嵌套处理
+    let agent = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        "h_cli",
+        "pi",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-cli-dead".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent_agent_id: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .unwrap();
+    let out = std::process::Command::new(omt_path())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(["exec", "start", "--harness", "pi", "--node", "TICKET-1"])
+        .env("OMT_RUNTIME_DIR", &ctx.runtime_dir)
+        .env(
+            "OMT_MASTER_EXEC",
+            format!("h_cli/{}/exec-cli-dead", agent.id),
+        )
+        .output()
+        .expect("run omt");
+    assert_eq!(out.status.code(), Some(3));
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["details"]["field"], "nestedDispatch");
+    // 只读动词不受影响（master 提示对只读无意义，但不得误伤）
+    let out = std::process::Command::new(omt_path())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(["exec", "policy"])
+        .env("OMT_MASTER_EXEC", "h_ghost/agent-none/exec-none")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}

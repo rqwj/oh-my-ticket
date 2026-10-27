@@ -76,7 +76,8 @@ describe('ExecPolicySection', () => {
     // §49 策略设置测试守「默认来源」提示：文案已改为「出厂默认」，旧断言
     // /默认值/ 只匹配到「恢复默认值」按钮——提示被删掉测试也绿。
     expect(screen.getByText(/出厂默认/)).toBeInTheDocument()
-    expect(screen.getByText(/无人值守/)).toBeInTheDocument()
+    // R27 的终端主 agent 说明也含「无人值守」——按原警告段的完整短语匹配
+    expect(screen.getByText(/一律无人值守运行/)).toBeInTheDocument()
     expect(screen.getByText(/能执行 shell 的 agent/)).toBeInTheDocument()
     expect(screen.getByText(/只影响之后的派发/)).toBeInTheDocument()
   })
@@ -168,6 +169,23 @@ describe('ExecPolicySection', () => {
     expect((screen.getByLabelText('桌面端派发时长上限（秒）') as HTMLInputElement).value).toBe('7200')
     expect((screen.getByLabelText('CLI / MCP 最长时长（秒）') as HTMLInputElement).value).toBe('1800')
     expect(screen.getByText(/时长上限的修改只对之后新启动的 exec 生效/)).toBeInTheDocument()
+  })
+
+  it('R27：终端主 agent 派发授权开关随 desktop_settings_set 保存，说明全局 MCP 开关的影响范围', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    const toggle = await screen.findByLabelText('允许内嵌终端主 agent 派发')
+    expect(toggle).not.toBeChecked()
+    // R27：说明文案点名全局 MCP 派发会让其他 MCP 客户端也能无人值守派发
+    expect(
+      screen.getByText(/打开它会让其他 MCP 客户端也能发起无人值守的 exec/),
+    ).toBeInTheDocument()
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('desktop_settings_set', {
+      patch: { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: true },
+    }))
+    expect(await screen.findByRole('status')).toHaveTextContent('已保存')
   })
 
   it('saves duration caps through desktop_settings_set with null meaning unlimited', async () => {

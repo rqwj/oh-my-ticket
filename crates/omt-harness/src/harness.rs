@@ -1139,7 +1139,13 @@ mod tests {
     #[test]
     fn env_validation_rejects_reserved_and_illegal_keys() {
         let mut env = BTreeMap::new();
-        for reserved in ["OMT_RUNTIME_DIR", "OMT_HOME", "PATH", "OMT_EXEC_ID"] {
+        for reserved in [
+            "OMT_RUNTIME_DIR",
+            "OMT_HOME",
+            "PATH",
+            "OMT_EXEC_ID",
+            "OMT_MASTER_EXEC",
+        ] {
             env.insert(reserved.to_string(), "x".to_string());
             assert!(validate_env(&env).is_err(), "{reserved} 应为保留键");
             env.clear();

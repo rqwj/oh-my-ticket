@@ -206,6 +206,30 @@ pub fn check_capacity(policy: &ExecPolicy, active: usize) -> Result<(), PolicyDe
     Ok(())
 }
 
+/// KTD7：master 身份已校验的 Mcp 派发——授权读 desktop.json 的
+/// `terminalMasterDispatch`（R27：按会话身份识别，独立于 allowFromMcp）；
+/// harness 白名单照常生效，workspaces / maxDurationSec 由既有链路继续检查。
+/// 其他 MCP 调用方（无 master 身份）仍走 [`check_launch`] 的 allowFromMcp。
+pub fn check_launch_master(
+    settings: &crate::desktop_settings::DesktopSettings,
+    policy: &ExecPolicy,
+    harness: &str,
+) -> Result<(), PolicyDenial> {
+    if !settings.terminal_master_dispatch {
+        return Err(denial(
+            "terminalMasterDispatch",
+            "终端主 agent 的派发授权未开启——请在桌面端 设置 → 派发策略 中开启（exec/desktop.json terminalMasterDispatch）",
+        ));
+    }
+    if !policy.harnesses.iter().any(|id| id == harness) {
+        return Err(denial(
+            "harnesses",
+            format!("harness {harness} 不在 policy 白名单内"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn effective_max_duration(policy: &ExecPolicy, requested: Option<Duration>) -> Duration {
     let cap = Duration::from_secs(policy.max_duration_sec);
     requested.map_or(cap, |r| r.min(cap))

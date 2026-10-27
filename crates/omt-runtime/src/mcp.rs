@@ -23,6 +23,13 @@
 //! （`local_tools::LOCAL_TOOLS`——harness / exec 族）；`exec__start` 的 policy
 //! 在调用时检查。注入桥（`--actor exec:*`）与带 `OMT_EXEC_ID` 的进程（被
 //! 派发的 harness 自己起的 `omt mcp`）不暴露任何本地工具（Q-12 权限放大闸门）。
+//! U11（KTD6）：终端主 agent 桥（环境 `OMT_MASTER_EXEC` + `--actor
+//! master:<execId>`）经服务端校验后**例外放行**本地工具；伪造 / 已死 / 错配
+//! 的标记与无标记的 master actor 声明一律按嵌套处理。校验经
+//! `LocalTools::master_gate` 缝进行——本模块被 daemon 链接，不得直接引用
+//! omt_exec（KD-E9）。
+//! KTD12：daemon 调用经 `DaemonLink` 有界重连（daemon 重启 / 升级后重读
+//! descriptor、重新握手），只重放只读动词。
 
 use std::io::{BufRead, BufReader, Write};
 
@@ -143,6 +150,16 @@ pub fn serve(
     // Restricted enrollment: node/run/events only — home administration
     // and adapter UI bags stay outside the agent surface (R7).
     let (actor, name) = enroll_identity(globals);
+    // KTD6：master actor 受 daemon 64 字符 actorNamespace 上限约束——超限会被
+    // Registry::issue 静默降级成 mcp:<pid>，主 agent 的 daemon 身份就再也对
+    // 不上号。与其静默，启动时显式拒绝（execId 由执行面生成、长度可控，
+    // 这条断言只在生成规则漂移时触发）。
+    if actor.contains("/master:") && actor.chars().count() > 64 {
+        return Err(Problem::new(
+            "INVALID_INPUT",
+            format!("master MCP actor 超过 daemon 的 64 字符上限（{actor}）——execId 过长"),
+        ));
+    }
     let requested_actor = actor.clone();
     let options = omt_client::EnrollOptions {
         kind: "mcp".into(),
@@ -151,7 +168,7 @@ pub fn serve(
         operations: None,
         credential_path: None,
     };
-    let mut enrollment = omt_client::Client::connect_and_enroll_with_operations(
+    let enrollment = omt_client::Client::connect_and_enroll_with_operations(
         &descriptor,
         &options,
         &["node", "run", "events"],
@@ -169,15 +186,47 @@ pub fn serve(
     }
 
     // Q-5 / Q-12：注入给 harness 的桥（actor exec:*），或被派发 harness 自己起的
-    // omt mcp（进程环境带 OMT_EXEC_ID）都不暴露本地工具——被派发的 agent 不能再派发
+    // omt mcp（进程环境带 OMT_EXEC_ID）都不暴露本地工具——被派发的 agent 不能再派发。
+    // KTD6：master 桥（环境 OMT_MASTER_EXEC + actor master:<execId>）经服务端
+    // 校验（agent 记录坐实 interactive+master、shim 存活、actor 同指）后暴露；
+    // 伪造 / 已死 / 错配的标记，以及没有环境标记的 master actor 声明，一律按
+    // 嵌套处理。校验经 LocalTools::master_gate 缝进行（实现只在 omt 二进制——
+    // 本文件被 daemon 链接，不得直接引用 omt_exec，KD-E9）。调用时
+    // （exec/start、exec/stop）LocalImpl 还会逐次重校验。
     let nested = globals
         .actor
         .as_deref()
         .is_some_and(|a| a.starts_with("exec:"))
         || std::env::var("OMT_EXEC_ID").is_ok_and(|v| !v.is_empty());
-    let local = local.filter(|_| !nested);
+    let claimed_master_actor = globals
+        .actor
+        .as_deref()
+        .is_some_and(|a| a.starts_with("master:"));
+    let local_tools_allowed = !nested
+        && match local {
+            None => false,
+            Some(tools) => match tools.master_gate() {
+                Ok(validated) => validated || !claimed_master_actor,
+                Err(reason) => {
+                    log_line("warning: master 标记校验失败，本地工具不暴露（按嵌套处理）");
+                    eprintln!("[omt-mcp] {reason}");
+                    false
+                }
+            },
+        };
+    let local = local.filter(|_| local_tools_allowed);
 
     log_line("mcp server ready (scoped grant: node/run/events)");
+
+    // KTD12：daemon 连接的有界重连壳。daemon 重启 / 升级会掐断 socket——
+    // 长时间运行的主 agent 桥在下一次调用时重读 descriptor、重新握手；
+    // **只对只读动词重放本次调用**，写操作不自动重放（半途失败的结果
+    // 不可知，交还给调用方）。
+    let mut link = DaemonLink {
+        runtime_dir: runtime_dir.clone(),
+        options,
+        client: enrollment.client,
+    };
 
     // §49 mcp-stdio-worker：本地工具调用（exec__start 最长 60s 锁等待 + 30s
     // 就绪握手、harness__list ~14s 探测）放到**单个工作线程**上顺序执行——
@@ -243,9 +292,7 @@ pub fn serve(
                     let name = request["params"]["name"].as_str().unwrap_or_default();
                     let arguments = request["params"]["arguments"].clone();
                     match action_of(name) {
-                        Some(action) => {
-                            Some(call_tool(&mut enrollment.client, action, arguments, &id))
-                        }
+                        Some(action) => Some(call_tool(&mut link, action, arguments, &id)),
                         None => match (&local_worker, local_action_of(name)) {
                             // §49：派给工作线程——本线程立刻回到读循环（ping
                             // 不被本地调用阻塞）；响应由工作线程按 id 写出。
@@ -305,6 +352,83 @@ struct LocalCall {
     arguments: serde_json::Value,
     id: serde_json::Value,
     is_notification: bool,
+}
+
+/// KTD12：daemon 调用经此壳进行——传输层失败（Problem code IO）时有界重连
+/// （重读 descriptor + 重新握手，覆盖 daemon 重启 / 升级），随后只重放
+/// 只读动词；写操作返回原始错误，由调用方决定是否重发。
+struct DaemonLink {
+    runtime_dir: std::path::PathBuf,
+    options: omt_client::EnrollOptions,
+    client: omt_client::Client,
+}
+
+/// 重连尝试的退避间隔（总计 ≤ ~3s；成功即返回）。
+const RECONNECT_BACKOFF_MS: &[u64] = &[200, 700, 2000];
+
+/// 重连后可安全重放的只读动词（与 MCP_TOOLS 的读取子集保持一致；写动词
+/// 一律不自动重放）。
+const READ_ONLY_ACTIONS: &[&str] = &[
+    "node/get",
+    "node/list",
+    "node/tree",
+    "node/search",
+    "run/get",
+    "run/list",
+    "events/resume",
+];
+
+impl DaemonLink {
+    fn call(
+        &mut self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, Problem> {
+        match self.client.call(action, params.clone()) {
+            Err(problem) if problem.code == "IO" => {
+                self.reconnect_bounded()?;
+                if READ_ONLY_ACTIONS.contains(&action) {
+                    self.client.call(action, params)
+                } else {
+                    Err(problem)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// 有界退避重连：重读存活 descriptor（daemon 重启后 endpoint / 令牌注册表
+    /// 都是新的，旧连接与旧 token 都不可用），重新握手成功后替换客户端。
+    fn reconnect_bounded(&mut self) -> Result<(), Problem> {
+        for backoff in RECONNECT_BACKOFF_MS {
+            std::thread::sleep(std::time::Duration::from_millis(*backoff));
+            let candidate = omt_client::read_descriptor(&self.runtime_dir).filter(|d| {
+                crate::descriptor::pid_live(d.pid) && omt_client::endpoint_live(&d.endpoint)
+            });
+            let Some(descriptor) = candidate else {
+                continue;
+            };
+            match omt_client::Client::connect_and_enroll_with_operations(
+                &descriptor,
+                &self.options,
+                &["node", "run", "events"],
+            ) {
+                Ok(enrollment) => {
+                    self.client = enrollment.client;
+                    log_line("daemon 连接已重连（KTD12）");
+                    return Ok(());
+                }
+                Err(_) => continue,
+            }
+        }
+        Err(Problem::new(
+            "IO",
+            format!(
+                "daemon 连接断开且重连失败（已重试 {} 次）",
+                RECONNECT_BACKOFF_MS.len()
+            ),
+        ))
+    }
 }
 
 /// 单行写 stdout 并 flush——serve 线程与本地工具工作线程共用（各自的锁在
@@ -437,9 +561,9 @@ fn resolve_refs_in(
 
 /// One tool invocation → one daemon call; the daemon Problem maps onto an
 /// MCP structured error (isError content + code in the message), never a
-/// transport-level failure.
+/// transport-level failure. KTD12：传输层失败经 DaemonLink 有界重连。
 fn call_tool(
-    client: &mut omt_client::Client,
+    link: &mut DaemonLink,
     action: &str,
     arguments: serde_json::Value,
     id: &serde_json::Value,
@@ -449,7 +573,7 @@ fn call_tool(
     } else {
         serde_json::json!({})
     };
-    match client.call(action, params) {
+    match link.call(action, params) {
         Ok(result) => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,

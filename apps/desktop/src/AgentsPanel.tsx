@@ -845,6 +845,8 @@ export function AgentsPanel({
             conn={derivedTerminalConn(selected, terminalSessions).conn}
             exitInfo={derivedTerminalConn(selected, terminalSessions).exit ?? null}
             approvalHint={selected.harness === 'pi'}
+            role={selectedExec.role}
+            onOpenPolicySettings={onOpenHarnessSettings}
             onConnChange={(execId, conn, exit) => onTerminalConn?.(execId, conn, exit)}
             onResumeSession={
               onResumeTerminalSession ? execId => void onResumeTerminalSession(execId) : undefined

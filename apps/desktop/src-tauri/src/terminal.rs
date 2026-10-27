@@ -162,6 +162,7 @@ pub async fn terminal_open(
                         rows: rows.max(1),
                     },
                     role: omt_exec::agents::ExecRole::Master,
+                    master_dispatch: false,
                 },
             )
         })

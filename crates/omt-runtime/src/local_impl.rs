@@ -53,10 +53,65 @@ pub fn nested_exec_id() -> Option<String> {
     std::env::var("OMT_EXEC_ID").ok().filter(|v| !v.is_empty())
 }
 
+/// KTD6：本进程 argv 里的 `--actor`（`omt --actor master:<execId> mcp` 由
+/// mcp-config 注入）。master 标记与 actor 必须指向同一个 exec——worker 桥的
+/// `exec:*` actor 配 master 环境标记属于身份错配，校验拒绝。
+fn actor_from_argv() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--actor" {
+            return iter.next().cloned().filter(|v| !v.is_empty());
+        }
+    }
+    None
+}
+
+/// KTD6：exec/start 与 exec/stop 的调用方身份。Ok(None) = 普通顶层会话；
+/// Ok(Some) = 校验过的终端主 agent；Err = 伪造 / 已死 / 错配的 master 标记
+/// ——与嵌套调用同样处理（POLICY_DENIED nestedDispatch）。
+fn caller_master_identity(
+    ctx: &omt_exec::local::Ctx,
+) -> Result<Option<omt_exec::local::MasterIdentity>, Problem> {
+    match omt_exec::local::master_marker() {
+        None => Ok(None),
+        Some(marker) => {
+            let actor = actor_from_argv();
+            omt_exec::local::validate_master_identity(&ctx.runtime_dir, &marker, actor.as_deref())
+                .map(Some)
+                .map_err(|reason| {
+                    Problem::with_details(
+                        "POLICY_DENIED",
+                        format!("master 身份校验失败，按嵌套派发处理：{reason}"),
+                        |d| {
+                            d.insert("field".into(), "nestedDispatch".into());
+                        },
+                    )
+                })
+        }
+    }
+}
+
 impl LocalTools for LocalImpl {
+    /// KTD6：mcp.rs 启动闸门（tools/list）经此缝校验（lib 侧不得引用
+    /// omt_exec，KD-E9）。调用时的逐次重校验在 `call` 里。
+    fn master_gate(&self) -> Result<bool, String> {
+        match omt_exec::local::master_marker() {
+            None => Ok(false),
+            Some(marker) => omt_exec::local::validate_master_identity(
+                &self.ctx.runtime_dir,
+                &marker,
+                actor_from_argv().as_deref(),
+            )
+            .map(|_| true),
+        }
+    }
+
     fn call(&self, caller: LocalCaller, tool: &str, args: Value) -> Result<Value, Problem> {
         let ctx = &self.ctx;
-        if matches!(tool, "exec/start" | "exec/stop") {
+        // 每次调用都重新校验（KTD6）：agent 记录与会话存活状态会变，启动时
+        // 的一次性判定不够。
+        let master = if matches!(tool, "exec/start" | "exec/stop") {
             if let Some(parent) = nested_exec_id() {
                 return Err(Problem::with_details(
                     "POLICY_DENIED",
@@ -66,11 +121,16 @@ impl LocalTools for LocalImpl {
                     },
                 ));
             }
-        }
+            caller_master_identity(ctx)?
+        } else {
+            None
+        };
         match tool {
             "harness/list" => omt_exec::local::harness_list(ctx),
             "harness/models" => omt_exec::local::harness_models(ctx, str_arg(&args, "harness")?),
-            "exec/start" => omt_exec::local::exec_start(ctx, origin(caller), &args),
+            "exec/start" => {
+                omt_exec::local::exec_start(ctx, origin(caller), &args, master.as_ref())
+            }
             "exec/stop" => omt_exec::local::exec_stop(ctx, str_arg(&args, "execId")?),
             "exec/status" => omt_exec::local::exec_status(ctx, str_arg(&args, "execId")?),
             "exec/list" => {

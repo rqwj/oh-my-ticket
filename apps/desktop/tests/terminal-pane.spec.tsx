@@ -137,8 +137,10 @@ function renderPane(over: {
   execId?: string
   harness?: string
   conn?: TerminalConn
+  role?: 'worker' | 'master' | 'takeover'
   onResumeSession?: (execId: string) => void
   onConnChange?: TerminalPaneProps0['onConnChange']
+  onOpenPolicySettings?: () => void
 } = {}) {
   const onConnChange = over.onConnChange ?? vi.fn()
   const utils = render(
@@ -146,6 +148,8 @@ function renderPane(over: {
       execId={over.execId ?? 'exec-1'}
       harness={over.harness ?? 'claude'}
       conn={over.conn ?? 'starting'}
+      role={over.role}
+      onOpenPolicySettings={over.onOpenPolicySettings}
       onConnChange={onConnChange}
       onResumeSession={over.onResumeSession}
     />,
@@ -204,6 +208,51 @@ afterEach(() => {
 })
 
 describe('TerminalPane', () => {
+  it('R21/AE3：派发授权未开启时主 agent 面板提示并指向派发策略；takeover 不提示', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'desktop_settings_get') {
+        return Promise.resolve({
+          settings: { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: false },
+          defaults: {}, source: 'default', path: '/d.json', warning: null,
+        })
+      }
+      if (cmd === 'terminal_attach') return Promise.resolve({ status: 'attached', offset: 0, generation: 7 })
+      return Promise.resolve({})
+    })
+    const openPolicy = vi.fn()
+    renderPane({ onOpenPolicySettings: openPolicy })
+    const banner = await screen.findByText(/派发授权未开启/, { exact: false })
+    expect(banner).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '打开派发策略' }))
+    expect(openPolicy).toHaveBeenCalledTimes(1)
+    // 关掉提示后不再出现
+    fireEvent.click(screen.getByRole('button', { name: '知道了' }))
+    expect(screen.queryByText(/派发授权未开启/)).not.toBeInTheDocument()
+  })
+
+  it('R21：terminalMasterDispatch 开启时不显示提示；takeover 面板一律不提示', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'desktop_settings_get') {
+        return Promise.resolve({
+          settings: { desktopMaxDurationSec: 7200, interactiveMaxDurationSec: null, terminalMasterDispatch: true },
+          defaults: {}, source: 'default', path: '/d.json', warning: null,
+        })
+      }
+      if (cmd === 'terminal_attach') return Promise.resolve({ status: 'attached', offset: 0, generation: 7 })
+      return Promise.resolve({})
+    })
+    const openPolicy = vi.fn()
+    renderPane({ onOpenPolicySettings: openPolicy })
+    await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(screen.queryByText(/派发授权未开启/)).not.toBeInTheDocument()
+    // takeover：不适用主 agent 授权提示（受嵌套闸门约束）
+    renderPane({ role: 'takeover', onOpenPolicySettings: openPolicy, execId: 'exec-2' })
+    await waitFor(() => expect(attachMock).toHaveBeenCalled())
+    expect(screen.queryByText(/派发授权未开启/)).not.toBeInTheDocument()
+    expect(openPolicy).not.toHaveBeenCalled()
+  })
+
   it('attaches and pipes channel bytes into the terminal; status becomes 已连接', async () => {
     const { onConnChange } = renderPane()
     await waitFor(() =>

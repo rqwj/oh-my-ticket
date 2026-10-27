@@ -368,11 +368,11 @@ impl ExecutionManager {
         if req.env_additions.keys().any(|k| {
             matches!(
                 k.as_str(),
-                "OMT_RUNTIME_DIR" | "OMT_HOME" | "PATH" | "OMT_EXEC_ID"
+                "OMT_RUNTIME_DIR" | "OMT_HOME" | "PATH" | "OMT_EXEC_ID" | "OMT_MASTER_EXEC"
             )
         }) {
             return Err(
-                "env_additions 含保留键（PATH/OMT_RUNTIME_DIR/OMT_HOME/OMT_EXEC_ID 由执行面注入）"
+                "env_additions 含保留键（PATH/OMT_RUNTIME_DIR/OMT_HOME/OMT_EXEC_ID/OMT_MASTER_EXEC 由执行面注入）"
                     .into(),
             );
         }
@@ -427,7 +427,10 @@ impl ExecutionManager {
             .env("PATH", harness::augmented_path())
             .env("OMT_RUNTIME_DIR", runtime_dir)
             // Q-12：被派发的 harness 及其子进程（含注入的 omt mcp 桥）凭它识别自己
-            .env("OMT_EXEC_ID", &req.exec_id);
+            .env("OMT_EXEC_ID", &req.exec_id)
+            // KTD6 纵深防御：launcher 侧已移除，harness 进程同样不得见到
+            // 上层 master 的身份标记（OMT_EXEC_ID 由本行显式覆盖）
+            .env_remove("OMT_MASTER_EXEC");
         for (k, v) in &req.env_additions {
             cmd.env(k, v);
         }
@@ -4266,6 +4269,7 @@ mod tests {
                 max_duration: Some(DEFAULT_MAX_DURATION),
                 mode: crate::spec::LaunchMode::Headless,
                 role: crate::agents::ExecRole::Worker,
+                master_dispatch: false,
             },
         )
         .expect_err("shim 拉起失败应使 launch 失败");
@@ -4336,6 +4340,7 @@ mod tests {
                 max_duration: Some(DEFAULT_MAX_DURATION),
                 mode: crate::spec::LaunchMode::Headless,
                 role: crate::agents::ExecRole::Worker,
+                master_dispatch: false,
             },
         )
         .expect_err("shim 退出且未标 Failed 应使 launch 同步失败");

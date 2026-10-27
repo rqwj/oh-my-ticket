@@ -52,6 +52,106 @@ fn sanitize_args_deep(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// KTD6：终端主 agent 的独立派发身份。shim 在 interactive+master 的 exec 里
+/// 注入 `OMT_MASTER_EXEC=<homeId>/<agentId>/<execId>`（代替 OMT_EXEC_ID），
+/// `omt mcp` 桥以 `--actor master:<execId>` 与之配对。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterIdentity {
+    pub home_id: String,
+    pub agent_id: String,
+    pub exec_id: String,
+}
+
+/// 本进程环境里的 master 标记（KTD6）。只报告存在性；是否可信由
+/// [`validate_master_identity`] 逐项校验。
+pub fn master_marker() -> Option<String> {
+    std::env::var("OMT_MASTER_EXEC")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// KTD6 服务端校验：标记必须在 agent 记录里坐实——
+/// 1. 形状 `<homeId>/<agentId>/<execId>`（三段非空、segment 校验防穿越）；
+/// 2. `actor`（mcp-config 注入的 `--actor`，形如 `master:<execId>` 或
+///    `exec:<execId>`）给出时必须与标记指向同一个 exec——worker 桥的
+///    `exec:*` actor 配 master 标记属于身份错配，拒绝；
+/// 3. 该 exec 记录为 interactive + master 角色；
+/// 4. shim 身份存活（`shim_alive` 严格判定——伪造或已死的标记一律不过）。
+///
+/// 校验失败按嵌套调用处理（KTD6），Err 载明原因供拒绝信息使用。
+pub fn validate_master_identity(
+    runtime_dir: &Path,
+    marker: &str,
+    actor: Option<&str>,
+) -> Result<MasterIdentity, String> {
+    let mut parts = marker.splitn(3, '/');
+    let identity = match (parts.next(), parts.next(), parts.next()) {
+        (Some(home), Some(agent), Some(exec))
+            if !home.is_empty() && !agent.is_empty() && !exec.is_empty() =>
+        {
+            MasterIdentity {
+                home_id: home.to_string(),
+                agent_id: agent.to_string(),
+                exec_id: exec.to_string(),
+            }
+        }
+        _ => return Err(format!("OMT_MASTER_EXEC 形状非法：{marker:?}")),
+    };
+    if let Some(err) = crate::agents::validate_home_id(&identity.home_id).err() {
+        return Err(format!("OMT_MASTER_EXEC 的 homeId 非法：{err}"));
+    }
+    if let Some(err) = crate::layout::validate_segment("agent id", &identity.agent_id).err() {
+        return Err(format!("OMT_MASTER_EXEC 的 agentId 非法：{err}"));
+    }
+    if let Some(err) = crate::layout::validate_segment("exec id", &identity.exec_id).err() {
+        return Err(format!("OMT_MASTER_EXEC 的 execId 非法：{err}"));
+    }
+    if let Some(actor) = actor {
+        if actor != format!("master:{}", identity.exec_id) {
+            return Err(format!(
+                "master 标记与 MCP actor 不一致（actor {actor:?} 不是本 exec 的 master 身份）"
+            ));
+        }
+    }
+    let agent = crate::agents::get_agent(runtime_dir, &identity.home_id, &identity.agent_id)
+        .map_err(|e| format!("读取 agent 记录失败：{e}"))?
+        .ok_or_else(|| {
+            format!(
+                "master 标记指向不存在的 agent（{}/{}/{}）",
+                identity.home_id, identity.agent_id, identity.exec_id
+            )
+        })?;
+    let exec = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == identity.exec_id)
+        .ok_or_else(|| {
+            format!(
+                "master 标记指向不存在的 exec（{}/{}/{}）",
+                identity.home_id, identity.agent_id, identity.exec_id
+            )
+        })?;
+    if exec.mode != crate::agents::ExecMode::Interactive {
+        return Err(format!(
+            "master 标记指向的 exec {} 不是交互式（headless exec 无派发身份）",
+            identity.exec_id
+        ));
+    }
+    if exec.role != crate::agents::ExecRole::Master {
+        return Err(format!(
+            "master 标记指向的 exec {} 角色不是 master（takeover/worker 受嵌套闸门约束）",
+            identity.exec_id
+        ));
+    }
+    if !crate::control::shim_alive(exec) {
+        return Err(format!(
+            "master 标记指向的 exec {} 的 shim 已不在运行（身份随会话结束失效）",
+            identity.exec_id
+        ));
+    }
+    Ok(identity)
+}
+
 /// 本地工具路径的 harness 投影：与桌面端设置页同源，但 env 只给键名、extraArgs
 /// 脱敏——工具输出会进入主控 agent 的上下文与 transcript（secrets 纪律）。
 pub fn harness_list(ctx: &Ctx) -> Result<Value, Problem> {
@@ -215,16 +315,30 @@ pub fn workspace_scope_denial(
     })
 }
 
-pub fn exec_start(ctx: &Ctx, origin: LaunchOrigin, args: &Value) -> Result<Value, Problem> {
+pub fn exec_start(
+    ctx: &Ctx,
+    origin: LaunchOrigin,
+    args: &Value,
+    master: Option<&MasterIdentity>,
+) -> Result<Value, Problem> {
     let harness = opt_str(args, "harness").ok_or_else(|| invalid("harness", "需要 harness"))?;
     let target = match (opt_str(args, "nodeId"), opt_str(args, "runId")) {
         (Some(node), None) => LaunchTarget::Node(node),
         (None, Some(run)) => LaunchTarget::Run(run),
         _ => return Err(invalid("nodeId", "nodeId 与 runId 必须且只能给一个")),
     };
-    // 先判 policy（不碰 daemon）：被拒的请求不留任何痕迹
+    // 先判 policy（不碰 daemon）：被拒的请求不留任何痕迹。KTD7：Mcp 来源且
+    // master 身份已校验时，授权读 desktop.json 的 terminalMasterDispatch，
+    // 不看 allowFromMcp；白名单照常生效。其余来源（含 master 进程里的 CLI
+    // 调用）走原有 check_launch。
     let policy = crate::policy::load(&ctx.runtime_dir)?;
-    crate::policy::check_launch(&policy, origin, harness).map_err(|d| d.into_problem())?;
+    if origin == LaunchOrigin::Mcp && master.is_some() {
+        let settings = crate::desktop_settings::load(&ctx.runtime_dir).settings;
+        crate::policy::check_launch_master(&settings, &policy, harness)
+            .map_err(|d| d.into_problem())?;
+    } else {
+        crate::policy::check_launch(&policy, origin, harness).map_err(|d| d.into_problem())?;
+    }
     // §49 maxDurationSec 校验：0 / <60 / 非整数（"600"、30.5、-1）一律
     // INVALID_INPUT——非整数此前被静默忽略改用 policy 上限；0/30 则会被
     // watchdog 首个 tick 以 MaxDuration 杀掉、run 无人认领。
@@ -274,6 +388,7 @@ pub fn exec_start(ctx: &Ctx, origin: LaunchOrigin, args: &Value) -> Result<Value
         max_duration: Some(crate::policy::effective_max_duration(&policy, requested)),
         mode: crate::spec::LaunchMode::Headless,
         role: crate::agents::ExecRole::Worker,
+        master_dispatch: master.is_some(),
     };
     let resume_session = match request.target_agent_id {
         Some(agent_id) => {
@@ -400,6 +515,184 @@ mod tests {
         }
     }
 
+    /// KTD6 测试脚手架：注册一个 exec 并把 shim 身份指到指定 pid（缺省 =
+    /// 测试进程自己——存活）。返回 agentId。
+    fn seed_master_exec(
+        rt: &Path,
+        home: &str,
+        exec_id: &str,
+        mode: crate::agents::ExecMode,
+        role: crate::agents::ExecRole,
+        shim_pid: u32,
+    ) -> String {
+        let agent = register_agent(
+            rt,
+            home,
+            "claude",
+            NewExec {
+                exec_id: exec_id.into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: Some(LaunchOrigin::Desktop),
+                parent_agent_id: None,
+                mode,
+                role,
+            },
+        )
+        .expect("register agent");
+        let start_id = crate::executor::process_start_identity(shim_pid).ok();
+        crate::agents::update_exec(rt, home, &agent.id, exec_id, |e| {
+            e.shim_pid = Some(shim_pid);
+            e.shim_start_id = start_id;
+        })
+        .expect("record shim identity");
+        agent.id
+    }
+
+    /// KTD6：master 标记的服务端校验内核——合法放行；形状非法、actor 错配、
+    /// headless/takeover 冒充、shim 已死、记录缺失都拒绝。
+    #[test]
+    fn validate_master_identity_kernel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let me = std::process::id();
+        let agent_id = seed_master_exec(
+            rt,
+            "h_m",
+            "exec-live",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Master,
+            me,
+        );
+        let marker = format!("h_m/{agent_id}/exec-live");
+
+        // 合法：actor 同指（含 None 的 CLI 直调形态）
+        let ok = validate_master_identity(rt, &marker, Some("master:exec-live")).unwrap();
+        assert_eq!(ok.home_id, "h_m");
+        assert_eq!(ok.agent_id, agent_id);
+        assert_eq!(ok.exec_id, "exec-live");
+        assert!(validate_master_identity(rt, &marker, None).is_ok());
+
+        // actor 错配：另一个 exec 的 master actor、worker 桥的 exec: actor
+        assert!(validate_master_identity(rt, &marker, Some("master:exec-other")).is_err());
+        assert!(validate_master_identity(rt, &marker, Some("exec:exec-live")).is_err());
+
+        // 形状非法 / 路径穿越
+        for bad in [
+            "",
+            "only-two",
+            "h_m/agent",
+            "h_m/../agent/exec-live",
+            "h_m/a//x",
+        ] {
+            assert!(validate_master_identity(rt, bad, None).is_err(), "{bad:?}");
+        }
+
+        // 记录缺失
+        assert!(validate_master_identity(rt, "h_m/agent-none/exec-none", None).is_err());
+
+        // headless exec 冒充 master
+        let head_id = seed_master_exec(
+            rt,
+            "h_m",
+            "exec-head",
+            crate::agents::ExecMode::Headless,
+            crate::agents::ExecRole::Master,
+            me,
+        );
+        assert!(validate_master_identity(rt, &format!("h_m/{head_id}/exec-head"), None).is_err());
+
+        // takeover 角色冒充（interactive 但角色不是 master）
+        let take_id = seed_master_exec(
+            rt,
+            "h_m",
+            "exec-take",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Takeover,
+            me,
+        );
+        assert!(validate_master_identity(rt, &format!("h_m/{take_id}/exec-take"), None).is_err());
+
+        // shim 已死（不存在的 pid + 任意起始身份）
+        let dead_id = seed_master_exec(
+            rt,
+            "h_m",
+            "exec-dead",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Master,
+            999_999,
+        );
+        assert!(
+            validate_master_identity(rt, &format!("h_m/{dead_id}/exec-dead"), None).is_err(),
+            "已死的 master 标记必须按嵌套处理"
+        );
+    }
+
+    /// KTD7：master 派发的授权开关——terminalMasterDispatch 关闭时拒绝并指
+    /// 向设置；开启时白名单照常生效。
+    #[test]
+    fn exec_start_master_uses_terminal_master_dispatch_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::layout::exec_dir(tmp.path())).unwrap();
+        // allowFromMcp 关闭：普通 MCP 调用被拒（既有语义），master 调用只看
+        // terminalMasterDispatch
+        std::fs::write(
+            crate::layout::policy_file(tmp.path()),
+            r#"{"allowFromCli": false, "allowFromMcp": false, "harnesses": ["pi"]}"#,
+        )
+        .unwrap();
+        let identity = MasterIdentity {
+            home_id: "h_t".into(),
+            agent_id: "agent-1".into(),
+            exec_id: "exec-live".into(),
+        };
+        let args = serde_json::json!({"homeId": "h_t", "harness": "pi", "nodeId": "T-1"});
+        // 默认（开关关闭）：POLICY_DENIED / terminalMasterDispatch
+        let err =
+            exec_start(&ctx(tmp.path()), LaunchOrigin::Mcp, &args, Some(&identity)).unwrap_err();
+        assert_eq!(err.code, "POLICY_DENIED", "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["field"],
+            "terminalMasterDispatch",
+            "{err:?}"
+        );
+        assert!(
+            err.message.contains("派发策略"),
+            "拒绝信息指向设置入口：{err:?}"
+        );
+        // 同参数下普通 MCP（无 master 身份）仍走 allowFromMcp
+        let err = exec_start(&ctx(tmp.path()), LaunchOrigin::Mcp, &args, None).unwrap_err();
+        assert_eq!(err.details.as_ref().unwrap()["field"], "allowFromMcp");
+
+        // 开启后：白名单不含 omp → 拒绝并点名
+        std::fs::create_dir_all(crate::layout::exec_dir(tmp.path())).unwrap();
+        crate::desktop_settings::save(
+            tmp.path(),
+            &crate::desktop_settings::DesktopSettings {
+                terminal_master_dispatch: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = exec_start(
+            &ctx(tmp.path()),
+            LaunchOrigin::Mcp,
+            &serde_json::json!({"homeId": "h_t", "harness": "omp", "nodeId": "T-1"}),
+            Some(&identity),
+        )
+        .unwrap_err();
+        assert_eq!(err.details.as_ref().unwrap()["field"], "harnesses");
+        assert!(err.message.contains("白名单"), "{}", err.message);
+
+        // master 身份 + CLI 来源：照旧走 allowFromCli（master 开关只改 Mcp 分支）
+        let err =
+            exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args, Some(&identity)).unwrap_err();
+        assert_eq!(err.details.as_ref().unwrap()["field"], "allowFromCli");
+    }
+
     fn seed_exec(rt: &Path, exec_id: &str, lines: &[&str]) -> String {
         let agent = register_agent(
             rt,
@@ -510,6 +803,7 @@ mod tests {
             &serde_json::json!({
                 "homeId": "h_t", "harness": "pi", "nodeId": "T-1"
             }),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "POLICY_DENIED");
@@ -617,7 +911,7 @@ mod tests {
             serde_json::json!({"homeId": "h_t", "nodeId": "a"}),
         ] {
             assert_eq!(
-                exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args)
+                exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args, None)
                     .unwrap_err()
                     .code,
                 "INVALID_INPUT",
@@ -643,7 +937,7 @@ mod tests {
                 "homeId": "h_t", "harness": "pi", "nodeId": "T-1",
                 "maxDurationSec": bad,
             });
-            let err = exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args).unwrap_err();
+            let err = exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args, None).unwrap_err();
             assert_eq!(err.code, "INVALID_INPUT", "{bad}: {err:?}");
             assert_eq!(
                 err.details.as_ref().unwrap()["field"],
@@ -683,6 +977,7 @@ mod tests {
                 "harness": "pi",
                 "nodeId": "T-1",
             }),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "INVALID_INPUT", "{err:?}");

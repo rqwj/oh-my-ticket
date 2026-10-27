@@ -43,6 +43,10 @@ pub struct LaunchRequest<'a> {
     pub mode: crate::spec::LaunchMode,
     /// KTD4：角色（默认 worker）。
     pub role: crate::agents::ExecRole,
+    /// KTD7：Mcp 来源且调用方是**已校验**的终端主 agent 身份（local::exec_start
+    /// 完成 KTD6 校验后置 true）——launch 闸门的授权读 desktop.json 的
+    /// terminalMasterDispatch 而非 allowFromMcp。
+    pub master_dispatch: bool,
 }
 
 enum Ready {
@@ -99,9 +103,18 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     }
     let runtime_dir = req.runtime_dir;
     let home_id = req.home_id;
-    // Q-4：policy 只约束 CLI/MCP；先于任何 daemon 调用判定（被拒不留痕）
+    // Q-4：policy 只约束 CLI/MCP；先于任何 daemon 调用判定（被拒不留痕）。
+    // KTD7：master 身份的 Mcp 派发读 terminalMasterDispatch（调用方已完成
+    // KTD6 的身份校验）；其余照旧。
     let policy = match req.origin {
         crate::policy::LaunchOrigin::Desktop => None,
+        _ if req.origin == crate::policy::LaunchOrigin::Mcp && req.master_dispatch => {
+            let policy = crate::policy::load(runtime_dir).map_err(policy_err)?;
+            let settings = crate::desktop_settings::load(runtime_dir).settings;
+            crate::policy::check_launch_master(&settings, &policy, req.harness)
+                .map_err(denial_err)?;
+            Some(policy)
+        }
         _ => {
             let policy = crate::policy::load(runtime_dir).map_err(policy_err)?;
             crate::policy::check_launch(&policy, req.origin, req.harness).map_err(denial_err)?;
@@ -345,6 +358,7 @@ pub fn resume_terminal(
                 rows: rows.max(1),
             },
             role: crate::agents::ExecRole::Master,
+            master_dispatch: false,
         },
     )
 }
@@ -483,6 +497,11 @@ pub fn spawn_shim(
         .arg(runtime_dir)
         .args(["exec-shim", home_id, agent_id, exec_id])
         .env("OMT_RUNTIME_DIR", runtime_dir)
+        // KTD6：身份标记不随 shim 下传——master 派出的子 agent 不得继承
+        // OMT_MASTER_EXEC（launcher 可能跑在 master 的 mcp 进程里）；shim 的
+        // 目标 exec 一律经 argv 传递，环境里的旧标记只会污染其 harness。
+        .env_remove("OMT_MASTER_EXEC")
+        .env_remove("OMT_EXEC_ID")
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_err);
@@ -722,6 +741,7 @@ mod policy_gate_tests {
             max_duration: Some(crate::executor::DEFAULT_MAX_DURATION),
             mode: crate::spec::LaunchMode::Headless,
             role: crate::agents::ExecRole::Worker,
+            master_dispatch: false,
         }
     }
 

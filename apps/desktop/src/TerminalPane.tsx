@@ -20,6 +20,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Channel } from '@tauri-apps/api/core'
 import {
+  desktopSettingsGet,
   terminalAck,
   terminalAttach,
   terminalDetach,
@@ -43,6 +44,11 @@ export interface TerminalPaneProps {
   exitInfo?: { code: number | null; killReason: string | null } | null
   /** R26：没有审批层的 harness（pi）——打开时的一次性提示 */
   approvalHint?: boolean
+  /** KTD4：本次 exec 的角色——master 才展示 R21 的派发授权提示（takeover
+   * 受嵌套闸门约束，不适用）；缺省按 master 处理（U13 之前只有 master） */
+  role?: 'worker' | 'master' | 'takeover'
+  /** R21/AE3：跳到全局设置（派发策略）的入口；未提供则不显示提示 */
+  onOpenPolicySettings?: () => void
   onConnChange: (execId: string, conn: TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
   /** 已结束/无法恢复时的「恢复会话」（U10 接真正的恢复流程） */
   onResumeSession?: (execId: string) => void
@@ -58,6 +64,8 @@ export function TerminalPane({
   conn,
   exitInfo,
   approvalHint,
+  role,
+  onOpenPolicySettings,
   onConnChange,
   onResumeSession,
 }: TerminalPaneProps) {
@@ -77,6 +85,12 @@ export function TerminalPane({
   const [status, setStatus] = useState<TerminalConn>(conn)
   const [exit, setExit] = useState(exitInfo ?? null)
   const [hintShown, setHintShown] = useState(approvalHint ?? false)
+  /** R21/AE3：终端主 agent 的派发授权未开启——提示并指向派发策略设置。
+   * 设置失败/未知不显示（提示是非阻塞的）；开启后不需要重启终端，
+   * 下一次派发即生效，所以提示只在授权关闭期间常驻（可关掉）。 */
+  const [dispatchOff, setDispatchOff] = useState(false)
+  const [dispatchHintShown, setDispatchHintShown] = useState(true)
+  const isMaster = (role ?? 'master') === 'master'
   /** R31：距时长上限的预警（宿主端 CapWarning 帧） */
   const [capNotice, setCapNotice] = useState<number | null>(null)
   /** F-TERM-39：attach 尝试计数——effect 依赖它，「接管」/重试真的重连 */
@@ -96,6 +110,18 @@ export function TerminalPane({
   useEffect(() => {
     setExit(exitInfo ?? null)
   }, [exitInfo])
+
+  // R21：主 agent 面板常驻提示（授权关闭期间）——每次挂载重读，开关后
+  // 重新选中该 agent 即可见新状态
+  useEffect(() => {
+    if (!isMaster || !onOpenPolicySettings) return
+    let cancelled = false
+    void desktopSettingsGet()
+      .then(view => { if (!cancelled) setDispatchOff(!view.settings.terminalMasterDispatch) })
+      .catch(() => {/* 读取失败不阻塞终端 */}
+      )
+    return () => { cancelled = true }
+  }, [isMaster, onOpenPolicySettings])
 
   const ended = status === 'exited' || status === 'failed' || status === 'unrecoverable'
 
@@ -402,6 +428,13 @@ export function TerminalPane({
         <p className="info-banner terminal-approval-hint">
           {harness} 没有审批层：终端内的操作不经确认直接执行。
           <button className="chip" onClick={() => setHintShown(false)}>知道了</button>
+        </p>
+      )}
+      {dispatchOff && dispatchHintShown && onOpenPolicySettings && (
+        <p className="info-banner terminal-dispatch-hint" role="status">
+          终端主 agent 的派发授权未开启——派发 ticket 会被拒绝。可在 设置 → 派发策略 中开启「允许内嵌终端主 agent 派发」；开启后无需重启终端。
+          <button className="chip" onClick={onOpenPolicySettings}>打开派发策略</button>
+          <button className="chip" onClick={() => setDispatchHintShown(false)}>知道了</button>
         </p>
       )}
       {/* R28：已结束的会话保留最后一屏只读输出——容器不销毁，仅遮罩提示 */}

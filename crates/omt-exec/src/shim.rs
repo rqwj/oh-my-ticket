@@ -552,8 +552,17 @@ fn run_interactive(
     }
     env.extend(plan.interactive_env.clone());
     env.insert("OMT_RUNTIME_DIR".into(), runtime_dir.display().to_string());
-    // Q-12：交互式 exec 同样带嵌套标记（master 的独立身份在 U11 落地）
-    env.insert("OMT_EXEC_ID".into(), exec_id.to_string());
+    // KTD6：master 用独立身份 OMT_MASTER_EXEC=<homeId>/<agentId>/<execId>
+    // （不设 OMT_EXEC_ID——其 omt mcp 桥凭校验过的 master 身份暴露本地工具
+    // 并派发）；takeover 照常带 Q-12 的嵌套标记，闸门照拦。
+    if spec.role == crate::agents::ExecRole::Master {
+        env.insert(
+            "OMT_MASTER_EXEC".into(),
+            format!("{home_id}/{agent_id}/{exec_id}"),
+        );
+    } else {
+        env.insert("OMT_EXEC_ID".into(), exec_id.to_string());
+    }
     if let Some((key, value)) = mcp.env_entry() {
         env.insert(key, value);
     }
