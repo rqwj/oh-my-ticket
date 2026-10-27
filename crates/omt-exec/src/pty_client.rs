@@ -732,7 +732,6 @@ mod tests {
                     None,
                     &|spawned| *thread_pid.lock().unwrap() = Some(spawned),
                 );
-                if let Err(e) = &result { eprintln!("DIAG run_host err: {e}"); }
                 *thread_outcome.lock().unwrap() = result.ok();
             });
             Self {

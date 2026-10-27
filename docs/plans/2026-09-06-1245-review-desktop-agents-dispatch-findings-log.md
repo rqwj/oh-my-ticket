@@ -151,6 +151,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-101 | P3 | testing-gap | exec/U5·桌面/U8 | `pty_client.rs:188-201,1225-1382`；`terminal.rs:507-509,578-598` | 第六轮测试缺口（代码均成立，只是守护不全）：(1) `ack()` 的 CAS 改回「load 后 store」（F-TERM-99 的同类形态）守护测试全过——测试里的「迟到 ack」是相位已回 Normal 后新发的 `ack(0)`，不是停在 load 与 store 之间的线程；评审探针确认该回退会多出一轮无谓的重对齐（不卡死，因为迟到写入带着自己的快照请求）。建议用测试专用钩子做强制交错用例，断言快照请求数不变、相位保持 Normal。(2) `attach_via_kernel` 改成直接插入、绕过 `register_attached`，10 次只抓到 6 次——确定序小节 2c 直调 `register_attached`、不经内核；建议 2c 改走 `attach_via_kernel`。(3) 内核不做 Hello→HelloWithGeneration 改写，10/10 存活——测试 sink 是空函数；建议 sink 断言收到带匹配代号的 HelloWithGeneration。(4) ForwardQueue 溢出分支删掉 0 测试失败：`FORWARD_QUEUE_LIMIT == ACK_WATERMARK == 1 MiB`，排队字节恒 ≤ 在途，水位判断总先触发，该分支实际不可达（F-TERM-94 已提及）；`forward_overflow_drops_backlog_and_requests_a_snapshot` 实际测的是水位路径，名不副实。(5) `terminal.rs:507-509` 注释仍说「连接先串行建立、macOS 并发 accept 偶发 EINVAL」，现在线程是并发 attach（评审 50+700 次 0 失败），注释过时 | fixed(§88 补齐 (1)(2)；§87 复核：(3)(4)(5) 关闭——不改写 10/10 被咬、死分支已删、注释已更新（测试名其实没改）；(1) 只关一半、(2) 未做，见 F-TERM-102) | — |
 | F-TERM-102 | P3 | testing-gap | exec/U5·桌面/U8·U6 | `pty_client.rs:194-211,1393-1510`；`terminal.rs:141-150,354-375,377,652-702,743-760` | 第七轮测试缺口与 §86 声明不符处（代码都成立）：(1) 「两种非 CAS 形态都被咬」只对一半：钩子放在任何相位读取之前，所以挂起发生在 load 之前；最现实的回退——钩子不动、CAS 换成 `if load()==Overflow { store(Resync); 请求快照 }`——0/8 存活，只有把 load 挪到钩子前（A2）和无条件写入（A3）被咬。CAS 输家照样请求快照（A4）0/3 存活：新测试 `ack_stalled_between_check_and_cas_is_a_noop` 从不读 `snapshot_requests`；该测试里假宿主的快照应答循环、`script_tx/script_rx` 都是死代码，还留着约 20 行推演草稿式注释（「不可：同一 socket……**最终方案**」）。(2) 「2c 全走真内核」不符：替换关闭旧客户端那一段仍是 `pty_client::attach` + 直调 `register_attached`，只有后加的 Hello 捕获（c、d）走内核，且不断言 c 被 d 替换后关闭；内核绕过 `register_attached` 直接插入 4/10 被咬（只靠第 1 节的竞态）。(3) Hello 改写用新发的号而不是本次分配的号 0/10 存活：只断言捕获值存在、互异、递增，没和 `AttachStatus::Attached{generation}` 比对，「捕获值即内核发号」的注释没有落成断言。(4) F-TERM-50 调用点无守护：`terminal_open` 改回用前端 `_home_path`、删掉 scope denial 检查都 0/1 存活，单测只测纯函数。(5) 文档：`forward_overflow` 测试并未改名（只改了注释）；`terminal.rs:377` 遗留孤立的 `/// F-TERM-99：ack 的内芯`，并进了 `client_of_generation` 的 rustdoc；提交说明说拒绝「非 `.omt` 的 OMT_HOME」，实际只拒绝 kind=global 与「工作区根即 $HOME」，kind=workspace 且无 `.omt` 后缀的 home 照常放行（local.rs 现有测试即如此断言） | fixed(§88：挂起点移进相位原子 + marker 计数快照请求，A1/A3/A4 各 3/3 被咬；2c 全走内核并断言旧客户端关闭、捕获代号等于分配代号，K2/K3/K3b/K4 各 10/10；open/resume 共用解析+denial 纯内核、命令删掉前端路径参数，删 denial 2/2 被咬；测试改名、孤立注释删除) | — |
 | F-TERM-103 | P3 | residual-risk | 桌面/U10·KTD19 | `terminal.rs:472` `terminal_resume` | `terminal_resume` 从握手 homes 解析路径后丢掉 kind（`let (_kind, home_path)`），不做 `workspace_scope_denial`。8f7b8ea 之前 `terminal_open` 后端不把关、`AgentsPanel` 的 `terminalCapable` 在首次轮询返回前默认 true，所以全局 home 里可能已有交互式 exec；home 归属变化（如 OMT_HOME 改指）后同理——这些会话仍能经恢复以 `$HOME` 为 cwd 重启。修法：resume 同样调用 denial 并拒绝 | fixed(§88：resume 走同一 `terminal_home_path` 内核，scope 外的旧会话恢复被拒) | — |
+| F-TERM-104 | P3 | testing-gap | exec/U5 | `pty_client.rs:724-735`（测试 `HostGuard`）；`pty_host.rs:590-700` | `pty_client` 单元测试偶发失败：用真宿主的三个用例（`client_roundtrips_input_through_the_host`、`second_attach_takes_over_and_the_first_winds_down`、`never_acking_sink_stays_bounded_with_one_nonempty_snapshot`）在同一次运行里一起 `attach: Stale`。§88 连跑 30 次失败 1 次、再跑 40 次失败 1 次；§87 评审在 8f7b8ea 上跑变异时也见过（并发负载下），所以不是 §88 引入的。失败那次整轮只用了 3.65 s，不是 5 s 的 Hello 超时，而是连接被拒或连上后没收到 Hello 就 EOF——更像宿主启动失败（openpty / spawn 在并行负载下出错，`run_host` 返回 Err、listener 随之关闭）。`HostGuard` 用 `result.ok()` 把错误吞了，看不到原因；临时加打印后连跑 80 次未复现。修法：`HostGuard` 把 `run_host` 的 Err 记下来，attach 失败时一并打印，下次复现即可定位 | open | — |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -2944,3 +2945,32 @@ F-TERM-103 是一行修复（resume 同样调用 denial），建议合并前顺�
 **F-TERM-103**：`terminal_resume` 走同一 `terminal_home_path` 内核——scope 外（全局 home、根即 `$HOME`、未知 kind）的旧会话在恢复时同样被拒；单测覆盖 open/resume 共用内核的放行与三种拒绝形态。
 
 **仍 open**（留阶段 C）：F-TERM-92/94/97 及 §73 遗留 P2/P3 测试缺口与 advisory。修复完成后按 §85/§87 建议进入阶段 B 手工验收。
+
+### §88. §87 遗留项修复（2026-10-27，主控直接修）
+
+按用户要求，主控直接修 §87 的 F-TERM-102、F-TERM-103，并补齐 F-TERM-101 的 (1)(2)。
+
+**改动**：
+- **F-TERM-102(1)**：去掉 `ack_with_hook` 这个公开测试缝，改为在相位原子内部设挂起点（只在 `cfg(test)` 下存在，按线程生效）：`load` 读到值之后、`cas` 交换之前，先跑本线程设置的钩子。新的 `ack_stalled_between_check_and_cas_is_a_noop` 把钩子设为「跑完整个快照往返（Overflow→Resync→Normal）」，再断言 ack 后相位仍是 Normal。快照请求数用假宿主计：测试写一个 `marker` 输入帧，宿主按流顺序回报此前收到的 SnapshotRequest 数，所以计数是确定的。死代码和推演草稿注释已删。
+- **F-TERM-102(2)(3)**：第 2c 节改为两次真 `attach_via_kernel`（c 先、d 后），断言 c 被关闭、d 存活、表中是 d 的代号；Hello 捕获的代号必须等于 `AttachStatus::Attached{generation}`。`attach_via_kernel_and_capture` 改为同时返回分配的代号；裸连接 `attach_one` 只留给第 3、4 节的仲裁规则用例。
+- **F-TERM-102(4) + F-TERM-103**：新增纯内核 `terminal_home_path(homes, home_id, user_home)`，按 homeId 解析并做 `workspace_scope_denial`。`terminal_open` 与 `terminal_resume` 都经 `resolve_home_for_terminal` 调用它，所以 resume 也会拒绝 scope 外的 home（修复前开在全局 home 的旧会话不能再恢复）。`terminal_open` 删掉了前端路径参数，前端 `terminalOpen` 也不再传 `homePath`，命令里已没有可误用的路径。单测覆盖：工作区 home 放行、未知 homeId 报错、kind=global、工作区根即 `$HOME`、未知 kind 都被拒。
+- **F-TERM-102(5)**：`forward_overflow_drops_backlog_and_requests_a_snapshot` 改名为 `sink_stall_flood_trips_watermark_and_resyncs`；删掉 `terminal.rs` 里孤立的 `/// F-TERM-99：ack 的内芯`。
+
+**回退变异自测**（每个变异单独打上、跑完还原）：
+
+| 变异 | 被咬 |
+|---|---|
+| A1 钩子不动、CAS 换成「load 后 store」 | 3/3 |
+| A3 无条件写入 Resync | 3/3 |
+| A4 CAS 失败照样请求快照 | 3/3 |
+| K2 内核绕过 `register_attached` 直接插入 | 10/10 |
+| K3 内核不做 Hello 改写 | 10/10 |
+| K3b 改写成新发的号 | 10/10 |
+| K4 替换时不关闭旧客户端 | 10/10 |
+| H2 删掉 scope denial | 2/2 |
+
+`terminal_open` 改回用前端路径（H1）已无法构造：参数已删除。
+
+**验证**（`OMT_RUNTIME_DIR`、`OMT_HOME` 均为新建空目录，跑完 runtime 目录为空）：fmt、clippy 通过；`cargo test --workspace --no-fail-fast` 607/0；KD-E9 0 命中；根 typecheck + vitest 447/447；桌面 vitest 347/347；桌面 build 通过。桌面 crate `terminal` 测试连跑 30 次 0 失败，e2e 交互测试连跑 15 次 0 失败。`pty_client` 连跑 30 次失败 1 次、再跑 40 次失败 1 次，两次都是三个真宿主老用例一起 `attach: Stale`；新测试与本轮改动的用例从未失败。这是既有偶发问题，记为 F-TERM-104（P3）。
+
+**结论**：F-TERM-101、102、103 关闭。阶段 B 的代码 review 收尾，剩余 open 项都是 P2/P3 测试缺口与 advisory，没有合并阻塞项。下一步：手工验收（见 §85 建议清单），然后开 PR。阶段 C、D 由其他 agent 开发，本会话只负责逐轮验证。
