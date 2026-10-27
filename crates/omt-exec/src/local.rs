@@ -468,10 +468,34 @@ pub fn exec_start(
     };
     let resume_session = match request.target_agent_id {
         Some(agent_id) => {
-            crate::agents::get_agent(&ctx.runtime_dir, &home_id, agent_id)
+            let agent = crate::agents::get_agent(&ctx.runtime_dir, &home_id, agent_id)
                 .map_err(io)?
-                .ok_or_else(|| not_found(format!("agent {agent_id} 不存在")))?
-                .last_session_id
+                .ok_or_else(|| not_found(format!("agent {agent_id} 不存在")))?;
+            // R22：接管期间该 agent 视为忙碌——任何以它为目标的派发（包括
+            // 这里的 MCP 续跑）都被拒绝，直到接管终端退出且用户完成状态裁决
+            if matches!(
+                agent.status,
+                crate::agents::AgentRecordStatus::Starting
+                    | crate::agents::AgentRecordStatus::Running
+            ) {
+                return Err(Problem::with_details(
+                    "POLICY_DENIED",
+                    format!("agent {agent_id} 正在运行或正被接管，续跑被拒绝"),
+                    |d| {
+                        d.insert("field".into(), "agentBusy".into());
+                    },
+                ));
+            }
+            if agent.execs.iter().any(|e| e.pending_status_decision) {
+                return Err(Problem::with_details(
+                    "POLICY_DENIED",
+                    format!("agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态后再续跑"),
+                    |d| {
+                        d.insert("field".into(), "agentBusy".into());
+                    },
+                ));
+            }
+            agent.last_session_id
         }
         None => None,
     };

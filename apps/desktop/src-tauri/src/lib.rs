@@ -402,6 +402,8 @@ pub fn run() {
             terminal::terminal_resize,
             terminal::terminal_detach,
             terminal::terminal_resume,
+            terminal::terminal_takeover,
+            terminal::takeover_decision_clear,
             terminal::terminal_ack,
             terminal::terminal_screen,
         ])

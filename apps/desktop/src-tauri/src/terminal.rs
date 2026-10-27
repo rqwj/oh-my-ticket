@@ -498,6 +498,64 @@ pub async fn terminal_resume(
         .await
 }
 
+/// U13 / R22：接管已停止的子 agent——以 interactive/takeover 在同一 agent
+/// 上追加 exec（续接 last_session_id，cwd 是子 agent 自己的工作区，由
+/// homeId 服务端解析——跨工作区的子 agent 也以它所属的 home 为准）。
+#[tauri::command(async)]
+pub async fn terminal_takeover(
+    shared: State<'_, SharedSession>,
+    home_id: String,
+    agent_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<omt_exec::executor::ExecStartOutcome, String> {
+    let shared = shared.inner().clone();
+    shared
+        .in_blocking_scope(move |scope| {
+            let runtime_dir = daemon::runtime_dir();
+            // F-TERM-50 同款：cwd 的 home 路径只在服务端解析 + scope 判定
+            let home_path = resolve_home_for_terminal(scope, &home_id)?;
+            let omt_bin = daemon::omt_sidecar_path()?;
+            // F-TERM-47 同款：接管沿用 desktop.json 的交互式上限
+            let loaded = omt_exec::desktop_settings::load(&runtime_dir);
+            if let Some(warning) = &loaded.warning {
+                eprintln!("desktop.json 读取警告：{warning}");
+            }
+            omt_exec::launch::takeover_agent(
+                &scope.rpc(),
+                &runtime_dir,
+                &omt_bin,
+                &home_id,
+                Path::new(&home_path),
+                &agent_id,
+                cols,
+                rows,
+                omt_exec::desktop_settings::interactive_max_duration(&loaded.settings),
+            )
+        })
+        .await
+}
+
+/// U13 / KTD18：接管 exec 的状态裁决完成（或节点已删除）——清除待裁决
+/// 标记。exec 身份按 execId 跨 home 定位（服务端权威，不信任前端传参）。
+#[tauri::command(async)]
+pub async fn takeover_decision_clear(exec_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime_dir = crate::daemon::runtime_dir();
+        let loc = omt_exec::control::find_exec(&runtime_dir, &exec_id)?
+            .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+        omt_exec::agents::clear_pending_status_decision(
+            &runtime_dir,
+            &loc.home_id,
+            &loc.agent.id,
+            &exec_id,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("takeover decision clear task failed: {err}"))?
+}
+
 /// 主动断开（面板销毁 / 切走时不保留连接；会话继续由 detached shim 持有）。
 /// 带代仲裁：旧面板迟到的 detach 不会关掉新连接（F-TERM-31）。
 #[tauri::command(async)]

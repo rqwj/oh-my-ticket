@@ -57,6 +57,7 @@ import {
   execTranscriptTail,
   terminalOpen,
   terminalResume,
+  terminalTakeover,
   agentsDelete,
   omtCall,
   subscribeEvents,
@@ -961,6 +962,38 @@ export function useTreeStore() {
             selectedAgentId: outcome.agentId,
           }
         })
+        scheduleAgentsRepull()
+        return true
+      } catch (error) {
+        applyError(error)
+        return false
+      }
+    },
+    [applyError, scheduleAgentsRepull],
+  )
+
+  /** U13/R22：接管已停止的子 agent——terminal_takeover 在服务端校验（忙碌 /
+   * 孤儿 / 待裁决 / 无会话都会被拒）并以 interactive/takeover 追加 exec；
+   * 成功后登记终端会话、选中该 agent（面板自动从 transcript 切到终端）。 */
+  const openTakeover = useCallback(
+    async (agent: AgentRecord): Promise<boolean> => {
+      const home = activeHomeRef.current
+      if (!home) return false
+      try {
+        const outcome = await terminalTakeover({
+          homeId: home.homeId,
+          agentId: agent.id,
+          cols: 80,
+          rows: 24,
+        })
+        setState(s => ({
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [outcome.execId]: { execId: outcome.execId, agentId: outcome.agentId, conn: 'starting' },
+          },
+          selectedAgentId: outcome.agentId,
+        }))
         scheduleAgentsRepull()
         return true
       } catch (error) {
@@ -2097,6 +2130,7 @@ export function useTreeStore() {
     setTerminalConn,
     reconnectTerminalSessions,
     resumeTerminalSession,
+    openTakeover,
     fetchRun,
     updateNode: async (id: string, patch: Record<string, unknown>, revision?: number) => {
       const home = activeHomeRef.current

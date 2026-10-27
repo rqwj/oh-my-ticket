@@ -35,9 +35,14 @@ fn run_cli(ctx: &TestCtx, args: &[&str], envs: &[(&str, &str)]) -> std::process:
 
 /// 假 pi（Manual binary）：1s 退出，不发多余输出。
 fn install_fake_pi(ctx: &TestCtx) {
+    install_fake_pi_with_body(ctx, "sleep 1\nexit 0");
+}
+
+/// 假 pi 的带 body 变体（U13：接管链路需要先归档一个会话 ID）。
+fn install_fake_pi_with_body(ctx: &TestCtx, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     let path = ctx.dir.path().join("fake-pi");
-    std::fs::write(&path, "#!/bin/sh\nsleep 1\nexit 0\n").unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     omt_harness::harness::upsert_config(
         &ctx.runtime_dir,
@@ -491,4 +496,254 @@ fn overflow_known_home_id(ctx: &TestCtx, path: &str) -> String {
         .and_then(|entry| entry["lastHomeId"].as_str())
         .expect("overflow home 在 known-homes 里")
         .to_string()
+}
+
+// ── U13（R22/R23/KTD18）：接管已停止的子 agent ─────────────────────────────
+
+/// 等待某 agent 的最新 exec 进入终态（daemon 侧记录由 shim 收口落盘）。
+fn wait_agent_settled(ctx: &TestCtx, home: &str, agent_id: &str) -> omt_exec::agents::AgentRecord {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let agent = omt_exec::agents::get_agent(&ctx.runtime_dir, home, agent_id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("agent {agent_id} 不存在"));
+        if matches!(
+            agent.status,
+            omt_exec::agents::AgentRecordStatus::Exited
+                | omt_exec::agents::AgentRecordStatus::Failed
+                | omt_exec::agents::AgentRecordStatus::Killed
+        ) {
+            return agent;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent {agent_id} 未在 30s 内进入终态（status={:?}）",
+            agent.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// U13/R22：接管守卫——运行中 / 无会话引用的 agent 不能进入会话（服务端
+/// 硬校验，前端置灰只是提示面）。takeover_agent 在 start 之前拒绝，不发
+/// 任何 daemon RPC。
+#[test]
+fn takeover_guards_reject_busy_and_sessionless_agents() {
+    let ctx = TestCtx::spawn_named("takeover-guards");
+    let home = "h_tk";
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    // 忙碌（register 后仍是 Starting）
+    let busy = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        home,
+        "pi",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-tk-busy".into(),
+            node_id: Some("T-1".into()),
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        },
+    )
+    .unwrap();
+    let err = omt_exec::launch::takeover_agent(
+        &dummy,
+        &ctx.runtime_dir,
+        std::path::Path::new("/bin/true"),
+        home,
+        std::path::Path::new("/tmp/ws/.omt"),
+        &busy.id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("正在运行"), "{err}");
+
+    // 空闲但没有会话引用
+    omt_exec::agents::update_agent_status(
+        &ctx.runtime_dir,
+        home,
+        &busy.id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        omt_exec::agents::AgentAttachment::None,
+    )
+    .unwrap();
+    let err = omt_exec::launch::takeover_agent(
+        &dummy,
+        &ctx.runtime_dir,
+        std::path::Path::new("/bin/true"),
+        home,
+        std::path::Path::new("/tmp/ws/.omt"),
+        &busy.id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("没有可续接"), "{err}");
+}
+
+/// U13/R22/R23：接管全链路——headless 子 agent 归档会话后 takeover_agent
+/// 追加 interactive/takeover exec（续接参数、无无人值守参数、cwd 是子
+/// agent 的工作区），shim 终态落 pendingStatusDecision；裁决前以该 agent
+/// 为目标的续跑被拒；清除后可续跑。
+#[test]
+fn takeover_appends_interactive_exec_and_marks_pending_decision() {
+    let ctx = TestCtx::spawn_named("takeover-full");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(
+        &ctx,
+        r#"echo '{"type":"session","id":"s-tk-1"}'; sleep 1; exit 0"#,
+    );
+    let home = served_home_id(&ctx);
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    // 派发一个 headless 子 agent（普通 CLI 派发），等它归档会话并终态
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = outcome["agentId"].as_str().unwrap().to_string();
+    let agent = wait_agent_settled(&ctx, &home, &agent_id);
+    assert_eq!(
+        agent.last_session_id.as_deref(),
+        Some("s-tk-1"),
+        "{agent:?}"
+    );
+
+    // 接管：interactive/takeover 追加（Desktop origin 不发 daemon RPC）
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    let omt_bin = omt_path();
+    let tk = omt_exec::launch::takeover_agent(
+        &dummy,
+        &ctx.runtime_dir,
+        &omt_bin,
+        &home,
+        std::path::Path::new(ctx.home_str()),
+        &agent_id,
+        80,
+        24,
+        None,
+    )
+    .expect("takeover 应成功");
+    assert_eq!(tk.agent_id, agent_id, "接管在同一 agent 上追加 exec");
+    assert_ne!(tk.exec_id, agent.last_exec_id.clone().unwrap_or_default());
+
+    // 记录与 argv：interactive + takeover；续接参数带归档会话；无无人值守参数
+    let agent = wait_agent_settled(&ctx, &home, &agent_id);
+    let exec = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == tk.exec_id)
+        .unwrap();
+    assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
+    assert_eq!(exec.role, omt_exec::agents::ExecRole::Takeover);
+    assert!(exec.pending_status_decision, "接管终态必须落待裁决标记");
+    let jsonl = std::fs::read_to_string(
+        std::path::Path::new(&ctx.runtime_dir)
+            .join("agents")
+            .join(&home)
+            .join(&agent_id)
+            .join(format!("{}.jsonl", tk.exec_id)),
+    )
+    .unwrap();
+    assert!(jsonl.contains("\"--session\""), "pi 续接参数：{jsonl}");
+    assert!(jsonl.contains("s-tk-1"), "{jsonl}");
+    assert!(
+        !jsonl.contains("--auto"),
+        "交互接管不带无人值守参数：{jsonl}"
+    );
+    // cwd 是子 agent 自己的工作区（与执行器同一推导规则：尾段 .omt 才剥掉）
+    let workspace_root =
+        omt_exec::executor::workspace_root_of(std::path::Path::new(ctx.home_str()));
+    assert!(
+        jsonl.contains(&format!("\"cwd\":\"{}\"", workspace_root.display())),
+        "cwd 应为子 agent 的工作区根：{jsonl}"
+    );
+
+    // 裁决前：以该 agent 为目标的续跑（CLI --agent；MCP 同一闸门）被拒
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--agent",
+            &agent_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(3), "待裁决期间续跑必须被拒");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "agentBusy", "{problem}");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("裁决"),
+        "错误说明正在等待裁决：{problem}"
+    );
+
+    // 清除待裁决标记后：续跑放行
+    omt_exec::agents::clear_pending_status_decision(
+        &ctx.runtime_dir,
+        &home,
+        &agent_id,
+        &tk.exec_id,
+    )
+    .unwrap();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--agent",
+            &agent_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "清除裁决后续跑应放行：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    daemon.kill();
 }

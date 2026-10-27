@@ -799,3 +799,21 @@ body {
   white-space: nowrap;
 }
 .agent-row.foreign-row { background: rgba(88, 166, 255, 0.04); }
+
+/* U13/R23：接管结束的状态裁决对话框 */
+.status-decision-dialog {
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.status-decision-title { font-size: 13px; font-weight: 600; margin: 0; }
+.status-decision-item {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px;
+}
+.status-decision-item .node-ref { color: var(--muted); }
+.agent-takeover-btn[disabled] { opacity: 0.55; cursor: not-allowed; }

@@ -392,6 +392,9 @@ export function App() {
                     onResumeTerminalSession={store.resumeTerminalSession}
                     crossHomeChildren={state.crossHomeChildren}
                     knownHomeIds={state.workspaces.map(w => w.homeId)}
+                    onTakeoverAgent={store.openTakeover}
+                    onUpdateNodeStatus={(nodeId, status, revision) => store.updateNode(nodeId, { status }, revision)}
+                    onRefreshAgents={() => { void store.refreshAgents() }}
                   />
                 </>
               )}

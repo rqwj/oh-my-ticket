@@ -316,6 +316,21 @@ pub fn set_harness_session_ref(
     })
 }
 
+/// U13 / KTD18：接管 exec 的待裁决标记在用户完成 ticket 状态裁决（或对应
+/// 节点已删除）后清除。返回是否发生了写（幂等：已清除为 false）。
+pub fn clear_pending_status_decision(
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+) -> Result<bool, String> {
+    update_exec(runtime_dir, home_id, agent_id, exec_id, |exec| {
+        if exec.exec_id == exec_id && exec.pending_status_decision {
+            exec.pending_status_decision = false;
+        }
+    })
+}
+
 /// 在某 home 内按 exec id 找 (agent, exec)。
 pub fn find_exec_in_home(
     runtime_dir: &Path,
@@ -2534,6 +2549,25 @@ mod tests {
         let listed: Vec<_> = list_agents(runtime, home).unwrap().0;
         let listed = listed.iter().find(|a| a.id == legacy_id).unwrap();
         assert_eq!(listed.parent, migrated.parent);
+    }
+
+    /// U13/KTD18：待裁决标记的清除——首清 true、再清幂等 false；不存在的
+    /// exec 也按无变化处理。
+    #[test]
+    fn clear_pending_status_decision_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pd";
+        let agent = register_agent(runtime, home, "pi", plain_new_exec("exec-pd")).unwrap();
+        update_exec(runtime, home, &agent.id, "exec-pd", |e| {
+            e.pending_status_decision = true;
+        })
+        .unwrap();
+        assert!(clear_pending_status_decision(runtime, home, &agent.id, "exec-pd").unwrap());
+        assert!(!clear_pending_status_decision(runtime, home, &agent.id, "exec-pd").unwrap());
+        let agent = get_agent(runtime, home, &agent.id).unwrap().unwrap();
+        assert!(!agent.execs[0].pending_status_decision);
+        assert!(!clear_pending_status_decision(runtime, home, &agent.id, "exec-none").unwrap());
     }
 
     /// U12：跨 home 子 agent 索引——其他 home 里 parent 指向本 home 的 agent

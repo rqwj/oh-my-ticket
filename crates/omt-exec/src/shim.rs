@@ -479,8 +479,10 @@ fn run_interactive(
     // F-TERM-35/78：会话基线先落 harnessSessionRef——全新启动写预分配的
     // UUID；恢复 exec 写 resume_session 本身（hook 再不触发时第二次恢复
     // 仍有句柄，不会静默新开空会话）。hook 上报后覆盖。
+    // U13：takeover 同样落基线（resume 句柄经此字段续命）；不预分配——
+    // takeover 必然带 resume_session（launch 侧已拒绝无会话的接管）。
     let baseline_session: Option<String> = if !plan.session_prealloc_args.is_empty()
-        && spec.role == crate::agents::ExecRole::Master
+        && spec.role != crate::agents::ExecRole::Worker
     {
         let value = match spec.resume_session.as_deref() {
             Some(resumed) => resumed.to_string(),
@@ -668,6 +670,11 @@ fn run_interactive(
             crate::executor::Terminal::Exited(code) => exec.exit_code = Some(*code),
             crate::executor::Terminal::Failed(detail) => exec.failure_detail = Some(detail.clone()),
             crate::executor::Terminal::Killed(reason) => exec.kill_reason = Some(reason.key()),
+        }
+        // KTD18/R23：接管会话结束——omt 不自动改 ticket 状态，标记留给
+        // 桌面端弹裁决对话框（裁决完成或节点已删除后清除）
+        if spec.role == crate::agents::ExecRole::Takeover {
+            exec.pending_status_decision = true;
         }
     });
     append_interactive_event(

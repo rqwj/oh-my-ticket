@@ -1,0 +1,137 @@
+/**
+ * U13 / R23 / KTD18：接管会话结束后的 ticket 状态裁决对话框。接管 exec
+ * 终态时由 shim 落 `pendingStatusDecision`；桌面端在 agents 刷新时发现
+ * 标记即弹出本对话框（含应用重启后的首次拉取——「接管期间关掉桌面端」
+ * 的形态）。omt 不自动改 ticket 状态：由用户在这里选；对应节点已删除时
+ * 跳过裁决并直接清除标记。
+ */
+import { useEffect, useRef, useState } from 'react'
+import { takeoverDecisionClear } from './bridge'
+import type { AgentRecord, NodeStatus, OmtNode } from './types'
+
+/** 裁决可选的 ticket 状态（archived 不是裁决目标——那是归档动作）。 */
+const DECISION_STATUSES: Array<{ value: NodeStatus; label: string }> = [
+  { value: 'open', label: '待处理' },
+  { value: 'in_progress', label: '进行中' },
+  { value: 'done', label: '完成' },
+  { value: 'blocked', label: '受阻' },
+  { value: 'skipped', label: '跳过' },
+]
+
+interface PendingItem {
+  agent: AgentRecord
+  /** 带 pendingStatusDecision 的 exec（每 agent 取最新一个） */
+  exec: AgentRecord['execs'][number]
+  /** 该子 agent 最后一个 headless exec 所在的节点（裁决对象） */
+  nodeId: string | null
+}
+
+/** 收集待裁决项：同 agent 多个 pending 只留最新（其余随该 agent 的下一次
+ * 接管硬校验被拦，实际不会累积）。 */
+export function collectPendingDecisions(agents: AgentRecord[]): PendingItem[] {
+  const items: PendingItem[] = []
+  for (const agent of agents) {
+    const exec = [...agent.execs].reverse().find(e => e.pendingStatusDecision)
+    if (!exec) continue
+    const nodeId =
+      [...agent.execs].reverse().find(e => e.mode !== 'interactive' && e.nodeId)?.nodeId ?? null
+    items.push({ agent, exec, nodeId })
+  }
+  return items
+}
+
+export function StatusDecisionDialog({
+  agents,
+  nodes,
+  onUpdateNodeStatus,
+  onResolved,
+}: {
+  agents: AgentRecord[]
+  nodes: OmtNode[]
+  /** store.updateNode 的形状：成功返回 null，失败返回错误文案 */
+  onUpdateNodeStatus: (nodeId: string, status: string, revision?: number) => Promise<string | null>
+  /** 裁决 / 自动清除后重拉（refreshAgents + refreshNodes 由调用方决定） */
+  onResolved: () => void
+}) {
+  const pending = collectPendingDecisions(agents)
+  const [error, setError] = useState<string | null>(null)
+  const [deciding, setDeciding] = useState(false)
+  /** 已发起清除的 execId——避免 effect 重入 */
+  const clearedRef = useRef<Set<string>>(new Set())
+
+  // 节点已删除（或没有可裁决的节点）：跳过裁决、直接清除标记（KTD18）
+  const deletable = pending.filter(
+    item => !item.nodeId || !nodes.some(n => n.id === item.nodeId),
+  )
+  useEffect(() => {
+    let cancelled = false
+    for (const item of deletable) {
+      if (clearedRef.current.has(item.exec.execId)) continue
+      clearedRef.current.add(item.exec.execId)
+      void takeoverDecisionClear(item.exec.execId)
+        .then(() => { if (!cancelled) onResolved() })
+        .catch(() => { /* 清除失败：下一轮 agents 刷新会再见到标记重试 */ })
+    }
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deletable.map(i => i.exec.execId).join(','), onResolved])
+
+  const visible = pending.filter(
+    item => item.nodeId && nodes.some(n => n.id === item.nodeId),
+  )
+  if (visible.length === 0) return null
+
+  const decide = async (item: PendingItem, status: NodeStatus, revision?: number) => {
+    if (!item.nodeId) return
+    setDeciding(true)
+    setError(null)
+    const err = await onUpdateNodeStatus(item.nodeId, status, revision)
+    if (err) {
+      setError(err)
+      setDeciding(false)
+      return
+    }
+    try {
+      await takeoverDecisionClear(item.exec.execId)
+    } catch (clearErr) {
+      // 状态已更新——清除失败不阻塞，标记会在下一轮刷新重现并重试清除
+      setError(String(clearErr))
+      setDeciding(false)
+      onResolved()
+      return
+    }
+    setDeciding(false)
+    onResolved()
+  }
+
+  return (
+    <div className="status-decision-dialog" role="dialog" aria-label="接管会话已结束——请裁决 ticket 状态">
+      <p className="status-decision-title">
+        接管会话已结束——请为对应 ticket 选择状态（omt 不会自动改动）：
+      </p>
+      {visible.map(item => {
+        const node = nodes.find(n => n.id === item.nodeId)!
+        return (
+          <div key={item.exec.execId} className="status-decision-item">
+            <span className="agent-name">{item.agent.title ?? item.agent.displayName}</span>
+            <span className="mono node-ref" title={item.nodeId ?? undefined}>{item.nodeId}</span>
+            <span className="muted">{node.title}</span>
+            <span className="muted">（当前：{DECISION_STATUSES.find(s => s.value === node.status)?.label ?? node.status}）</span>
+            <span className="row-spacer" />
+            {DECISION_STATUSES.map(s => (
+              <button
+                key={s.value}
+                className="chip"
+                disabled={deciding}
+                onClick={() => void decide(item, s.value, node.revision)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )
+      })}
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
+  )
+}

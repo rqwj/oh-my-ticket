@@ -364,6 +364,91 @@ pub fn resume_terminal(
     )
 }
 
+/// U13 / R22：接管已停止的子 agent——以 interactive/takeover 在**同一个
+/// agent** 上追加一个 exec，续接它的 harness 会话（`last_session_id`）。
+/// cwd 是子 agent 自己的工作区（home_path 由调用方按 homeId 解析）；argv
+/// 不带无人值守参数（R26），照常设置 OMT_EXEC_ID（受嵌套闸门约束，KTD6）。
+/// 会话结束时由 shim 落 `pendingStatusDecision`（KTD18/R23）。
+#[allow(clippy::too_many_arguments)]
+pub fn takeover_agent(
+    rpc: DaemonRpc<'_>,
+    runtime_dir: &Path,
+    omt_bin: &Path,
+    home_id: &str,
+    home_path: &Path,
+    agent_id: &str,
+    cols: u16,
+    rows: u16,
+    max_duration: Option<Duration>,
+) -> Result<ExecStartOutcome, String> {
+    let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+        .ok_or_else(|| format!("agent {agent_id} 不存在（可能已被清理）"))?;
+    // 忙碌硬校验先于一切（append_exec 还会再拦一次）：运行中 / 被接管中 /
+    // 上一次接管待用户裁决（R22：裁决完成前任何派发都被拒绝）
+    if matches!(
+        agent.status,
+        agents::AgentRecordStatus::Starting | agents::AgentRecordStatus::Running
+    ) {
+        return Err(format!("agent {agent_id} 正在运行或正被接管，不能进入会话"));
+    }
+    if agent.attachment == agents::AgentAttachment::Orphan {
+        return Err(format!(
+            "agent {agent_id} 不受控（执行进程已丢失），只能强制终止"
+        ));
+    }
+    if agent
+        .execs
+        .iter()
+        .rev()
+        .find(|e| e.pending_status_decision)
+        .is_some()
+    {
+        return Err(format!(
+            "agent {agent_id} 的上一次接管还在等待 ticket 状态裁决，完成裁决后才能再次进入会话"
+        ));
+    }
+    // R22：会话引用来自子 agent 归档的 last_session_id（没有就无从续接——
+    // 入口在前端置灰，这里是服务端兜底）
+    let session_ref = agent
+        .last_session_id
+        .clone()
+        .or_else(|| {
+            agent
+                .execs
+                .iter()
+                .rev()
+                .find_map(|e| e.harness_session_ref.clone())
+        })
+        .ok_or_else(|| {
+            format!("agent {agent_id} 没有可续接的 harness 会话（未记录会话 ID），无法进入会话")
+        })?;
+    start(
+        rpc,
+        &LaunchRequest {
+            runtime_dir,
+            omt_bin,
+            home_id,
+            home_path,
+            target: crate::executor::LaunchTarget::Workspace,
+            origin: crate::policy::LaunchOrigin::Desktop,
+            harness: &agent.harness,
+            // R26：接管不带无人值守参数——harness 自身的交互审批模式
+            unattended: false,
+            model: None,
+            resume_session: Some(session_ref.as_str()),
+            target_agent_id: Some(agent_id),
+            parent: None,
+            max_duration,
+            mode: crate::spec::LaunchMode::Interactive {
+                cols: cols.max(1),
+                rows: rows.max(1),
+            },
+            role: crate::agents::ExecRole::Takeover,
+            master_dispatch: false,
+        },
+    )
+}
+
 /// ⑧ 后半（F-EXEC-2 / §41）：记录 shim 身份。读取起始身份失败（重试一次，
 /// 覆盖 spawn 与 exec 之间的瞬时窗口）或写不进记录，都 SIGTERM 刚拉起的
 /// shim 并返回 Err，由调用方走补偿表。`update_exec` 得 Ok(false) 有两种

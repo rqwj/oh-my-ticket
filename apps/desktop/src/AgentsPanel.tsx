@@ -33,6 +33,7 @@ import {
 } from './agentUi'
 import { TranscriptView } from './TranscriptView'
 import { TerminalPane, type TerminalConn } from './TerminalPane'
+import { StatusDecisionDialog } from './StatusDecisionDialog'
 import { DeleteIcon } from './icons'
 import { ask } from '@tauri-apps/plugin-dialog'
 
@@ -299,6 +300,12 @@ interface Props {
   crossHomeChildren?: CrossHomeChild[]
   /** U12/R29：图标栏里的 homeId 集合——跨 home 子行的「工作区不在列表中」标注 */
   knownHomeIds?: string[]
+  /** U13/R22：接管已停止的子 agent（store.openTakeover） */
+  onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
+  /** U13/R23：裁决对话框更新节点状态（store.updateNode） */
+  onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
+  /** U13/KTD18：裁决完成 / 自动清除后重拉 agents */
+  onRefreshAgents?: () => void
 }
 
 export function AgentsPanel({
@@ -331,6 +338,9 @@ export function AgentsPanel({
   onResumeTerminalSession,
   crossHomeChildren = [],
   knownHomeIds = [],
+  onTakeoverAgent,
+  onUpdateNodeStatus,
+  onRefreshAgents,
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -774,6 +784,27 @@ export function AgentsPanel({
   }
 
 
+  /** U13/R22：「进入会话」的可用性——运行中不可用（AE4）、孤儿指路强制终止、
+   * 无会话引用或待裁决时置灰并说明原因；已在交互会话中（主 agent 终端或
+   * 接管中）不显示该入口（接管中显示专门标注）。 */
+  const takeoverEntry = (
+    agent: AgentRecord,
+  ): { active: boolean; reason: string | null } => {
+    if (agent.status === 'running' || agent.status === 'starting') {
+      return { active: false, reason: '子 agent 正在运行——结束或停止后才能进入会话' }
+    }
+    if (agent.attachment === 'orphan') {
+      return { active: false, reason: '不受控（执行进程已丢失）——只能强制终止' }
+    }
+    if (!agent.lastSessionId) {
+      return { active: false, reason: '没有可续接的 harness 会话（未记录会话 ID）' }
+    }
+    if (agent.execs.some(e => e.pendingStatusDecision)) {
+      return { active: false, reason: '上一次接管还在等待 ticket 状态裁决' }
+    }
+    return { active: true, reason: null }
+  }
+
   const renderRow = (
     agent: AgentRecord,
     opts: { nestedFrom?: string | null; foreignHome?: string | null; parentDeleted?: boolean } = {},
@@ -809,6 +840,10 @@ export function AgentsPanel({
           )}
           {/* U12：父级已删除的子 agent 升顶层时的标注 */}
           {parentDeleted && <span className="chip child-scope-chip">父级已删除</span>}
+          {/* U13/R22：接管中——行级标注（嵌套位置不变，面板侧自动切为终端） */}
+          {exec?.mode === 'interactive' && exec?.role === 'takeover' && (
+            <span className="chip child-scope-chip">接管中</span>
+          )}
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
           <OriginChip origin={exec?.launchedBy} />
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
@@ -828,6 +863,26 @@ export function AgentsPanel({
           <span className="row-spacer" />
           {stoppable && exec && (
             <ConfirmStopButton claimed={claimed} onConfirm={() => void stopAgentWithChildren(agent, exec.execId)} />
+          )}
+          {/* U13/R22：进入会话——已停止的子 agent 就地接管（跨 home 行属于
+              它自己的工作区，不给入口；交互 exec 中的 agent 已在终端里；
+              运行中 AE4 置灰、孤儿置灰指路强制终止——都渲染入口并给原因） */}
+          {foreignHome === null && onTakeoverAgent && exec?.mode !== 'interactive' && (
+            <button
+              className="chip agent-takeover-btn"
+              disabled={takeoverEntry(agent).active === false}
+              title={
+                takeoverEntry(agent).active
+                  ? '以交互终端续接该子 agent 的会话'
+                  : (takeoverEntry(agent).reason ?? '')
+              }
+              onClick={event => {
+                event.stopPropagation()
+                if (takeoverEntry(agent).active) void onTakeoverAgent(agent)
+              }}
+            >
+              进入会话
+            </button>
           )}
           {/* F-DEL：右上角小删除 icon（运行中/不受控隐藏——先处理存活态；
               跨 home 子 agent 的删除属于它自己的工作区，这里不给入口） */}
@@ -883,6 +938,16 @@ export function AgentsPanel({
         {degradedBanner}
         {gcBar}
         {terminalMenu}
+        {/* U13/R23/KTD18：接管结束的待裁决项（含应用重启后首次拉取）；节点
+            已删除的项在对话框内部自动清除 */}
+        {onUpdateNodeStatus && onRefreshAgents && (
+          <StatusDecisionDialog
+            agents={agents}
+            nodes={nodes}
+            onUpdateNodeStatus={onUpdateNodeStatus}
+            onResolved={onRefreshAgents}
+          />
+        )}
         {terminalHint}
         {onStopAll && groups.active.length > 0 && (
           <ConfirmStopAllButton

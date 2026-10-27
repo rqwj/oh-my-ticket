@@ -641,6 +641,27 @@ export async function terminalResume(input: {
   })
 }
 
+/** U13/R22：接管已停止的子 agent（terminal_takeover；interactive/takeover，
+ * 续接 last_session_id，cwd 是子 agent 自己的工作区）。 */
+export async function terminalTakeover(input: {
+  homeId: string
+  agentId: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  return invoke<ExecStartOutcome>('terminal_takeover', {
+    homeId: input.homeId,
+    agentId: input.agentId,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
+/** U13/KTD18：接管 exec 的状态裁决完成（或节点已删除）——清除待裁决标记。 */
+export async function takeoverDecisionClear(execId: string): Promise<void> {
+  return invoke<void>('takeover_decision_clear', { execId })
+}
+
 // ── U3 桌面端自有设置（exec/desktop.json，KTD5）──────────────────────────
 
 /** 读桌面端设置视图：文件缺失/损坏回落默认值（损坏带 warning，不阻塞）。 */
