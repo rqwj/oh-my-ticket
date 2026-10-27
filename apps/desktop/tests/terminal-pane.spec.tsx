@@ -347,9 +347,18 @@ describe('TerminalPane', () => {
       lastChannel().send({ type: 'exit', code: null, killReason: 'user' })
     })
     expect(await screen.findByText('正常退出')).toBeInTheDocument()
-    // maxduration 仍是异常
-    const { rerender } = render as unknown as { rerender: never }
-    void rerender
+    // 对照：maxduration 仍是异常退出（同一状态条的区分度）
+    const utils = renderPane({ conn: 'attached' })
+    await waitFor(() => expect(screen.getAllByText('已连接').length).toBeGreaterThan(0))
+    act(() => {
+      channelRegistry.instances[channelRegistry.instances.length - 1].send({
+        type: 'exit',
+        code: null,
+        killReason: 'maxduration',
+      })
+    })
+    expect(await screen.findByText('被时长上限终止')).toBeInTheDocument()
+    utils.unmount()
   })
 
   it('F-TERM-87：hello 帧携带代号——回放期（attach resolve 前）的 ack 不再带代 0', async () => {

@@ -134,11 +134,16 @@ impl PtyClient {
         self.acked.fetch_add(bytes, Ordering::Release);
         if self.in_flight() < ACK_LOW_WATERMARK {
             self.snapshot_requested.store(false, Ordering::Relaxed);
-            // F-TERM-94：先置 resync 再清 overflow（Release/Acquire）——先清
-            // 后置在 ARM 上有「两者皆假」的窗口，reader 会放过一帧实时
-            if self.overflow.swap(false, Ordering::AcqRel) {
+            // F-TERM-94/96：先置 resync **再**清 overflow——顺序反过来的话
+            // 「overflow 已清、resync 未置」的交错窗口里 reader 会放过一帧
+            // 实时（画在有缺口的屏幕上，瞬时错乱）；换内存序关不掉线程交错
+            // 窗口，必须按这个顺序写。预置后 swap 失败（别的路径已清）只是
+            // 多带一次 resync，下一次 SnapshotEnd 照常解除。
+            if self.overflow.load(Ordering::Acquire) {
                 self.resync.store(true, Ordering::Release);
-                self.request_snapshot();
+                if self.overflow.swap(false, Ordering::AcqRel) {
+                    self.request_snapshot();
+                }
             }
         }
     }

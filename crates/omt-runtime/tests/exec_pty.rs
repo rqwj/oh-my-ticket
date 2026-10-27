@@ -223,6 +223,18 @@ fn agent_of(runtime: &Path, agent_id: &str) -> omt_exec::agents::AgentRecord {
         .unwrap()
 }
 
+/// F-TERM-98：轮询谓词直到 Some（deadline 30s）——等 shim 异步落盘的行。
+fn wait_for<T>(mut probe: impl FnMut() -> Option<T>, what: &str) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "等待 {what} 超时");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn wait_status(
     runtime: &Path,
     agent_id: &str,
@@ -299,14 +311,20 @@ fn interactive_terminal_hello_read_write_and_resize() {
     assert_eq!(agent.execs[0].exit_code, Some(0));
     assert_eq!(agent.execs[0].mode, omt_exec::agents::ExecMode::Interactive);
     wait_socket_gone(&runtime, &outcome.exec_id);
-    // jsonl：session_start 与 exit 与管道路径同构
+    // jsonl：session_start 与 exit 与管道路径同构。F-TERM-98：shim 收口先写
+    // agent 终态（Exited）再追加 exit 行，socket 消失不保证 exit 行已落盘
+    //——用 wait_for 等行出现，而不是读到什么算什么（15 次连跑挂 2 的根因）
     let dir = omt_exec::layout::agent_dir(&runtime, "h_test", &outcome.agent_id).unwrap();
-    let jsonl = std::fs::read_to_string(omt_exec::layout::exec_file(
-        &dir,
-        &outcome.exec_id,
-        omt_exec::layout::ExecFile::Jsonl,
-    ))
-    .unwrap();
+    let jsonl_path =
+        omt_exec::layout::exec_file(&dir, &outcome.exec_id, omt_exec::layout::ExecFile::Jsonl);
+    let jsonl = wait_for(
+        || {
+            std::fs::read_to_string(&jsonl_path)
+                .ok()
+                .filter(|text| text.contains("\"session_start\"") && text.contains("\"exit\""))
+        },
+        "jsonl 的 session_start 与 exit 行",
+    );
     assert!(jsonl.contains("\"session_start\""), "{jsonl}");
     assert!(jsonl.contains("\"exit\""), "{jsonl}");
 }

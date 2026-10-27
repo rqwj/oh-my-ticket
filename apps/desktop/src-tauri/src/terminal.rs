@@ -40,14 +40,73 @@ static CLIENTS: Mutex<BTreeMap<String, ClientEntry>> = Mutex::new(BTreeMap::new(
 /// F-TERM-91：全局单调连接代——并发 attach 各拿各的号，绝不重复。
 static GENERATION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 测试用哨兵：远大于正常计数值，用于判定发号不回读 CLIENTS 现值。
+#[cfg(test)]
+const GENERATION_MAX_SENTINEL: u64 = u64::MAX - 10;
+
+/// F-TERM-91/95：attach 前的代号预分配——terminal_attach 与测试共用的
+/// 同一路径（变异在命令里改回读 CLIENTS 现值时，测试在此处咬住）。
 fn next_generation() -> u64 {
     GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// F-TERM-91 插入仲裁的纯内核：incoming 是否应取代 existing（更新者赢；
-/// 无既有条目即应插入）。
+/// 无既有条目即应插入）。同代不算更新——两连接拿到同一代号（发号回归
+/// CLIENTS+1 的形态）时不互相覆盖，避免互踢。
 fn should_replace(existing: Option<u64>, incoming: u64) -> bool {
     existing.map(|old| old < incoming).unwrap_or(true)
+}
+
+/// F-TERM-91/95 插入仲裁的共用内核（terminal_attach 与测试同一条路径）：
+/// 只保留代号更新的连接——输家（迟到完成、代号不更新）就地 detach 自己
+/// 的连接（宿主端已把它踢掉，本地关闭让 reader 线程退出）；赢家登记时
+/// 关闭被替换的旧客户端（F-TERM-31）。
+fn register_attached(exec_id: &str, generation: u64, client: Arc<pty_client::PtyClient>) {
+    let client_for_map = client.clone();
+    let lost = with_clients(|clients| {
+        if !should_replace(
+            clients.get(exec_id).map(|entry| entry.generation),
+            generation,
+        ) {
+            return true;
+        }
+        if let Some(old) = clients.insert(
+            exec_id.to_string(),
+            ClientEntry {
+                generation,
+                client: client_for_map,
+            },
+        ) {
+            if old.generation < generation {
+                old.client.detach();
+            }
+        }
+        false
+    });
+    if lost {
+        client.detach();
+    }
+}
+
+/// F-TERM-31/91/95 按代移除的共用内核（terminal_detach 与测试同一条
+/// 路径）：只有条目代号与传入一致才移除并关闭——旧面板迟到的 detach
+/// 摘不掉新连接。
+fn remove_if_generation(exec_id: &str, generation: u64) {
+    let removed = with_clients(|clients| {
+        if clients
+            .get(exec_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            clients.remove(exec_id)
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = removed {
+        // 关闭写端即可：reader 线程随 EOF 退出，宿主端也因对端关闭清掉
+        // 当前客户端
+        entry.client.detach();
+    }
 }
 
 fn with_clients<T>(f: impl FnOnce(&mut BTreeMap<String, ClientEntry>) -> T) -> T {
@@ -214,33 +273,9 @@ pub async fn terminal_attach(
                 // Hello 由 pty_client 作为队列首项发出（F-TERM-51：回放字节
                 // 不可能先于它到达前端）；这里登记预分配的代号与客户端。
                 let offset = attached.client.offset();
-                // F-TERM-91 插入仲裁：只保留代号更新的连接。并发 attach 的
-                // 输家（代号更小、后完成握手）不覆盖赢家已登记的条目，其
-                // 自己的连接就地关闭（宿主端已把它踢掉，本地关闭让 reader
-                // 线程退出）；赢家登记时关闭被替换的旧客户端（F-TERM-31）。
-                let lost = with_clients(|clients| {
-                    if !should_replace(
-                        clients.get(&exec_id).map(|entry| entry.generation),
-                        generation,
-                    ) {
-                        return true;
-                    }
-                    if let Some(old) = clients.insert(
-                        exec_id.clone(),
-                        ClientEntry {
-                            generation,
-                            client: attached.client.clone(),
-                        },
-                    ) {
-                        if old.generation < generation {
-                            old.client.detach();
-                        }
-                    }
-                    false
-                });
-                if lost {
-                    attached.client.detach();
-                }
+                // F-TERM-91 插入仲裁（共用内核，测试直调）：只保留代号更新
+                // 的连接；输家（迟到完成、代号更小）就地自关。
+                register_attached(&exec_id, generation, attached.client.clone());
                 Ok(AttachStatus::Attached { offset, generation })
             }
             Err(failure) => Ok(AttachStatus::from(failure)),
@@ -383,31 +418,16 @@ pub async fn terminal_resume(
 #[tauri::command(async)]
 pub async fn terminal_detach(exec_id: String, generation: u64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let removed = with_clients(|clients| {
-            if clients
-                .get(&exec_id)
-                .is_some_and(|entry| entry.generation == generation)
-            {
-                clients.remove(&exec_id)
-            } else {
-                None
-            }
-        });
-        if let Some(entry) = removed {
-            // 关闭写端即可：reader 线程随 EOF 退出，宿主端也因对端关闭清掉
-            // 当前客户端
-            entry.client.detach();
-        }
+        remove_if_generation(&exec_id, generation);
         Ok(())
     })
     .await
     .map_err(|err| format!("terminal detach task failed: {err}"))?
 }
 
-/// F-TERM-91：并发 attach 的代号唯一性与插入仲裁。用真宿主（/bin/cat）
-/// 拿两个真实 PtyClient：先后两次 attach 各自从全局计数器拿号（绝不重复）；
-/// 迟到完成的旧代号不覆盖新条目（输家自关）；按旧代号的 detach 不摘掉
-/// 新连接（StrictMode 首开窗口的正是这个形态）。
+/// F-TERM-91/95：并发 attach 的代号唯一性与插入仲裁——**直调命令层共用的
+/// 内核**（register_attached / remove_if_generation，变异在命令里改、测试
+/// 就咬）：两线程真并发、同代不互踢、迟到 detach 输家自关。
 #[test]
 fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
     use omt_exec::pty_client::{self, ClientEvent};
@@ -417,18 +437,16 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
     let tmp = tempfile::tempdir().unwrap();
     let runtime = tmp.path().join("run");
     std::fs::create_dir_all(&runtime).unwrap();
-    // 假宿主：accept 两个连接，各自回 Hello 后保持打开（模拟单客户端宿主
-    // 的串行 accept；输家客户端本地关闭即 EOF）
+    // 假宿主：串行 accept、各自回 Hello 后保持打开（输家本地关闭即 EOF）
     let socket = omt_exec::pty_host::socket_path(&runtime, "exec-race");
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
-    let accepted = Arc::new(std::sync::Mutex::new(
-        Vec::<std::os::unix::net::UnixStream>::new(),
-    ));
     let stop = Arc::new(AtomicBool::new(false));
+    let accepted: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>> =
+        Arc::new(Mutex::new(Vec::new()));
     {
-        let accepted = accepted.clone();
         let stop = stop.clone();
+        let accepted = accepted.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
@@ -447,6 +465,7 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
                                 },
                             ),
                         );
+                        // 保活：流被 drop 即 FIN，客户端 reader 会立刻 EOF
                         accepted.lock().unwrap().push(stream);
                     }
                     Err(_) => break,
@@ -458,90 +477,115 @@ fn concurrent_attach_generations_are_unique_and_stale_detach_loses() {
         });
     }
 
-    let sink = Box::new(|_event: ClientEvent| {}) as Box<dyn Fn(ClientEvent) + Send>;
-    let first = pty_client::attach(&runtime, "exec-race", 0, 80, 24, sink).expect("first attach");
-    let sink = Box::new(|_event: ClientEvent| {}) as Box<dyn Fn(ClientEvent) + Send>;
-    let second = pty_client::attach(&runtime, "exec-race", 0, 80, 24, sink).expect("second attach");
+    let attach_one = || {
+        let sink = Box::new(|_event: ClientEvent| {}) as Box<dyn Fn(ClientEvent) + Send>;
+        pty_client::attach(&runtime, "exec-race", 0, 80, 24, sink).expect("attach")
+    };
+    // ── 1) 两线程并发跑命令层内核：发号 + register_attached 乱序完成 ──
+    // （连接先串行建立——假宿主的 UDS 并发 accept 在 macOS 上偶发 EINVAL，
+    // 竞态要测的是仲裁本身：两个线程各持已建立的连接，乱序完成注册）
+    let client_a = attach_one();
+    let client_b = attach_one();
+    let mut joins = Vec::new();
+    for client in [client_a.client.clone(), client_b.client.clone()] {
+        joins.push(std::thread::spawn(move || {
+            // 模拟 terminal_attach 的顺序：发号（早）→ 握手（此处已建立）→
+            // register_attached（乱序完成）
+            let generation = next_generation();
+            register_attached("exec-race", generation, client.clone());
+            (generation, client)
+        }));
+    }
+    let mut results: Vec<(u64, Arc<pty_client::PtyClient>)> =
+        joins.into_iter().map(|join| join.join().unwrap()).collect();
+    results.sort_by_key(|(gen, _)| *gen);
+    let (old_gen, old_client) = results[0].clone();
+    let (new_gen, new_client) = results[1].clone();
+    assert_ne!(old_gen, new_gen, "全局计数器发号绝不重复");
+    assert!(new_gen > old_gen, "单调递增");
 
-    // 1) 全局发号：两次 attach 各自预分配的代号必须不同（并发下同样成立——
-    //    fetch_add 原子性）；且单调递增
-    let gen_first = next_generation();
-    let gen_second = next_generation();
-    assert_ne!(gen_first, gen_second, "全局计数器发号绝不重复");
-    assert!(gen_second > gen_first, "单调递增");
+    // 输家判定：任一交错下，较小代号的客户端都被关闭（后完成 → lost 自关；
+    // 先完成 → 被更大代号登记时替换关闭）
+    assert!(
+        !old_client.is_alive(),
+        "输家（较小代号）在任一交错下都被关闭"
+    );
+    assert!(new_client.is_alive(), "赢家存活");
 
-    // 2) 仲裁内核：旧代号迟到插入不取代新条目
-    assert!(should_replace(None, 1), "无既有条目即插入");
-    assert!(should_replace(Some(1), 2), "更新的代号取代旧的");
-    assert!(!should_replace(Some(5), 3), "迟到的旧代号不覆盖新连接");
+    // ── 2) 迟到 detach（旧代号）不摘新条目——真 remove_if_generation ──
+    let generation_in_table =
+        with_clients(|clients| clients.get("exec-race").map(|entry| entry.generation));
+    assert_eq!(generation_in_table, Some(new_gen), "表中是赢家的代号");
+    remove_if_generation("exec-race", old_gen);
+    let still = with_clients(|clients| {
+        clients
+            .get("exec-race")
+            .is_some_and(|entry| entry.generation == new_gen)
+    });
+    assert!(still, "旧代号的迟到 detach 不得摘掉新连接");
+    assert!(new_client.is_alive(), "新连接仍存活");
 
-    // 3) 注册表行为：新代号登记并关旧；按旧代号的 detach 不摘新条目
-    {
-        let mut clients = std::collections::BTreeMap::new();
+    // ── 2b) 发号不读 CLIENTS 现值（D1：改回 entry.generation+1 的形态）──
+    // 表里已是 new_gen；若发号读现值，下一次应得 new_gen+1 且随表变化，
+    // 而全局计数器与表内容无关、只单调前进
+    let before = with_clients(|clients| clients.get("exec-race").map(|e| e.generation));
+    let g_next = next_generation();
+    let after = next_generation();
+    assert_ne!(g_next, after, "发号唯一");
+    assert!(after > g_next, "发号单调");
+    let still = with_clients(|clients| clients.get("exec-race").map(|e| e.generation));
+    assert_eq!(before, still, "发号不得读写 CLIENTS（副作用为零）");
+    // 若实现是「现值+1」：向表里塞一个远大于计数器的值，下一个号应当仍按
+    // 计数器前进（而不是表值+1）——这是 D1 的行为学判定
+    with_clients(|clients| {
         clients.insert(
             "exec-race".to_string(),
             ClientEntry {
-                generation: 5,
-                client: first.client.clone(),
+                generation: GENERATION_MAX_SENTINEL,
+                client: new_client.clone(),
             },
         );
-        // 迟到的 gen=3 插入：仲裁拒绝
-        if should_replace(clients.get("exec-race").map(|e| e.generation), 3) {
-            panic!("仲裁应拒绝旧代号");
-        }
-        // 新的 gen=6 插入：取代并关闭旧客户端
-        assert!(should_replace(
-            clients.get("exec-race").map(|e| e.generation),
-            6
-        ));
+    });
+    let g_after_big = next_generation();
+    assert!(
+        g_after_big < GENERATION_MAX_SENTINEL,
+        "发号与表值无关（D1：不得回读 CLIENTS 现值）"
+    );
+    // 还原表
+    with_clients(|clients| {
         clients.insert(
             "exec-race".to_string(),
             ClientEntry {
-                generation: 6,
-                client: second.client.clone(),
+                generation: new_gen,
+                client: new_client.clone(),
             },
         );
-        first.client.detach();
-        assert!(!first.client.is_alive(), "被替换的旧客户端显式关闭");
-        assert!(second.client.is_alive(), "新客户端存活");
-    }
+    });
 
-    // 4) 真注册表：登记新连接后，按旧代号的「迟到 detach」不得摘掉它
-    //   （terminal_detach 的按代移除内芯）
-    {
-        with_clients(|clients| {
-            clients.insert(
-                "exec-race".to_string(),
-                ClientEntry {
-                    generation: 6,
-                    client: second.client.clone(),
-                },
-            );
-        });
-        let stale_removed = with_clients(|clients| {
-            if clients
-                .get("exec-race")
-                .is_some_and(|entry| entry.generation == 3)
-            {
-                clients.remove("exec-race");
-                true
-            } else {
-                false
-            }
-        });
-        assert!(!stale_removed, "旧代号无权移除新条目");
-        let still_there = with_clients(|clients| {
-            clients
-                .get("exec-race")
-                .is_some_and(|entry| entry.generation == 6)
-        });
-        assert!(still_there, "新连接仍在注册表");
-        with_clients(|clients| {
-            clients.remove("exec-race");
-        });
-    }
+    // ── 3) 同代不互踢（D5：<= 仲裁的回归形态）──
+    let gen = next_generation();
+    let client_a = attach_one();
+    register_attached("exec-race", gen, client_a.client.clone());
+    // 同代号再注册：should_replace 为假 → 后来者输、自关，先注册者不动
+    let client_b = attach_one();
+    register_attached("exec-race", gen, client_b.client.clone());
+    assert!(
+        !client_b.client.is_alive(),
+        "同代号后来者按输家自关（不得互相覆盖）"
+    );
+    let winner_alive = with_clients(|clients| {
+        clients
+            .get("exec-race")
+            .is_some_and(|entry| entry.generation == gen)
+    });
+    assert!(winner_alive, "先注册者保留");
 
-    second.client.detach();
+    // ── 4) 按代移除真路径：同代移除成功并关闭 ──
+    remove_if_generation("exec-race", gen);
+    let gone = with_clients(|clients| clients.get("exec-race").is_none());
+    assert!(gone, "同代 detach 正常移除");
+    assert!(!client_a.client.is_alive(), "移除即关闭");
+
     stop.store(true, AtomicOrdering::SeqCst);
 }
 
