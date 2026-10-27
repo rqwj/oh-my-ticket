@@ -2932,20 +2932,6 @@ F-BENCH-13 查证结论：4e960a2 提交说明声称的探针/capture/lib 改动
 
 F-TERM-103 是一行修复（resume 同样调用 denial），建议合并前顺手做。之后进入手工验收（见 §85 建议）。
 
-### §88. §87 遗留项修复轮（2026-10-27，主控直接修）
-
-按 §87 建议修 F-TERM-102（P3 测试缺口与声明不符）与 F-TERM-103（resume 不复查 scope）。验证（`OMT_RUNTIME_DIR`、`OMT_HOME` 均为新建空目录）：fmt、clippy `-D warnings` 0；omt-exec 254、根 typecheck + vitest 447/447、桌面 vitest 347/347、desktop crate 47+3、KD-E9 0 命中；独立抽查变异：删掉 `terminal_home_path` 的 denial 检查，守护测试失败（1/1 被咬）。
-
-**F-TERM-102（五个子项全关）**：
-- (1) 交错钩子从「任何相位读取之前」移进相位原子本身——`stall_point` 在 `load` 读到值之后、`cas` 交换之前触发（thread_local、取出即用、不重入），`ack_with_hook` 并回 `ack`。挂起期间由钩子把整个快照往返跑完（Overflow→Resync→Normal），断言相位保持 Normal、快照请求数不变——计数由假宿主对 `marker` Data 帧的按序回报取得（同一条流按序到达，确定序），替代原来的死代码脚本通道；约 20 行推演草稿注释清除。A1（CAS 换「load 后 store」）、A3（无条件写入）、A4（CAS 输家照发快照）实测 3/3 被咬。
-- (2)(3) 2c 小节替换段改走真 `attach_via_kernel_and_capture`（返回内核分配的代号与捕获句柄）：断言旧客户端被替换关闭、表中是替换者的代号，且两次 sink 捕获的 HelloWithGeneration 代号**等于内核本次分配的代号**。内核绕过 `register_attached` 直接插入（K2）、不做 Hello 改写（K3）、改写成新发的号（K3b）、替换不关旧客户端（K4）实测 10/10 被咬。
-- (4) open/resume 共用新纯内核 `terminal_home_path(homes, homeId, user_home)`（按 homeId 解析 + KTD19 scope denial），`resolve_home_for_terminal` 只负责取握手 homes 与 `$HOME`；`terminal_open` 命令删掉 `_home_path` 参数，前端（`bridge.ts` / `store.ts`）不再传路径——调用点无路径可用，「改回用前端路径」形态不复存在；删 denial 检查 2/2 被咬。
-- (5) `forward_overflow` 测试更名 `sink_stall_flood_trips_watermark_and_resyncs`；`client_of_generation` rustdoc 前孤立的「F-TERM-99：ack 的内芯」删除；denial 语义按 `local.rs` 现有断言如实描述（kind≠workspace，或工作区根规范化后即 `$HOME`）。
-
-**F-TERM-103**：`terminal_resume` 走同一 `terminal_home_path` 内核——scope 外（全局 home、根即 `$HOME`、未知 kind）的旧会话在恢复时同样被拒；单测覆盖 open/resume 共用内核的放行与三种拒绝形态。
-
-**仍 open**（留阶段 C）：F-TERM-92/94/97 及 §73 遗留 P2/P3 测试缺口与 advisory。修复完成后按 §85/§87 建议进入阶段 B 手工验收。
-
 ### §88. §87 遗留项修复（2026-10-27，主控直接修）
 
 按用户要求，主控直接修 §87 的 F-TERM-102、F-TERM-103，并补齐 F-TERM-101 的 (1)(2)。
