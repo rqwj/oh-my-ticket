@@ -129,6 +129,7 @@ interface PanelProps {
   agents: AgentRecord[]
   nodes?: OmtNode[]
   homeId?: string
+  nodesLoaded?: boolean
   onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
   onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
   onRefreshAgents?: () => void
@@ -151,6 +152,7 @@ async function renderPanel(over: PanelProps = {}) {
     onTakeoverAgent: over.onTakeoverAgent,
     onUpdateNodeStatus: over.onUpdateNodeStatus,
     onRefreshAgents: over.onRefreshAgents,
+    nodesLoaded: over.nodesLoaded ?? true,
   }
   render(<AgentsPanel {...props} />)
   return props
@@ -315,5 +317,185 @@ describe('U13 StatusDecisionDialog', () => {
     fireEvent.click(await screen.findByRole('button', { name: '完成' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/revision 冲突/)
     expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
+  })
+})
+
+describe('U13 §89 修复轮：接管结束的界面状态与裁决守卫', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+    invokeMock.mockResolvedValue({})
+  })
+
+  /** 已结束的接管 agent：最新 exec interactive/takeover、状态 exited */
+  function endedTakeoverAgent(): AgentRecord {
+    return makeAgent('a-ended', 'exec-tk-end', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        makeExec('exec-h2', { nodeId: 'TICKET-0042' }),
+        makeExec('exec-tk-end', {
+          nodeId: null,
+          mode: 'interactive',
+          role: 'takeover',
+          pendingStatusDecision: true,
+        }),
+      ],
+    })
+  }
+
+  it('F-TERM-115：接管结束后——「接管中」徽标消失、面板切回 transcript、待裁决期间入口置灰并说明', async () => {
+    const onTakeoverAgent = vi.fn().mockResolvedValue(true)
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const agent = endedTakeoverAgent()
+    render(
+      <AgentsPanel
+        agents={[agent]}
+        parseFailed={false}
+        selectedAgentId="a-ended"
+        nodes={[]}
+        fetchRun={vi.fn().mockResolvedValue({ run: { id: 'R', status: 'running' }, items: [] })}
+        eventsOf={() => []}
+        homeId="h_here"
+        onSelectAgent={vi.fn()}
+        onStopAgent={vi.fn()}
+        onKillOrphan={vi.fn()}
+        onOpenHarnessSettings={vi.fn()}
+        onTakeoverAgent={onTakeoverAgent}
+        loadHistoryTail={vi.fn()}
+      />,
+    )
+    // 徽标消失；面板是 transcript（不是终端）
+    expect(screen.queryByText('接管中')).toBeNull()
+    expect(document.querySelector('.terminal-pane')).toBeNull()
+    expect(document.querySelector('.transcript-view, .agents-transcript')).toBeTruthy()
+    // 待裁决期间入口置灰并说明（§89 T8c）
+    const entry = screen.getByRole('button', { name: '进入会话' })
+    expect(entry).toBeDisabled()
+    expect(entry.title).toContain('裁决')
+  })
+
+  it('F-TERM-115：裁决清除后入口回来（可再次接管）', async () => {
+    const agent = endedTakeoverAgent()
+    // 无待裁决标记的已结束接管
+    agent.execs[1].pendingStatusDecision = false
+    await renderPanel({ agents: [agent], onTakeoverAgent: vi.fn().mockResolvedValue(true) })
+    const entry = screen.getByRole('button', { name: '进入会话' })
+    expect(entry).toBeEnabled()
+    expect(screen.queryByText('接管中')).toBeNull()
+  })
+
+  it('F-TERM-106：已结束的接管不带「恢复会话」——TerminalPane 按 role 隐藏', async () => {
+    const { TerminalPane } = await import('../src/TerminalPane')
+    render(
+      <TerminalPane
+        execId="exec-tk-end"
+        harness="pi"
+        role="takeover"
+        conn="exited"
+        exitInfo={{ code: 0, killReason: null }}
+        onConnChange={vi.fn()}
+        onResumeSession={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText('正常退出')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '恢复会话' })).toBeNull()
+    // master 角色仍提供恢复入口
+    cleanup()
+    render(
+      <TerminalPane
+        execId="exec-m-end"
+        harness="claude"
+        role="master"
+        conn="exited"
+        exitInfo={{ code: 0, killReason: null }}
+        onConnChange={vi.fn()}
+        onResumeSession={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText('正常退出')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '恢复会话' })).toBeTruthy()
+  })
+
+  it('F-TERM-107：嵌套树里的 ticket 也能弹出裁决（不再被当成已删除自动清除）', async () => {
+    const onUpdateNodeStatus = vi.fn().mockResolvedValue(null)
+    // Epic→Story→Ticket 的森林：ticket 不是根节点
+    const tree: OmtNode[] = [
+      {
+        id: 'EPIC-1',
+        type: 'epic',
+        title: '史诗',
+        status: 'open',
+        priority: 'normal',
+        children: [
+          {
+            id: 'TICKET-0042',
+            type: 'ticket',
+            title: '嵌套裁决对象',
+            status: 'in_progress',
+            priority: 'normal',
+          },
+        ],
+      },
+    ]
+    await renderPanel({
+      agents: [endedTakeoverAgent()],
+      nodes: tree,
+      nodesLoaded: true,
+      onUpdateNodeStatus,
+      onRefreshAgents: vi.fn(),
+    })
+    const dialog = await screen.findByRole('dialog', { name: /请裁决 ticket 状态/ })
+    expect(dialog).toBeTruthy()
+    expect(screen.getByText('嵌套裁决对象')).toBeTruthy()
+    // 不做自动清除
+    expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
+  })
+
+  it('F-TERM-107：节点未加载完成时不做「已删除」判定——不清除、不弹窗', async () => {
+    await renderPanel({
+      agents: [endedTakeoverAgent()],
+      nodes: [],
+      nodesLoaded: false,
+      onUpdateNodeStatus: vi.fn().mockResolvedValue(null),
+      onRefreshAgents: vi.fn(),
+    })
+    // 等待可能的异步清除——不应发生
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('§89 T8b：跨 home 子 agent 行不给「进入会话」入口', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-m2', 'exec-m2', {
+      harness: 'claude',
+      status: 'running',
+      attachment: 'live',
+    })
+    master.execs[0].mode = 'interactive'
+    master.execs[0].role = 'master'
+    const cross = makeAgent('a-cross2', 'exec-c9', { harness: 'pi' })
+    cross.parent = { homeId: 'h_here', agentId: 'a-m2' }
+    render(
+      <AgentsPanel
+        agents={[master]}
+        crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+        parseFailed={false}
+        selectedAgentId={null}
+        nodes={[]}
+        fetchRun={vi.fn().mockResolvedValue({ run: { id: 'R', status: 'running' }, items: [] })}
+        eventsOf={() => []}
+        homeId="h_here"
+        onSelectAgent={vi.fn()}
+        onStopAgent={vi.fn()}
+        onKillOrphan={vi.fn()}
+        onOpenHarnessSettings={vi.fn()}
+        onTakeoverAgent={vi.fn().mockResolvedValue(true)}
+        knownHomeIds={['h_here']}
+      />,
+    )
+    // master 行（interactive 运行中）与跨 home 行都不出现入口
+    expect(screen.queryByRole('button', { name: '进入会话' })).toBeNull()
+    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
   })
 })

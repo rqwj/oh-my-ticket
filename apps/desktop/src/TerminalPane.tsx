@@ -405,7 +405,9 @@ export function TerminalPane({
         )}
         {status === 'evicted' && <span className="muted">本窗口已停止跟随，可在原地接管</span>}
         <span className="row-spacer" />
-        {ended && onResumeSession && (
+        {/* §89 F-TERM-106：恢复沿用原 role——takeover 会话的续接是再接管
+            （裁决完成后经「进入会话」），不提供 master 的「恢复会话」 */}
+        {ended && role !== 'takeover' && onResumeSession && (
           <button className="chip active" onClick={() => onResumeSession(execId)}>
             恢复会话
           </button>

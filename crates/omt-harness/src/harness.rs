@@ -170,6 +170,10 @@ pub struct HarnessDescriptor {
     /// 子命令前缀（F-ACC-7：`--auto`/`-f` 均为 `opencode run` 的子命令
     /// flag，缺 `run` 时根命令不识别 → 打印帮助退出 1）。omp 无子命令。
     pub argv_prefix: &'static [&'static str],
+    /// 交互（TUI）模式的子命令前缀（§89 F-TERM-116）：headless 的 `run`
+    /// 是一次性执行，TUI 要回到根命令。目前只有 opencode 不同于 argv_prefix
+    ///（其余为空）。U15 的 spike 会复核各家的 TUI 续接参数。
+    pub interactive_argv_prefix: &'static [&'static str],
     /// 无头/一次性模式 flag（F-ACC-12：omp 不加 `-p` 会起 TUI，向无终端
     /// 的管道发能力查询序列后挂起）。opencode 的 `run` 子命令本身即一次性。
     pub headless_flags: &'static [&'static str],
@@ -222,6 +226,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         unattended_flag: &["--auto"],
         prompt_channel: PromptChannel::FileAttach,
         argv_prefix: &["run"],
+        interactive_argv_prefix: &[],
         headless_flags: &[],
         login_args: &["auth", "login"],
         model_args: &["--model"],
@@ -243,6 +248,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         unattended_flag: &["--approval-mode=yolo"],
         prompt_channel: PromptChannel::Argv,
         argv_prefix: &[],
+        interactive_argv_prefix: &[],
         headless_flags: &["-p"],
         login_args: &[],
         model_args: &["--model"],
@@ -263,6 +269,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         unattended_flag: &[],
         prompt_channel: PromptChannel::Argv,
         argv_prefix: &[],
+        interactive_argv_prefix: &[],
         // --approve（信任项目文件）是 MCP 注入的硬前提——pi mcp add 实测
         // 提示「项目未受信则 .pi/mcp.json 被忽略」，漏掉即重演 F-ACC-9
         // 式静默无工具。位置参数消息无 lstat 行为（长 prompt 可直传）。
@@ -288,6 +295,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         unattended_flag: &["--dangerously-skip-permissions"],
         prompt_channel: PromptChannel::Argv,
         argv_prefix: &[],
+        interactive_argv_prefix: &[],
         headless_flags: &["-p"],
         login_args: &[],
         model_args: &["--model"],
@@ -456,6 +464,8 @@ pub struct LaunchPlan {
     pub prompt_channel: PromptChannel,
     /// 子命令前缀（descriptor 静态值，如 opencode 的 `run`）
     pub argv_prefix: Vec<String>,
+    /// 交互（TUI）模式子命令前缀（§89 F-TERM-116：opencode TUI 回根命令）
+    pub interactive_argv_prefix: Vec<String>,
     /// 无头模式 flag（descriptor 静态值，如 omp 的 `-p`）
     pub headless_flags: Vec<String>,
     /// 指定模型的 flag（descriptor 静态值，两家同为 --model）
@@ -512,6 +522,11 @@ pub fn resolve_launch(runtime_dir: &Path, provider_id: &str) -> Result<LaunchPla
         prompt_channel: descriptor.prompt_channel,
         argv_prefix: descriptor
             .argv_prefix
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        interactive_argv_prefix: descriptor
+            .interactive_argv_prefix
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
@@ -625,7 +640,9 @@ pub fn compose_interactive_args(
     injection_args: &[String],
     system_prompt: Option<&str>,
 ) -> Vec<String> {
-    let mut args = plan.argv_prefix.clone();
+    // §89 F-TERM-116：TUI 用交互前缀（opencode 不带 `run`——那是一次性
+    // 执行模式，会把接管/主 agent 终端变成跑完即退的命令）
+    let mut args = plan.interactive_argv_prefix.clone();
     args.extend(plan.extra_args.iter().cloned());
     if let Some(model) = model {
         args.extend(plan.model_args.iter().map(|s| (*s).to_string()));
@@ -1092,6 +1109,11 @@ mod tests {
             env: Default::default(),
             prompt_channel: d.prompt_channel,
             argv_prefix: d.argv_prefix.iter().map(|s| (*s).to_string()).collect(),
+            interactive_argv_prefix: d
+                .interactive_argv_prefix
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             headless_flags: d.headless_flags.iter().map(|s| (*s).to_string()).collect(),
             model_args: d.model_args.iter().map(|s| (*s).to_string()).collect(),
             json_args: d.json_args.iter().map(|s| (*s).to_string()).collect(),
@@ -1398,6 +1420,7 @@ mod tests {
             env: BTreeMap::new(),
             prompt_channel: PromptChannel::Argv,
             argv_prefix: vec![],
+            interactive_argv_prefix: vec![],
             headless_flags: vec!["-p".to_string()],
             model_args: vec!["--model".to_string()],
             json_args: vec![],
@@ -1487,6 +1510,7 @@ mod tests {
             env: BTreeMap::new(),
             prompt_channel: PromptChannel::Argv,
             argv_prefix: vec![],
+            interactive_argv_prefix: vec![],
             headless_flags: vec!["-p".to_string()],
             model_args: vec!["--model".to_string()],
             json_args: vec![],
@@ -1512,6 +1536,7 @@ mod tests {
             env: BTreeMap::new(),
             prompt_channel: PromptChannel::Argv,
             argv_prefix: vec![],
+            interactive_argv_prefix: vec![],
             headless_flags: vec!["-p".to_string(), "--approve".to_string()],
             model_args: vec!["--model".to_string()],
             json_args: vec!["--mode".to_string(), "json".to_string()],
@@ -1586,6 +1611,7 @@ mod tests {
             env: BTreeMap::new(),
             prompt_channel: PromptChannel::FileAttach,
             argv_prefix: vec!["run".to_string()],
+            interactive_argv_prefix: vec![],
             headless_flags: vec![],
             model_args: vec!["--model".to_string()],
             json_args: vec![],
@@ -1688,6 +1714,7 @@ mod tests {
             env,
             prompt_channel: PromptChannel::Argv,
             argv_prefix: vec![],
+            interactive_argv_prefix: vec![],
             headless_flags: vec![],
             model_args: vec!["--model".to_string()],
             json_args: vec![],
@@ -1713,6 +1740,7 @@ mod tests {
             env,
             prompt_channel: PromptChannel::Argv,
             argv_prefix: vec![],
+            interactive_argv_prefix: vec![],
             headless_flags: vec![],
             model_args: vec!["--model".to_string()],
             json_args: vec![],

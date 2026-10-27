@@ -450,6 +450,7 @@ pub fn append_exec(
     }
     // update_json 的闭包无法带出错误原因——锁内标记、锁外成文
     let mut orphan_rejected = false;
+    let mut decision_pending = false;
     let (record, outcome) = update_json(&path, |agent: &mut AgentRecord| {
         if agent.id != agent_id || agent.harness != harness {
             return false;
@@ -463,6 +464,13 @@ pub fn append_exec(
         }
         if agent.attachment == AgentAttachment::Orphan {
             orphan_rejected = true;
+            return false;
+        }
+        // §89 F-TERM-114 / R22：待裁决窗口在锁内拦截——覆盖桌面端派发、
+        // 恢复、MCP/CLI 续跑全部追加路径（裁决完成前任何以它为目标的派发
+        // 都被拒绝），也封掉 flock 外预读的 TOCTOU
+        if agent.execs.iter().any(|e| e.pending_status_decision) {
+            decision_pending = true;
             return false;
         }
         agent.execs.push(ExecRecord {
@@ -495,6 +503,11 @@ pub fn append_exec(
         if orphan_rejected {
             return Err(format!(
                 "append_exec: agent {agent_id} 处于不受控态（pid 存活）——请先强制终止再续跑"
+            ));
+        }
+        if decision_pending {
+            return Err(format!(
+                "append_exec: agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态"
             ));
         }
         return Err(format!(
@@ -2549,6 +2562,52 @@ mod tests {
         let listed: Vec<_> = list_agents(runtime, home).unwrap().0;
         let listed = listed.iter().find(|a| a.id == legacy_id).unwrap();
         assert_eq!(listed.parent, migrated.parent);
+    }
+
+    /// §89 F-TERM-117（P2 变异）：append_exec 不得覆盖既有 parent——续跑/
+    /// 接管追加的 exec 都沿用 agent 级父子关系（KTD8：parent 是 agent 级）。
+    #[test]
+    fn append_exec_preserves_existing_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_ap";
+        let agent = register_agent(runtime, home, "pi", {
+            let mut e = plain_new_exec("exec-ap-1");
+            e.parent = Some(AgentParent {
+                home_id: "h_master_home".into(),
+                agent_id: "agent-master-ap".into(),
+            });
+            e
+        })
+        .unwrap();
+        update_agent_status(
+            runtime,
+            home,
+            &agent.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+        // 追加时 NewExec.parent 给了完全不同的值——不得写入
+        append_exec(runtime, home, &agent.id, "pi", {
+            let mut e = plain_new_exec("exec-ap-2");
+            e.parent = Some(AgentParent {
+                home_id: "h_evil".into(),
+                agent_id: "agent-evil".into(),
+            });
+            e
+        })
+        .unwrap();
+        let agent = get_agent(runtime, home, &agent.id).unwrap().unwrap();
+        assert_eq!(
+            agent.parent,
+            Some(AgentParent {
+                home_id: "h_master_home".into(),
+                agent_id: "agent-master-ap".into()
+            }),
+            "追加 exec 不得改写 agent 级 parent"
+        );
+        assert_eq!(agent.execs.len(), 2);
     }
 
     /// U13/KTD18：待裁决标记的清除——首清 true、再清幂等 false；不存在的

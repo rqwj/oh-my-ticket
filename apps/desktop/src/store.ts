@@ -429,6 +429,9 @@ export interface TreeState {
   legacyUnmigrated: LegacyUnmigrated | null
   /** §41：agent.json 已损坏的 agent（目录 + 留证文件名） */
   corruptAgents: CorruptAgent[]
+  /** §89 F-TERM-107：当前 home 的 node/tree 是否已完成首次成功拉取——
+   *  裁决对话框凭它区分「节点还没加载」（不清除标记）与「节点已删除」 */
+  nodesLoaded: boolean
   /** U12/KTD8：跨 home 子 agent（其他 home 里 parent 指向本 home） */
   crossHomeChildren: CrossHomeChild[]
   /** §47：强制删除时被放弃的租约通知（应用级，逐条关闭；换 home 不清） */
@@ -478,6 +481,7 @@ const INITIAL: TreeState = {
   legacyUnmigrated: null,
   corruptAgents: [],
   crossHomeChildren: [],
+  nodesLoaded: false,
   leaseNotices: [],
   selectedAgentId: null,
   unviewedFailedIds: [],
@@ -1432,6 +1436,7 @@ export function useTreeStore() {
       setState(s => ({
         ...s,
         nodes: trees,
+        nodesLoaded: true,
         error: null,
         // §57 F-SP2-11 / CF2：成功的节点拉取 = 用户确认过实际状态——清普通
         // error；粘性 timeoutNotice 只在「同 home 且本次拉取是在超时之后
@@ -1562,6 +1567,7 @@ export function useTreeStore() {
         activeHome: home,
         selectedId: null,
         nodes: [],
+        nodesLoaded: false,
         runs: [],
         filters: {},
         // U5：切换 home 重置 agents 视图态（尾窗按 execId 键控，跨 home 保留）
@@ -1855,6 +1861,7 @@ export function useTreeStore() {
           legacyUnmigrated: null,
           corruptAgents: [],
           crossHomeChildren: [],
+          nodesLoaded: false,
         }))
         try {
           window.localStorage.removeItem(LAST_HOME_KEY)

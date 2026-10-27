@@ -1152,8 +1152,30 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         text.contains("terminalMasterDispatch") && text.contains("派发策略"),
         "拒绝信息点名开关并指向设置入口：{text}"
     );
-    // 打开开关（不重启终端 / mcp）：下一次派发成功
+    // §89 F-TERM-111（M5a）：allowFromMcp=true 也不放行关着开关的 master
+    //（变异「闸门回落到全局开关」在此失败）
     std::fs::create_dir_all(ctx.runtime_dir.join("exec")).unwrap();
+    std::fs::write(
+        ctx.runtime_dir.join("exec/policy.json"),
+        r#"{"allowFromMcp": true, "harnesses": ["pi"]}"#,
+    )
+    .unwrap();
+    let result = call_tool(
+        &mut mcp,
+        "exec__start",
+        json!({"homeId": home_id, "harness": "pi", "nodeId": ticket}),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("terminalMasterDispatch"),
+        "master 授权只看 terminalMasterDispatch（allowFromMcp=true 不放行）：{text}"
+    );
+    // 还原 allowFromMcp=false（后续「外部客户端被拦」的断言依赖默认关闭）
+    std::fs::remove_file(ctx.runtime_dir.join("exec/policy.json")).unwrap();
+    // 打开开关（不重启终端 / mcp）：下一次派发成功
     std::fs::write(
         ctx.runtime_dir.join("exec/desktop.json"),
         r#"{"terminalMasterDispatch": true}"#,
@@ -1170,9 +1192,13 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         outcome["execId"].as_str().is_some_and(|v| !v.is_empty()),
         "派发成功返回 execId：{outcome}"
     );
-    // KTD6：master 派出的子 agent 不得继承身份标记——假 pi 落盘的环境快照
-    //（cwd = 工作区根）里不能有 OMT_MASTER_EXEC / OMT_EXEC_ID
-    let workspace_root = std::path::Path::new(ctx.home_str()).parent().unwrap();
+    // KTD6 / §89 F-TERM-108：master 派出的子 agent 不得继承 master 标记。
+    // cwd = workspace_root_of(home)（执行器同款推导——测试 home 目录名不是
+    // `.omt` 时根就是 home 本身）；OMT_EXEC_ID 是子 agent 自己的嵌套标记，
+    // 必须在（删掉清洗的变异在「不得出现 OMT_MASTER_EXEC」与「必须在
+    // OMT_EXEC_ID」两处都被咬住）
+    let workspace_root =
+        omt_exec::executor::workspace_root_of(std::path::Path::new(ctx.home_str()));
     let snapshot = workspace_root.join("env-snapshot.txt");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !snapshot.is_file() && std::time::Instant::now() < deadline {
@@ -1180,8 +1206,12 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
     }
     let snapshot = std::fs::read_to_string(&snapshot).unwrap_or_default();
     assert!(
-        !snapshot.contains("OMT_MASTER_EXEC") && !snapshot.contains("OMT_EXEC_ID"),
-        "子 agent 环境不得携带身份标记：{snapshot}"
+        !snapshot.contains("OMT_MASTER_EXEC"),
+        "子 agent 环境不得继承 master 标记：{snapshot}"
+    );
+    assert!(
+        snapshot.lines().any(|l| l.starts_with("OMT_EXEC_ID=")),
+        "子 agent 必须带自己的嵌套标记：{snapshot}"
     );
     // 外部 MCP 客户端（无 master 身份）：terminalMasterDispatch=true 不放行
     // allowFromMcp=false 的普通会话（KTD7：两个开关相互独立）
@@ -1230,6 +1260,17 @@ fn daemon_restart_reconnects_on_next_call() {
         &ctx.runtime_dir,
         std::time::Duration::from_secs(20)
     ));
+    // §89 F-TERM-111（M7）：断线后的**写**调用不自动重放——半途失败的
+    // 写结果不可知，交还调用方（变异「写也重放」会在这里返回成功）
+    let write_result = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": "h_any", "changes": {"type": "ticket", "title": "replay-probe"}}),
+    );
+    assert_eq!(
+        write_result["result"]["isError"], true,
+        "断线期间的写调用必须报错而非重放：{write_result}"
+    );
     let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon 回来");

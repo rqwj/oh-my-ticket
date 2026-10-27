@@ -544,6 +544,13 @@ pub async fn takeover_decision_clear(exec_id: String) -> Result<(), String> {
         let runtime_dir = crate::daemon::runtime_dir();
         let loc = omt_exec::control::find_exec(&runtime_dir, &exec_id)?
             .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+        // §89 F-TERM-120(1)：只清接管 exec 的待裁决标记——不接受任意 exec id
+        // 对记录面的无差别写入
+        if loc.exec.role != omt_exec::agents::ExecRole::Takeover
+            && !loc.exec.pending_status_decision
+        {
+            return Err(format!("exec {exec_id} 不是接管会话，无待裁决标记"));
+        }
         omt_exec::agents::clear_pending_status_decision(
             &runtime_dir,
             &loc.home_id,

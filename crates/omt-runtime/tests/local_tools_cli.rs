@@ -293,3 +293,23 @@ fn forged_master_marker_denies_dispatch_as_nested() {
         .unwrap();
     assert!(out.status.success());
 }
+
+/// §89 F-TERM-111（M8）：伪造 master 标记对 exec/stop 同样按嵌套处理——
+/// LocalImpl 的逐次校验覆盖 start 与 stop 两个动词（变异「stop 跳过 master
+/// 校验」在此失败）。
+#[test]
+fn forged_master_marker_denies_stop_too() {
+    let ctx = TestCtx::spawn_named("local-cli-forged-master-stop");
+    let out = std::process::Command::new(omt_path())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(["exec", "stop", "exec-anything"])
+        .env("OMT_RUNTIME_DIR", &ctx.runtime_dir)
+        .env("OMT_MASTER_EXEC", "h_ghost/agent-none/exec-none")
+        .output()
+        .expect("run omt");
+    assert_eq!(out.status.code(), Some(3));
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED");
+    assert_eq!(problem["details"]["field"], "nestedDispatch");
+}

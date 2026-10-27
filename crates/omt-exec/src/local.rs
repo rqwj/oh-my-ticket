@@ -149,7 +149,52 @@ pub fn validate_master_identity(
             identity.exec_id
         ));
     }
+    // §89 F-TERM-109：标记绑定调用进程——本进程的祖先链必须包含该 master
+    // 的 shim（harness 与注入的 omt mcp 桥都是 shim 的后代）。平行进程从
+    // agent 记录里捡到一个活 master 的三段 id 不足以通过校验。
+    let Some(shim_pid) = exec.shim_pid else {
+        return Err(format!(
+            "master 标记指向的 exec {} 没有 shim 身份，拒绝",
+            identity.exec_id
+        ));
+    };
+    if !crate::executor::ancestor_pids().contains(&shim_pid) {
+        return Err(format!(
+            "master 标记与调用进程不符（本进程不是 exec {} 的 shim 的后代）",
+            identity.exec_id
+        ));
+    }
     Ok(identity)
+}
+
+/// §89 F-TERM-110：校验通过的 master 只能停止**自己派出的子 agent**——
+/// 目标 exec 所在 agent 的 parent 必须指向该 master（R30 同一父子口径）。
+/// 不限范围的 stop 会把可被提示注入的 LLM 主 agent 变成全局终止开关
+///（别的终端主 agent、桌面端启动的 exec 都不该被它停掉）。
+pub fn master_may_stop(
+    runtime_dir: &Path,
+    master: &MasterIdentity,
+    exec_id: &str,
+) -> Result<(), Problem> {
+    let Some(loc) = crate::control::find_exec(runtime_dir, exec_id).map_err(io)? else {
+        // exec 不存在——交给 exec_stop 的 NOT_FOUND 语义
+        return Ok(());
+    };
+    let parent_matches = loc
+        .agent
+        .parent
+        .as_ref()
+        .is_some_and(|p| p.home_id == master.home_id && p.agent_id == master.agent_id);
+    if !parent_matches {
+        return Err(Problem::with_details(
+            "POLICY_DENIED",
+            format!("终端主 agent 只能停止自己派出的子 agent（exec {exec_id} 不属于它）"),
+            |d| {
+                d.insert("field".into(), "masterStopScope".into());
+            },
+        ));
+    }
+    Ok(())
 }
 
 /// 本地工具路径的 harness 投影：与桌面端设置页同源，但 env 只给键名、extraArgs
@@ -389,12 +434,13 @@ pub fn exec_start(
         (None, Some(run)) => LaunchTarget::Run(run),
         _ => return Err(invalid("nodeId", "nodeId 与 runId 必须且只能给一个")),
     };
-    // 先判 policy（不碰 daemon）：被拒的请求不留任何痕迹。KTD7：Mcp 来源且
-    // master 身份已校验时，授权读 desktop.json 的 terminalMasterDispatch，
-    // 不看 allowFromMcp；白名单照常生效。其余来源（含 master 进程里的 CLI
-    // 调用）走原有 check_launch。
+    // 先判 policy（不碰 daemon）：被拒的请求不留任何痕迹。KTD7 / §89
+    // F-TERM-105：master 身份已校验时**不论来源**（MCP 桥或它自己的 Bash
+    // 里跑 omt CLI）授权都读 desktop.json 的 terminalMasterDispatch，
+    // 不看 allowFromMcp / allowFromCli——否则开关对 master 形同虚设；
+    // 白名单照常生效。其余调用方走原有 check_launch。
     let policy = crate::policy::load(&ctx.runtime_dir)?;
-    if origin == LaunchOrigin::Mcp && master.is_some() {
+    if master.is_some() {
         let settings = crate::desktop_settings::load(&ctx.runtime_dir).settings;
         crate::policy::check_launch_master(&settings, &policy, harness)
             .map_err(|d| d.into_problem())?;
@@ -732,6 +778,56 @@ mod tests {
         );
     }
 
+    /// §89 F-TERM-109：master 标记绑定调用进程——shim 活着但**不是本进程
+    /// 的祖先**（平行进程捡到三段 id）也必须拒绝。
+    #[test]
+    fn validate_master_identity_binds_to_caller_ancestry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        // 一个真实存活、但与测试进程无血缘的子进程
+        let mut stranger = std::process::Command::new("/usr/bin/yes")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn stranger");
+        let stranger_pid = stranger.id();
+        let agent_id = seed_master_exec(
+            rt,
+            "h_anc",
+            "exec-anc",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Master,
+            stranger_pid,
+        );
+        let err = validate_master_identity(
+            rt,
+            &format!("h_anc/{agent_id}/exec-anc"),
+            Some("master:exec-anc"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("后代") || err.contains("不符"),
+            "非 shim 后代的调用必须被拒：{err}"
+        );
+        // 对照：shim 指向测试进程自己（祖先链含自身）——放行
+        let self_id = seed_master_exec(
+            rt,
+            "h_anc",
+            "exec-self",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Master,
+            std::process::id(),
+        );
+        assert!(validate_master_identity(
+            rt,
+            &format!("h_anc/{self_id}/exec-self"),
+            Some("master:exec-self")
+        )
+        .is_ok());
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+    }
+
     /// KTD7：master 派发的授权开关——terminalMasterDispatch 关闭时拒绝并指
     /// 向设置；开启时白名单照常生效。
     #[test]
@@ -788,9 +884,18 @@ mod tests {
         assert_eq!(err.details.as_ref().unwrap()["field"], "harnesses");
         assert!(err.message.contains("白名单"), "{}", err.message);
 
-        // master 身份 + CLI 来源：照旧走 allowFromCli（master 开关只改 Mcp 分支）
+        // §89 F-TERM-105：master 不论来源都读 terminalMasterDispatch——CLI
+        // 直调在开关开启时也通过授权（此测试里开关已开），继续走到 home
+        // 解析的失败（无 daemon：非 policy 拒绝）；无 master 的 CLI 仍走
+        // allowFromCli
         let err =
             exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args, Some(&identity)).unwrap_err();
+        assert_ne!(
+            err.details.as_ref().and_then(|d| d["field"].as_str()),
+            Some("allowFromCli"),
+            "master 的 CLI 直调不再受 allowFromCli 约束：{err:?}"
+        );
+        let err = exec_start(&ctx(tmp.path()), LaunchOrigin::Cli, &args, None).unwrap_err();
         assert_eq!(err.details.as_ref().unwrap()["field"], "allowFromCli");
     }
 

@@ -88,7 +88,19 @@ fn create_ticket_chain(ctx: &TestCtx, home: &str) -> String {
 
 /// 坐实一个活的 master exec 记录（interactive + master，shim 指向本测试
 /// 进程）。`live=false` 写不可存活的 pid。返回 agentId。
+/// master 派发授权开关（§89 F-TERM-105 起 CLI 来源同样受它约束——e2e
+/// 需要）。
+fn enable_terminal_master_dispatch(ctx: &TestCtx) {
+    std::fs::create_dir_all(ctx.runtime_dir.join("exec")).unwrap();
+    std::fs::write(
+        ctx.runtime_dir.join("exec/desktop.json"),
+        r#"{"terminalMasterDispatch": true}"#,
+    )
+    .unwrap();
+}
+
 fn seed_master_exec(ctx: &TestCtx, home: &str, exec_id: &str, live: bool) -> String {
+    enable_terminal_master_dispatch(ctx);
     let agent = omt_exec::agents::register_agent(
         &ctx.runtime_dir,
         home,
@@ -587,6 +599,31 @@ fn takeover_guards_reject_busy_and_sessionless_agents() {
     )
     .unwrap_err();
     assert!(err.contains("没有可续接"), "{err}");
+
+    // §89 F-TERM-118 T2：上一次接管待裁决——完成裁决前不能再进入会话
+    omt_exec::agents::update_exec(&ctx.runtime_dir, home, &busy.id, "exec-tk-busy", |e| {
+        e.pending_status_decision = true;
+    })
+    .unwrap();
+    // 手工补会话引用（update_exec 不写 agent 级字段——直接改 JSON）
+    let path = omt_exec::layout::agent_file(&ctx.runtime_dir, home, &busy.id).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["lastSessionId"] = serde_json::json!("s-guard");
+    std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+    let err = omt_exec::launch::takeover_agent(
+        &dummy,
+        &ctx.runtime_dir,
+        std::path::Path::new("/bin/true"),
+        home,
+        std::path::Path::new("/tmp/ws/.omt"),
+        &busy.id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("裁决"), "{err}");
 }
 
 /// U13/R22/R23：接管全链路——headless 子 agent 归档会话后 takeover_agent
@@ -601,7 +638,9 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         .expect("daemon");
     install_fake_pi_with_body(
         &ctx,
-        r#"echo '{"type":"session","id":"s-tk-1"}'; sleep 1; exit 0"#,
+        // headless 与交互两种模式共用：会话行只在 stdout 有管道时无害；env
+        // 快照每次覆盖（两个 exec 各写一次，断言读的是接管那次）
+        r#"echo '{"type":"session","id":"s-tk-1"}'; env > takeover-env.txt; sleep 1; exit 0"#,
     );
     let home = served_home_id(&ctx);
     let ticket = create_ticket_chain(&ctx, ctx.home_str());
@@ -653,6 +692,32 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
     assert_eq!(tk.agent_id, agent_id, "接管在同一 agent 上追加 exec");
     assert_ne!(tk.exec_id, agent.last_exec_id.clone().unwrap_or_default());
 
+    // §89 F-TERM-118 T6a：接管运行期间（harness 还活着）以该 agent 为目标
+    // 的续跑立即被拒——忙碌检查不靠竞态窗口
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--agent",
+            &agent_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "接管运行期间续跑必须立刻被拒：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // 记录与 argv：interactive + takeover；续接参数带归档会话；无无人值守参数
     let agent = wait_agent_settled(&ctx, &home, &agent_id);
     let exec = agent
@@ -663,6 +728,37 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
     assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
     assert_eq!(exec.role, omt_exec::agents::ExecRole::Takeover);
     assert!(exec.pending_status_decision, "接管终态必须落待裁决标记");
+    // §89 F-TERM-118 T3：交互接管的 argv 精确等于续接参数——多任何 flag
+    //（无人值守 / headless / json）都在此失败（pi 的无人值守 flag 为空，
+    // 所以逐词精确断言，不查具体 flag 名）
+    let header_text = std::fs::read_to_string(
+        std::path::Path::new(&ctx.runtime_dir)
+            .join("agents")
+            .join(&home)
+            .join(&agent_id)
+            .join(format!("{}.jsonl", tk.exec_id)),
+    )
+    .unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(header_text.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        header["argv"],
+        serde_json::json!(["--session", "s-tk-1"]),
+        "交互接管 argv 只含续接参数：{header}"
+    );
+    // §89 F-TERM-118 T4b：takeover harness 带 OMT_EXEC_ID（嵌套闸门照拦）、
+    // 不带 OMT_MASTER_EXEC（shim 变异注入 master 标记时在此失败）
+    let env_dump =
+        std::fs::read_to_string(std::path::Path::new(ctx.home_str()).join("takeover-env.txt"))
+            .unwrap_or_default();
+    assert!(
+        env_dump.lines().any(|l| l.starts_with("OMT_EXEC_ID=")),
+        "接管 harness 必须带嵌套标记：\n{env_dump}"
+    );
+    assert!(
+        !env_dump.contains("OMT_MASTER_EXEC"),
+        "接管 harness 不得带 master 标记：\n{env_dump}"
+    );
     let jsonl = std::fs::read_to_string(
         std::path::Path::new(&ctx.runtime_dir)
             .join("agents")
@@ -745,5 +841,380 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         "清除裁决后续跑应放行：{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    daemon.kill();
+}
+
+// ── §89 修复轮的守护用例 ──────────────────────────────────────────────────
+
+/// §89 F-TERM-105：授权开关对 master 的 CLI 直调同样生效——关着时它的
+/// Bash 里跑 `omt exec start` 也被 POLICY_DENIED 拒绝；打开后放行。
+/// （修复前 master 只有 MCP 来源读 terminalMasterDispatch，CLI 走
+/// allowFromCli 默认 true——开关形同虚设。）
+#[test]
+fn master_dispatch_via_cli_is_gated_by_terminal_master_dispatch() {
+    let ctx = TestCtx::spawn_named("f105-cli-master-gate");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi(&ctx);
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let master = seed_master_exec_no_switch(&ctx, &home, "exec-f105", true);
+    let marker = format!("{home}/{master}/exec-f105");
+
+    // 开关关着：CLI + 合法 master 标记 → POLICY_DENIED terminalMasterDispatch
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(out.status.code(), Some(3), "开关关闭时 CLI 直调必须被拒");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(
+        problem["details"]["field"], "terminalMasterDispatch",
+        "{problem}"
+    );
+
+    // 打开开关：同一命令放行（policy.allowFromCli 无关紧要——master 只看开关）
+    enable_terminal_master_dispatch(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert!(
+        out.status.success(),
+        "开关打开后 CLI 直调放行：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _child = wait_for_child(&ctx, &home, &since);
+    daemon.kill();
+}
+
+/// seed_master_exec 的不动 desktop.json 变体（F-TERM-105 用例要测「关着」）。
+fn seed_master_exec_no_switch(ctx: &TestCtx, home: &str, exec_id: &str, live: bool) -> String {
+    let agent = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        home,
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: exec_id.into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .expect("register master agent");
+    let pid = if live { std::process::id() } else { 999_999 };
+    let start = omt_exec::executor::process_start_identity(pid).ok();
+    omt_exec::agents::update_exec(&ctx.runtime_dir, home, &agent.id, exec_id, |e| {
+        e.shim_pid = Some(pid);
+        e.shim_start_id = start;
+    })
+    .expect("record shim identity");
+    omt_exec::agents::update_agent_status(
+        &ctx.runtime_dir,
+        home,
+        &agent.id,
+        omt_exec::agents::AgentRecordStatus::Running,
+        omt_exec::agents::AgentAttachment::Live,
+    )
+    .expect("master running");
+    agent.id
+}
+
+/// §89 F-TERM-111(M13/M4c)：真实交互式 master shim 的注入守护——launch
+/// 全链路（真 shim + PTY + 假 claude），harness 落盘自己的 env 与 argv：
+/// master 必须带 OMT_MASTER_EXEC=<homeId>/<agentId>/<execId> 且**没有**
+/// OMT_EXEC_ID。（变异：shim 给 master 注 OMT_EXEC_ID / 两处清洗同删时
+/// 在此失败。）
+#[test]
+fn real_master_shim_injects_master_marker_not_nested() {
+    let ctx = TestCtx::spawn_named("f111-real-shim-env");
+    let runtime = ctx.runtime_dir.clone();
+    // 假 claude：把 env 与 argv 落进 cwd（= 工作区根）后退出
+    let fake = ctx.dir.path().join("fake-claude");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nenv > master-env.txt\nprintf 'ARG:%s\\n' \"$@\" >> master-env.txt\nexit 0\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omt_harness::harness::upsert_config(
+        &runtime,
+        "claude",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: fake.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+
+    let home_path = ctx.home_str().to_string();
+    let home = "h_f111";
+    let omt_bin = omt_path();
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    let outcome = omt_exec::launch::start(
+        &dummy,
+        &omt_exec::launch::LaunchRequest {
+            runtime_dir: &runtime,
+            omt_bin: &omt_bin,
+            home_id: home,
+            home_path: std::path::Path::new(&home_path),
+            target: omt_exec::executor::LaunchTarget::Workspace,
+            origin: omt_exec::policy::LaunchOrigin::Desktop,
+            harness: "claude",
+            unattended: false,
+            model: None,
+            resume_session: None,
+            target_agent_id: None,
+            parent: None,
+            max_duration: None,
+            mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
+            role: omt_exec::agents::ExecRole::Master,
+            master_dispatch: false,
+        },
+    )
+    .expect("交互式 master 应能启动");
+
+    // shim 异步收口——等 env 快照出现（cwd = 工作区根 = home 目录本身）
+    let snapshot = std::path::Path::new(&home_path).join("master-env.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !snapshot.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let dump = std::fs::read_to_string(&snapshot).unwrap_or_default();
+    let expected_marker = format!(
+        "OMT_MASTER_EXEC={}/{}/{}",
+        home, outcome.agent_id, outcome.exec_id
+    );
+    assert!(
+        dump.lines().any(|l| l == expected_marker),
+        "master harness 必须带 OMT_MASTER_EXEC 三段标记：\n{dump}"
+    );
+    assert!(
+        !dump.contains("OMT_EXEC_ID="),
+        "master harness 不得带嵌套标记 OMT_EXEC_ID：\n{dump}"
+    );
+    // 等 shim 收口，避免悬挂进程
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let agent = omt_exec::agents::get_agent(&runtime, home, &outcome.agent_id)
+            .unwrap()
+            .unwrap();
+        let exec = &agent.execs[0];
+        if !omt_exec::control::shim_alive(exec) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// §89 F-TERM-110：master 的 exec/stop 只对**自己派出的子 agent** 放行——
+/// 停别人的 exec 返回 POLICY_DENIED masterStopScope；停 parent 指向自己
+/// 的子 agent 不被该闸门拦。
+#[test]
+fn master_stop_is_scoped_to_own_children() {
+    let ctx = TestCtx::spawn_named("f110-stop-scope");
+    let home = "h_f110";
+    let master = seed_master_exec_no_switch(&ctx, home, "exec-f110", true);
+    let marker = format!("{home}/{master}/exec-f110");
+    // 无关的 exec（不属于 master）
+    let _stranger = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        home,
+        "pi",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-stranger".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        },
+    )
+    .unwrap();
+    let out = run_cli(
+        &ctx,
+        &["--home", home, "exec", "stop", "exec-stranger"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(out.status.code(), Some(3), "master 停别人的 exec 必须被拒");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "masterStopScope", "{problem}");
+
+    // 自己派出的子 agent（parent 指向 master）：闸门放行（exec 已终态，
+    // exec_stop 走它自己的语义——断言不再是 masterStopScope 拒绝）
+    let child = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        home,
+        "pi",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-own-kid".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: Some(omt_exec::agents::AgentParent {
+                home_id: home.to_string(),
+                agent_id: master.clone(),
+            }),
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        },
+    )
+    .unwrap();
+    let _ = child;
+    let out = run_cli(
+        &ctx,
+        &["--home", home, "exec", "stop", "exec-own-kid"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        !text.contains("masterStopScope"),
+        "自己的子 agent 不受范围闸门拦截：{text}"
+    );
+}
+
+/// §89 F-TERM-106：接管的「恢复会话」沿用原 role——待裁决期间拒绝恢复；
+/// 裁决清除后恢复产生的新 exec 仍是 takeover（拿不到 master 派发身份）。
+#[test]
+fn resume_of_takeover_keeps_role_and_respects_pending_decision() {
+    let ctx = TestCtx::spawn_named("f106-resume-role");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(
+        &ctx,
+        r#"echo '{"type":"session","id":"s-f106"}'; sleep 1; exit 0"#,
+    );
+    let home = served_home_id(&ctx);
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = outcome["agentId"].as_str().unwrap().to_string();
+    let _agent = wait_agent_settled(&ctx, &home, &agent_id);
+
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    let omt_bin = omt_path();
+    let tk = omt_exec::launch::takeover_agent(
+        &dummy,
+        &ctx.runtime_dir,
+        &omt_bin,
+        &home,
+        std::path::Path::new(ctx.home_str()),
+        &agent_id,
+        80,
+        24,
+        None,
+    )
+    .expect("takeover");
+    let _ = wait_agent_settled(&ctx, &home, &agent_id);
+
+    // 待裁决期间：恢复被拒（面板此时也不给「恢复会话」入口）
+    let err = omt_exec::launch::resume_terminal(
+        &dummy,
+        &ctx.runtime_dir,
+        &omt_bin,
+        &home,
+        std::path::Path::new(ctx.home_str()),
+        &agent_id,
+        &tk.exec_id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("裁决"), "{err}");
+
+    // 裁决清除后：恢复成功，但新 exec 仍是 takeover——不是 master
+    omt_exec::agents::clear_pending_status_decision(
+        &ctx.runtime_dir,
+        &home,
+        &agent_id,
+        &tk.exec_id,
+    )
+    .unwrap();
+    let resumed = omt_exec::launch::resume_terminal(
+        &dummy,
+        &ctx.runtime_dir,
+        &omt_bin,
+        &home,
+        std::path::Path::new(ctx.home_str()),
+        &agent_id,
+        &tk.exec_id,
+        80,
+        24,
+        None,
+    )
+    .expect("裁决清除后恢复应成功");
+    let agent = wait_agent_settled(&ctx, &home, &agent_id);
+    let exec = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == resumed.exec_id)
+        .unwrap();
+    assert_eq!(exec.role, omt_exec::agents::ExecRole::Takeover);
+    assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
     daemon.kill();
 }

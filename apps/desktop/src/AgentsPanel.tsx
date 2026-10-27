@@ -306,6 +306,8 @@ interface Props {
   onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
   /** U13/KTD18：裁决完成 / 自动清除后重拉 agents */
   onRefreshAgents?: () => void
+  /** §89 F-TERM-107：当前 home 的节点树是否已加载（裁决对话框的守卫） */
+  nodesLoaded?: boolean
 }
 
 export function AgentsPanel({
@@ -341,6 +343,7 @@ export function AgentsPanel({
   onTakeoverAgent,
   onUpdateNodeStatus,
   onRefreshAgents,
+  nodesLoaded = false,
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -662,11 +665,14 @@ export function AgentsPanel({
   }, [selectedAgentId, agents, homeId])
 
   // U12/KTD8：父子嵌套。本 home 的子 agent（parent 指向本 home 的存活父）
-  // 与跨 home 子 agent 都挂在父行下；父级已删除的子 agent 升到顶层并标注。
+  // 与跨 home 子 agent 都挂在父行下（递归——孙辈也能显示，§89 F-TERM-112）。
+  // 父级已删除：本 home 子 agent 留在正常分组渲染、带「父级已删除」标注
+  //（只画一次）；跨 home 子 agent 单独一块（它们的记录不属本 home 存储）。
   const agentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents])
   const nested = useMemo(() => {
     const childRowsByParent = new Map<string, Array<{ agent: AgentRecord; homeId: string | null }>>()
-    const orphanedRows: Array<{ agent: AgentRecord; homeId: string | null }> = []
+    const orphanedForeign: Array<{ agent: AgentRecord; homeId: string | null }> = []
+    const orphanedLocalIds = new Set<string>()
     const attach = (parentId: string, row: { agent: AgentRecord; homeId: string | null }) => {
       const list = childRowsByParent.get(parentId) ?? []
       list.push(row)
@@ -677,19 +683,19 @@ export function AgentsPanel({
       // 只认 parent 指向本 home 的记录（本 home 列表才能提供父行）
       if (!parent || parent.homeId !== homeId) continue
       if (agentIds.has(parent.agentId)) attach(parent.agentId, { agent, homeId: null })
-      else orphanedRows.push({ agent, homeId: null })
+      else orphanedLocalIds.add(agent.id)
     }
     for (const entry of crossHomeChildren) {
       const parent = entry.agent.parent
       if (parent && agentIds.has(parent.agentId)) attach(parent.agentId, { agent: entry.agent, homeId: entry.homeId })
-      else orphanedRows.push({ agent: entry.agent, homeId: entry.homeId })
+      else orphanedForeign.push({ agent: entry.agent, homeId: entry.homeId })
     }
     // 本 home 里「是别人的子 agent」的集合——顶层分组要排除它们
     const childIds = new Set<string>()
     for (const rows of childRowsByParent.values()) {
       for (const row of rows) if (row.homeId === null) childIds.add(row.agent.id)
     }
-    return { childRowsByParent, orphanedRows, childIds }
+    return { childRowsByParent, orphanedForeign, orphanedLocalIds, childIds }
   }, [agents, agentIds, crossHomeChildren, homeId])
   /** R30：停止主 agent 时先问是否一并停止运行中的子 agent。 */
   const stopAgentWithChildren = async (agent: AgentRecord, execId: string) => {
@@ -759,6 +765,15 @@ export function AgentsPanel({
   }
   const selected = agents.find(a => a.id === selectedAgentId) ?? null
   const selectedExec = selected ? latestExecOf(selected) : null
+  // §89 F-TERM-106/115：已结束的接管会话切回 transcript（F3）；master
+  // 终端保留最后一屏（R28）
+  const selectedTakeoverEnded =
+    selected !== null
+    && selectedExec !== null
+    && selectedExec.mode === 'interactive'
+    && selectedExec.role === 'takeover'
+    && selected.status !== 'running'
+    && selected.status !== 'starting'
   const selectedStat = selectedExec?.runId ? stats[selectedExec.runId] : undefined
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
@@ -840,8 +855,10 @@ export function AgentsPanel({
           )}
           {/* U12：父级已删除的子 agent 升顶层时的标注 */}
           {parentDeleted && <span className="chip child-scope-chip">父级已删除</span>}
-          {/* U13/R22：接管中——行级标注（嵌套位置不变，面板侧自动切为终端） */}
-          {exec?.mode === 'interactive' && exec?.role === 'takeover' && (
+          {/* U13/R22：接管中——只在接管 exec 存活期间标注（§89 F-TERM-115：
+              已结束的接管不再挂「接管中」，入口也随之回来） */}
+          {exec?.mode === 'interactive' && exec?.role === 'takeover'
+            && (agent.status === 'running' || agent.status === 'starting') && (
             <span className="chip child-scope-chip">接管中</span>
           )}
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
@@ -865,9 +882,16 @@ export function AgentsPanel({
             <ConfirmStopButton claimed={claimed} onConfirm={() => void stopAgentWithChildren(agent, exec.execId)} />
           )}
           {/* U13/R22：进入会话——已停止的子 agent 就地接管（跨 home 行属于
-              它自己的工作区，不给入口；交互 exec 中的 agent 已在终端里；
-              运行中 AE4 置灰、孤儿置灰指路强制终止——都渲染入口并给原因） */}
-          {foreignHome === null && onTakeoverAgent && exec?.mode !== 'interactive' && (
+              它自己的工作区，不给入口）。agent 还在活跃交互会话（master 终端
+              或接管运行中）时它已在终端里、不给入口；接管结束后入口回来
+              （§89 F-TERM-115）。运行中 AE4 置灰、孤儿置灰指路强制终止——
+              都渲染入口并给原因 */}
+          {/* §89 F-TERM-120(5)：主 agent 终端不是接管对象（服务端拒绝）——
+              入口也不给，它用 TerminalPane 的「恢复会话」 */}
+          {foreignHome === null && onTakeoverAgent
+            && !agent.execs.some(e => e.role === 'master')
+            && !(exec?.mode === 'interactive'
+              && (agent.status === 'running' || agent.status === 'starting')) && (
             <button
               className="chip agent-takeover-btn"
               disabled={takeoverEntry(agent).active === false}
@@ -944,6 +968,7 @@ export function AgentsPanel({
           <StatusDecisionDialog
             agents={agents}
             nodes={nodes}
+            nodesLoaded={nodesLoaded}
             onUpdateNodeStatus={onUpdateNodeStatus}
             onResolved={onRefreshAgents}
           />
@@ -967,13 +992,25 @@ export function AgentsPanel({
           </div>
         )}
         {(() => {
-          // 顶层行 = 非子 agent（子 agent 嵌套在父行下）；父级已删除的子
-          // agent（含跨 home）升到顶层并标注（U12/KTD8）
-          const renderWithChildren = (agent: AgentRecord) => (
-            <div key={agent.id} className="agent-nest">
-              {renderRow(agent)}
+          // 顶层行 = 非子 agent（子 agent 递归嵌套在父行下，孙辈可见）；
+          // 父级已删除的本 home 子 agent 留在正常分组（只画一次）并带标注；
+          // 跨 home 的孤儿单独一块（§89 F-TERM-112）
+          const renderWithChildren = (
+            agent: AgentRecord,
+            opts: { nestedFrom?: string | null; foreignHome?: string | null } = {},
+          ) => (
+            <div
+              key={`${opts.foreignHome ?? ''}/${agent.id}`}
+              className="agent-nest"
+            >
+              {renderRow(agent, {
+                nestedFrom: opts.nestedFrom ?? null,
+                foreignHome: opts.foreignHome ?? null,
+                // 本 home 父级已删除的子 agent 在正常分组渲染时带标注
+                parentDeleted: nested.orphanedLocalIds.has(agent.id),
+              })}
               {(nested.childRowsByParent.get(agent.id) ?? []).map(child =>
-                renderRow(child.agent, {
+                renderWithChildren(child.agent, {
                   nestedFrom: agent.id,
                   foreignHome: child.homeId,
                 }),
@@ -981,19 +1018,18 @@ export function AgentsPanel({
             </div>
           )
           const top = (list: AgentRecord[]) => list.filter(a => !nested.childIds.has(a.id))
-          const orphanedBlock = nested.orphanedRows.length > 0 ? (
-            <div className="agents-group-label">子 agent（父级已删除）</div>
-          ) : null
           return (
             <>
               {groups.active.length > 0 && <p className="agents-group-label">运行中</p>}
-              {top(groups.active).map(renderWithChildren)}
+              {top(groups.active).map(a => renderWithChildren(a))}
               {groups.orphan.length > 0 && <p className="agents-group-label">不受控（执行进程已丢失）</p>}
-              {groups.orphan.map(renderWithChildren)}
+              {top(groups.orphan).map(a => renderWithChildren(a))}
               {groups.finished.length > 0 && <p className="agents-group-label">已结束</p>}
-              {top(groups.finished).map(renderWithChildren)}
-              {orphanedBlock}
-              {nested.orphanedRows.map(row =>
+              {top(groups.finished).map(a => renderWithChildren(a))}
+              {nested.orphanedForeign.length > 0 && (
+                <p className="agents-group-label">跨工作区子 agent（父级已删除）</p>
+              )}
+              {nested.orphanedForeign.map(row =>
                 renderRow(row.agent, { foreignHome: row.homeId, parentDeleted: true }),
               )}
             </>
@@ -1004,7 +1040,8 @@ export function AgentsPanel({
         {resumeError && <p className="error-banner">{resumeError}</p>}
         {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
         {selected && selectedExec && <OriginChip origin={selectedExec.launchedBy} />}
-        {selected && selectedExec && selectedExec.mode === 'interactive' ? (
+        {selected && selectedExec && selectedExec.mode === 'interactive'
+          && !selectedTakeoverEnded ? (
           <TerminalPane
             key={selectedExec.execId}
             execId={selectedExec.execId}

@@ -984,6 +984,67 @@ impl std::fmt::Display for ProcessIdentityError {
     }
 }
 
+/// §89 F-TERM-109：当前进程的祖先 pid 链（含自身；到 pid 1 或读取失败为
+/// 止，迭代上限防病态环）。master 身份校验用它把「标记」绑定到调用进程——
+/// 只有该 master 的 shim 的后代（harness、注入的 omt mcp 桥）才能凭它派发，
+/// 平行进程捡到一个活 master 的三段 id 不足以通过校验。
+#[cfg(target_os = "macos")]
+pub fn ancestor_pids() -> Vec<u32> {
+    let mut chain = Vec::with_capacity(16);
+    let mut pid = std::process::id();
+    for _ in 0..128 {
+        chain.push(pid);
+        let pid_i = match i32::try_from(pid) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>();
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid_i,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size as i32,
+            )
+        };
+        if read != size as i32 {
+            break;
+        }
+        let info = unsafe { info.assume_init() };
+        let ppid = info.pbi_ppid;
+        if ppid == 0 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    chain
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ancestor_pids() -> Vec<u32> {
+    let mut chain = Vec::with_capacity(16);
+    let mut pid = std::process::id();
+    for _ in 0..128 {
+        chain.push(pid);
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            break;
+        };
+        let Some(ppid) = status.lines().find_map(|l| {
+            l.strip_prefix("PPid:")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        }) else {
+            break;
+        };
+        if ppid == 0 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    chain
+}
+
 /// errno 携带版（F-SP2-2）；`process_start_identity` 是它的 String 投影
 /// （launch.rs 的 `read_identity` 测试缝沿用 String）。
 #[cfg(target_os = "macos")]

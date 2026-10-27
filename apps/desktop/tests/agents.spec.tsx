@@ -1245,10 +1245,12 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
       knownHomeIds: ['h_here'],
       onStopAgent: noop,
     })
-    // 同 home 子 agent 与跨 home 子 agent 都嵌套在主行下（.agent-nest 内）
+    // 同 home 子 agent 与跨 home 子 agent 都嵌套在主行下——递归结构：
+    // 每行各有一个 .agent-nest 容器，三行都在最外层（主行）的容器内
     const nests = document.querySelectorAll('.agent-nest')
-    expect(nests.length).toEqual(1)
-    expect(nests[0].querySelectorAll('.agent-row').length).toEqual(3)
+    expect(nests.length).toEqual(3)
+    const outer = nests[0]
+    expect(outer.querySelectorAll('.agent-row').length).toEqual(3)
     // 跨 home 子行带标注；h_far 不在图标栏 → 点名
     expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
     // 跨 home 子行不可选中（展示面）
@@ -1272,6 +1274,63 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     const nests = document.querySelectorAll('.agent-nest')
     expect(nests.length).toEqual(1)
     expect(nests[0].querySelectorAll('.agent-row').length).toEqual(1)
+  })
+
+  it('§89 F-TERM-112：父级已删除的本 home 子 agent 只渲染一次（正常分组 + 标注）', async () => {
+    const child = makeAgent('a-dup', 'exec-dup', {
+      harness: 'pi',
+      parent: { homeId: 'h_home', agentId: 'a-gone' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [child],
+      crossHomeChildren: [],
+      knownHomeIds: ['h_home'],
+    })
+    expect(screen.getByText('父级已删除')).toBeTruthy()
+    expect(document.querySelectorAll('.agent-row').length).toEqual(1)
+  })
+
+  it('§89 F-TERM-112：orphan 状态的子 agent 嵌套在父行下，不在顶层重复', async () => {
+    const master = makeAgent('a-orp-m', 'exec-orp-m', { harness: 'claude' })
+    const orphanKid = makeAgent('a-orp-k', 'exec-orp-k', {
+      harness: 'pi',
+      attachment: 'orphan',
+      parent: { homeId: 'h_home', agentId: 'a-orp-m' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [master, orphanKid],
+      crossHomeChildren: [],
+    })
+    const nests = document.querySelectorAll('.agent-nest')
+    expect(nests.length).toEqual(2)
+    const outer = nests[0]
+    expect(outer.querySelectorAll('.agent-row').length).toEqual(2)
+    expect(document.querySelectorAll('.agent-row').length).toEqual(2)
+  })
+
+  it('§89 F-TERM-112：孙辈递归嵌套（子 agent 的子 agent 也显示）', async () => {
+    const master = makeAgent('a-g0', 'exec-g0', { harness: 'claude' })
+    const kid = makeAgent('a-g1', 'exec-g1', {
+      harness: 'pi',
+      parent: { homeId: 'h_home', agentId: 'a-g0' },
+    })
+    const grandkid = makeAgent('a-g2', 'exec-g2', {
+      harness: 'pi',
+      status: 'running',
+      attachment: 'live',
+      parent: { homeId: 'h_home', agentId: 'a-g1' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [master, kid, grandkid],
+      crossHomeChildren: [],
+    })
+    // 三行都渲染（修复前孙辈完全不可见），grandkid 在嵌套结构里
+    expect(document.querySelectorAll('.agent-row').length).toEqual(3)
+    const kidRow = screen.getByText('Agent a-g2').closest('.agent-row')!
+    expect(kidRow.closest('.agent-nest')).not.toBeNull()
   })
 
   it('R30：停止带运行中子 agent 的主 agent——询问「一并停止」；选否只停主 agent', async () => {

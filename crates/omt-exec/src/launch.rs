@@ -105,11 +105,11 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     let runtime_dir = req.runtime_dir;
     let home_id = req.home_id;
     // Q-4：policy 只约束 CLI/MCP；先于任何 daemon 调用判定（被拒不留痕）。
-    // KTD7：master 身份的 Mcp 派发读 terminalMasterDispatch（调用方已完成
-    // KTD6 的身份校验）；其余照旧。
+    // KTD7 / §89 F-TERM-105：master 派发（调用方已完成 KTD6 校验，MCP 桥
+    // 或 master 自己的 CLI）**不论来源**都读 terminalMasterDispatch；其余照旧。
     let policy = match req.origin {
-        crate::policy::LaunchOrigin::Desktop => None,
-        _ if req.origin == crate::policy::LaunchOrigin::Mcp && req.master_dispatch => {
+        crate::policy::LaunchOrigin::Desktop if !req.master_dispatch => None,
+        _ if req.master_dispatch => {
             let policy = crate::policy::load(runtime_dir).map_err(policy_err)?;
             let settings = crate::desktop_settings::load(runtime_dir).settings;
             crate::policy::check_launch_master(&settings, &policy, req.harness)
@@ -308,6 +308,15 @@ pub fn resume_terminal(
         .iter()
         .find(|e| e.exec_id == exec_id)
         .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+    // §89 F-TERM-106：恢复沿用被恢复 exec 的角色——takeover 恢复仍是
+    // takeover（保留 OMT_EXEC_ID、受嵌套闸门约束，拿不到 master 派发身份）；
+    // 恢复前查待裁决（裁决完成前不得再进入该 agent 的会话）
+    let role = exec.role;
+    if agent.execs.iter().any(|e| e.pending_status_decision) {
+        return Err(format!(
+            "agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态后再恢复"
+        ));
+    }
     let session_ref = exec
         .harness_session_ref
         .clone()
@@ -358,7 +367,9 @@ pub fn resume_terminal(
                 cols: cols.max(1),
                 rows: rows.max(1),
             },
-            role: crate::agents::ExecRole::Master,
+            // §89 F-TERM-106：沿用被恢复 exec 的角色（master 终端恢复仍为
+            // master；takeover 恢复仍为 takeover）
+            role,
             master_dispatch: false,
         },
     )
@@ -405,6 +416,17 @@ pub fn takeover_agent(
     {
         return Err(format!(
             "agent {agent_id} 的上一次接管还在等待 ticket 状态裁决，完成裁决后才能再次进入会话"
+        ));
+    }
+    // §89 F-TERM-120(5)：主 agent 终端不是接管对象——它的会话用「恢复会话」
+    // 续接（takeover 会把终端子 agent 的语义套到主 agent 上）
+    if agent
+        .execs
+        .iter()
+        .any(|e| e.role == crate::agents::ExecRole::Master)
+    {
+        return Err(format!(
+            "agent {agent_id} 是终端主 agent——用「恢复会话」续接，不是接管对象"
         ));
     }
     // R22：会话引用来自子 agent 归档的 last_session_id（没有就无从续接——

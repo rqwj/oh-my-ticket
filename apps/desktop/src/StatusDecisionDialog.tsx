@@ -40,14 +40,32 @@ export function collectPendingDecisions(agents: AgentRecord[]): PendingItem[] {
   return items
 }
 
+/** §89 F-TERM-107：节点森林展平为 byId 表——node/tree 返回的是根节点
+ * 森林，真实 ticket 嵌在 children 里；用根数组 some() 比对会把嵌套 ticket
+ * 误判为「已删除」并静默清掉待裁决标记。 */
+function flattenNodes(nodes: OmtNode[]): Map<string, OmtNode> {
+  const byId = new Map<string, OmtNode>()
+  const walk = (list: OmtNode[]) => {
+    for (const node of list) {
+      byId.set(node.id, node)
+      if (node.children) walk(node.children)
+    }
+  }
+  walk(nodes)
+  return byId
+}
+
 export function StatusDecisionDialog({
   agents,
   nodes,
+  nodesLoaded,
   onUpdateNodeStatus,
   onResolved,
 }: {
   agents: AgentRecord[]
   nodes: OmtNode[]
+  /** §89 F-TERM-107：node/tree 首次成功拉取之前不做「节点已删除」判定 */
+  nodesLoaded: boolean
   /** store.updateNode 的形状：成功返回 null，失败返回错误文案 */
   onUpdateNodeStatus: (nodeId: string, status: string, revision?: number) => Promise<string | null>
   /** 裁决 / 自动清除后重拉（refreshAgents + refreshNodes 由调用方决定） */
@@ -59,10 +77,14 @@ export function StatusDecisionDialog({
   /** 已发起清除的 execId——避免 effect 重入 */
   const clearedRef = useRef<Set<string>>(new Set())
 
-  // 节点已删除（或没有可裁决的节点）：跳过裁决、直接清除标记（KTD18）
-  const deletable = pending.filter(
-    item => !item.nodeId || !nodes.some(n => n.id === item.nodeId),
-  )
+  // 节点已删除（或没有可裁决的节点）：跳过裁决、直接清除标记（KTD18）。
+  // 节点未加载完成时不下「已删除」的结论——否则 agents 先回 / node/tree
+  // 失败的窗口里所有标记都会被清掉，「重启后再弹」也随之失效。
+  const byId = flattenNodes(nodes)
+  const deletable =
+    nodesLoaded && pending.length > 0
+      ? pending.filter(item => !item.nodeId || !byId.has(item.nodeId))
+      : []
   useEffect(() => {
     let cancelled = false
     for (const item of deletable) {
@@ -76,9 +98,7 @@ export function StatusDecisionDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deletable.map(i => i.exec.execId).join(','), onResolved])
 
-  const visible = pending.filter(
-    item => item.nodeId && nodes.some(n => n.id === item.nodeId),
-  )
+  const visible = pending.filter(item => item.nodeId && byId.get(item.nodeId))
   if (visible.length === 0) return null
 
   const decide = async (item: PendingItem, status: NodeStatus, revision?: number) => {
@@ -110,7 +130,7 @@ export function StatusDecisionDialog({
         接管会话已结束——请为对应 ticket 选择状态（omt 不会自动改动）：
       </p>
       {visible.map(item => {
-        const node = nodes.find(n => n.id === item.nodeId)!
+        const node = byId.get(item.nodeId!)!
         return (
           <div key={item.exec.execId} className="status-decision-item">
             <span className="agent-name">{item.agent.title ?? item.agent.displayName}</span>

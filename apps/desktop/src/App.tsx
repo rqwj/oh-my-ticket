@@ -395,6 +395,7 @@ export function App() {
                     onTakeoverAgent={store.openTakeover}
                     onUpdateNodeStatus={(nodeId, status, revision) => store.updateNode(nodeId, { status }, revision)}
                     onRefreshAgents={() => { void store.refreshAgents() }}
+                    nodesLoaded={state.nodesLoaded}
                   />
                 </>
               )}

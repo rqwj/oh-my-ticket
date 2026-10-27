@@ -131,7 +131,15 @@ impl LocalTools for LocalImpl {
             "exec/start" => {
                 omt_exec::local::exec_start(ctx, origin(caller), &args, master.as_ref())
             }
-            "exec/stop" => omt_exec::local::exec_stop(ctx, str_arg(&args, "execId")?),
+            "exec/stop" => {
+                // §89 F-TERM-110：master 的 stop 限自己派出的子 agent；
+                // 顶层会话（master=None）不受限（Q-4）
+                let exec_id = str_arg(&args, "execId")?;
+                if let Some(master) = &master {
+                    omt_exec::local::master_may_stop(&ctx.runtime_dir, master, exec_id)?;
+                }
+                omt_exec::local::exec_stop(ctx, exec_id)
+            }
             "exec/status" => omt_exec::local::exec_status(ctx, str_arg(&args, "execId")?),
             "exec/list" => {
                 // CLI 的 home 可能是路径：映射到 homeId；allHomes / 缺省 = 全部
