@@ -59,7 +59,7 @@ fn rig_at(tmp: tempfile::TempDir, home_id: &str, harness_body: &str) -> Rig {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
             mode: omt_exec::agents::ExecMode::Headless,
             role: omt_exec::agents::ExecRole::Worker,
         },

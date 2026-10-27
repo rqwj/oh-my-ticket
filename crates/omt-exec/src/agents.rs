@@ -153,6 +153,15 @@ pub struct ExecRecord {
     pub pending_status_decision: bool,
 }
 
+/// KTD8：父子关联——parent 是 agent 级（不是 exec 级），同时带 homeId 和
+/// agentId，能定位到另一个工作区里的 agent（R18/R29 跨工作区子 agent）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentParent {
+    pub home_id: String,
+    pub agent_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentRecord {
@@ -164,7 +173,13 @@ pub struct AgentRecord {
     pub attachment: AgentAttachment,
     pub last_exec_id: Option<String>,
     pub last_session_id: Option<String>,
-    /// Q-7：父 agent（主控）。只在新建 agent 时由显式参数写入；自动祖先链关联属子项目 3。
+    /// KTD8：父 agent（主 agent），由服务端从已校验的 master 身份推导写入
+    /// （模型传入的 parentAgentId 在 master 派发时被忽略）。读取时兼容旧
+    /// `parentAgentId`（见 `migrate_parent_compat`）。
+    #[serde(default)]
+    pub parent: Option<AgentParent>,
+    /// Q-7 旧字段：只写于 KTD8 之前的记录（同 home 的父 agent）。读侧经
+    /// `migrate_parent_compat` 折算进 `parent`；新代码不再写它。
     #[serde(default)]
     pub parent_agent_id: Option<String>,
     /// P0 仅记录首个节点/最近 run 的归属（读侧展示用）；子树绑定在
@@ -183,8 +198,24 @@ impl Default for AgentRecord {
             attachment: AgentAttachment::None,
             last_exec_id: None,
             last_session_id: None,
+            parent: None,
             parent_agent_id: None,
             execs: Vec::new(),
+        }
+    }
+}
+
+/// KTD8 读侧兼容：旧记录只有 `parentAgentId`（Q-7 时代父 agent 恒为同
+/// home），折算成 `parent = {homeId: 本 home, agentId: 旧值}`。在
+/// `list_agents` / `get_agent` 两个读取咽喉应用；写侧不改写（update_json
+/// 往返保留旧字段，不丢数据）。
+fn migrate_parent_compat(record: &mut AgentRecord, home_id: &str) {
+    if record.parent.is_none() {
+        if let Some(agent_id) = record.parent_agent_id.clone().filter(|v| !v.is_empty()) {
+            record.parent = Some(AgentParent {
+                home_id: home_id.to_string(),
+                agent_id,
+            });
         }
     }
 }
@@ -232,9 +263,10 @@ pub fn list_agents(runtime_dir: &Path, home_id: &str) -> Result<(Vec<AgentRecord
     let mut parse_failed = false;
     for agent_id in layout::agent_ids(runtime_dir, home_id)? {
         let path = layout::agent_file(runtime_dir, home_id, &agent_id)?;
-        let (record, failed) = read_json::<AgentRecord>(&path)?;
+        let (mut record, failed) = read_json::<AgentRecord>(&path)?;
         parse_failed |= failed || has_unrecovered_corrupt(&path);
         if !record.id.is_empty() {
+            migrate_parent_compat(&mut record, home_id);
             agents.push(record);
         }
     }
@@ -322,8 +354,9 @@ pub struct NewExec {
     pub model: Option<String>,
     /// Q-7：发起方，写入 ExecRecord.launched_by。
     pub launched_by: Option<crate::policy::LaunchOrigin>,
-    /// Q-7：仅 register_agent 使用（续跑沿用 agent 既有的父关系）。
-    pub parent_agent_id: Option<String>,
+    /// KTD8：父 agent（master 派发时由服务端从已校验身份推导；Q-7 时代为
+    /// 模型传入的同 home agentId）。仅 register_agent 使用（续跑沿用既有父关系）。
+    pub parent: Option<AgentParent>,
     /// KTD4：承载形态与角色（headless 子 agent = 默认值）。
     pub mode: ExecMode,
     pub role: ExecRole,
@@ -360,7 +393,8 @@ pub fn register_agent(
             attachment: AgentAttachment::Live,
             last_exec_id: Some(new_exec.exec_id.clone()),
             last_session_id: None,
-            parent_agent_id: new_exec.parent_agent_id.clone(),
+            parent: new_exec.parent.clone(),
+            parent_agent_id: None,
             execs: vec![ExecRecord {
                 exec_id: new_exec.exec_id.clone(),
                 node_id: new_exec.node_id.clone(),
@@ -522,9 +556,12 @@ pub fn get_agent(
     if !path.exists() && !has_unrecovered_corrupt(&path) {
         return Ok(None);
     }
-    let (record, parse_failed) = read_json::<AgentRecord>(&path)?;
+    let (mut record, parse_failed) = read_json::<AgentRecord>(&path)?;
     if parse_failed || has_unrecovered_corrupt(&path) {
         return Err(format!("{} 已损坏，拒绝解析进程身份", path.display()));
+    }
+    if !record.id.is_empty() {
+        migrate_parent_compat(&mut record, home_id);
     }
     Ok((!record.id.is_empty()).then_some(record))
 }
@@ -897,7 +934,38 @@ pub fn agents_list_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json
         "parseFailed": parse_failed,
         "legacyUnmigrated": legacy_unmigrated(runtime_dir, home_id)?,
         "corruptAgents": corrupt_agents(runtime_dir, home_id)?,
+        // U12/KTD8：跨 home 子 agent 索引——其他 home 里 parent 指向本 home
+        // 的 agent（R29 跨工作区派发的展示面）。数据全部来自运行时文件，
+        // 不需要 daemon 声明这些 home。
+        "crossHomeChildren": cross_home_children(runtime_dir, home_id)?,
     }))
+}
+
+/// 扫描其他 home 中 `parent.home_id == home_id` 的 agent，返回
+/// `[{homeId, agent}]`（子 agent 的完整记录，前端按 parent.agentId 嵌套）。
+/// 读取失败的 home 跳过（子索引是尽力而为的展示面，不阻塞主列表）。
+fn cross_home_children(
+    runtime_dir: &Path,
+    home_id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut children = Vec::new();
+    for other in layout::home_ids(runtime_dir) {
+        if other == home_id {
+            continue;
+        }
+        let Ok((agents, _)) = list_agents(runtime_dir, &other) else {
+            continue;
+        };
+        for agent in agents {
+            if agent.parent.as_ref().is_some_and(|p| p.home_id == home_id) {
+                children.push(serde_json::json!({
+                    "homeId": other,
+                    "agent": agent,
+                }));
+            }
+        }
+    }
+    Ok(children)
 }
 
 /// `path` 同目录下的 `<文件名>.corrupt-*` 留证（文件名，排序）。
@@ -1192,7 +1260,7 @@ mod tests {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
             mode: crate::agents::ExecMode::Headless,
             role: crate::agents::ExecRole::Worker,
         }
@@ -2395,5 +2463,122 @@ mod tests {
         let err2 = delete_agent(&runtime, &home, &b.id, true).unwrap_err();
         assert!(err2.contains("仍在运行"), "force 不得绕过运行守卫: {err2}");
         assert!(get_agent(&runtime, &home, &b.id).unwrap().is_some());
+    }
+
+    /// KTD8 测试脚手架：除指定项外全默认的 NewExec（parent 单独给）。
+    fn plain_new_exec(exec_id: &str) -> NewExec {
+        NewExec {
+            exec_id: exec_id.to_string(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
+        }
+    }
+
+    /// KTD8：旧记录只有 parentAgentId（同 home）——读侧折算成 parent；新记录
+    /// 直接写 parent，旧字段不再产生。
+    #[test]
+    fn parent_compat_migrates_legacy_parent_agent_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pt";
+        // 新路径：register_agent 带 parent
+        let master = register_agent(runtime, home, "claude", plain_new_exec("exec-m")).unwrap();
+        let child = register_agent(runtime, home, "pi", {
+            let mut e = plain_new_exec("exec-c");
+            e.parent = Some(AgentParent {
+                home_id: "h_other".into(),
+                agent_id: master.id.clone(),
+            });
+            e
+        })
+        .unwrap();
+        assert_eq!(
+            get_agent(runtime, home, &child.id).unwrap().unwrap().parent,
+            Some(AgentParent {
+                home_id: "h_other".into(),
+                agent_id: master.id.clone()
+            }),
+            "新记录的 parent 原样可读"
+        );
+        // 旧形状：注册一个真实记录后，把它的 JSON 改写成只有 parentAgentId
+        let legacy = register_agent(runtime, home, "pi", plain_new_exec("exec-legacy")).unwrap();
+        let legacy_id = legacy.id.clone();
+        let text =
+            std::fs::read_to_string(crate::layout::agent_file(runtime, home, &legacy_id).unwrap())
+                .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("parentAgentId".into(), "agent-old-master".into());
+        obj.remove("parent");
+        std::fs::write(
+            crate::layout::agent_file(runtime, home, &legacy_id).unwrap(),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        // 两种读取咽喉都折算为 parent = {homeId: 本 home, agentId: 旧值}
+        let migrated = get_agent(runtime, home, &legacy_id).unwrap().unwrap();
+        assert_eq!(
+            migrated.parent,
+            Some(AgentParent {
+                home_id: home.into(),
+                agent_id: "agent-old-master".into()
+            })
+        );
+        let listed: Vec<_> = list_agents(runtime, home).unwrap().0;
+        let listed = listed.iter().find(|a| a.id == legacy_id).unwrap();
+        assert_eq!(listed.parent, migrated.parent);
+    }
+
+    /// U12：跨 home 子 agent 索引——其他 home 里 parent 指向本 home 的 agent
+    /// 进 crossHomeChildren；本 home 与无关 home 不进。
+    #[test]
+    fn agents_list_value_indexes_cross_home_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home_a = "h_pa";
+        let home_b = "h_pb";
+        let master = register_agent(runtime, home_a, "claude", plain_new_exec("exec-m2")).unwrap();
+        let cross = register_agent(runtime, home_b, "pi", {
+            let mut e = plain_new_exec("exec-cross");
+            e.parent = Some(AgentParent {
+                home_id: home_a.into(),
+                agent_id: master.id.clone(),
+            });
+            e
+        })
+        .unwrap();
+        let unrelated = register_agent(runtime, home_b, "pi", plain_new_exec("exec-free")).unwrap();
+        let value = agents_list_value(runtime, home_a).unwrap();
+        let children = value["crossHomeChildren"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            children.len(),
+            1,
+            "只有指向本 home 的跨 home 子 agent：{children:?}"
+        );
+        assert_eq!(children[0]["homeId"], serde_json::json!(home_b));
+        assert_eq!(children[0]["agent"]["id"], serde_json::json!(cross.id));
+        // B 自己的列表不含它（它是 B 的普通 agent）；无关 agent 不进索引
+        let value_b = agents_list_value(runtime, home_b).unwrap();
+        assert_eq!(
+            value_b["crossHomeChildren"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .len(),
+            0
+        );
+        assert!(serde_json::to_string(&value_b["agents"])
+            .unwrap()
+            .contains(&unrelated.id));
     }
 }

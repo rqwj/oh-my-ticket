@@ -88,7 +88,7 @@ fn request<'a>(
         model: None,
         resume_session: None,
         target_agent_id: None,
-        parent_agent_id: None,
+        parent: None,
         max_duration: Some(Duration::from_secs(60)),
         mode: omt_exec::spec::LaunchMode::Headless,
         role: omt_exec::agents::ExecRole::Worker,

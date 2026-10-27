@@ -390,6 +390,8 @@ export function App() {
                     onOpenTerminal={store.openTerminal}
                     onTerminalConn={store.setTerminalConn}
                     onResumeTerminalSession={store.resumeTerminalSession}
+                    crossHomeChildren={state.crossHomeChildren}
+                    knownHomeIds={state.workspaces.map(w => w.homeId)}
                   />
                 </>
               )}

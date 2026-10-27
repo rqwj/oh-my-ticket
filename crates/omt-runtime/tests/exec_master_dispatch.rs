@@ -1,0 +1,494 @@
+//! U12（KTD8 / KTD13）：主 agent 派发的父子关联与跨工作区解析 e2e。
+//!
+//! 真 daemon + 假 pi 全链路；master 身份经 `OMT_MASTER_EXEC` 环境标记
+//! （CLI 直调与 MCP 桥走同一 LocalImpl 闸门——KTD6 校验、KTD7 授权、
+//! KTD8 服务端写 parent 都在同一执行面）。覆盖：
+//! - 模型传入的 `parentAgentId` 被忽略，parent 由已校验的 master 身份推导；
+//! - master 恢复会话（execId 变化）前后派发的子 agent 挂同一主 agent；
+//! - 跨工作区派发：homeId 经 known-homes 解析、目标 home 未打开时声明，
+//!   子 agent 落在目标 home、parent 指回主 agent 的 home，
+//!   `agents_list_value` 的 crossHomeChildren 嵌套索引可见；
+//! - 打开配额（8）满时点名工作区与配额拒绝。
+
+#![allow(dead_code)]
+
+mod common;
+
+use common::TestCtx;
+
+fn omt_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_omt"))
+}
+
+fn run_cli(ctx: &TestCtx, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut command = std::process::Command::new(omt_path());
+    command
+        .arg("--runtime-dir")
+        .arg(ctx.runtime_dir_str())
+        .args(args)
+        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run omt")
+}
+
+/// 假 pi（Manual binary）：1s 退出，不发多余输出。
+fn install_fake_pi(ctx: &TestCtx) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = ctx.dir.path().join("fake-pi");
+    std::fs::write(&path, "#!/bin/sh\nsleep 1\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omt_harness::harness::upsert_config(
+        &ctx.runtime_dir,
+        "pi",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: path.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+}
+
+/// 在指定 home（`--home` 参数形态）建 epic → story → ticket，返回 nodeId。
+fn create_ticket_chain(ctx: &TestCtx, home: &str) -> String {
+    let mut parent = String::new();
+    for (kind, title) in [
+        ("epic", "master dispatch epic"),
+        ("story", "master dispatch story"),
+        ("ticket", "master dispatch ticket"),
+    ] {
+        let mut args = vec!["--home", &home, "create", "--type", kind, "--title", title];
+        if !parent.is_empty() {
+            args.extend(["--parent", parent.as_str()]);
+        }
+        let out = run_cli(ctx, &args, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        parent = value["node"]["nodeId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create 未返回 nodeId：{value}"))
+            .to_string();
+    }
+    parent
+}
+
+/// 坐实一个活的 master exec 记录（interactive + master，shim 指向本测试
+/// 进程）。`live=false` 写不可存活的 pid。返回 agentId。
+fn seed_master_exec(ctx: &TestCtx, home: &str, exec_id: &str, live: bool) -> String {
+    let agent = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        home,
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: exec_id.into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .expect("register master agent");
+    let pid = if live { std::process::id() } else { 999_999 };
+    let start = omt_exec::executor::process_start_identity(pid).ok();
+    omt_exec::agents::update_exec(&ctx.runtime_dir, home, &agent.id, exec_id, |e| {
+        e.shim_pid = Some(pid);
+        e.shim_start_id = start;
+    })
+    .expect("record shim identity");
+    omt_exec::agents::update_agent_status(
+        &ctx.runtime_dir,
+        home,
+        &agent.id,
+        omt_exec::agents::AgentRecordStatus::Running,
+        omt_exec::agents::AgentAttachment::Live,
+    )
+    .expect("master running");
+    agent.id
+}
+
+/// 等某个 home 里出现第一个 pi 子 agent 记录（dispatch 是异步 shim）。
+fn wait_for_child(ctx: &TestCtx, home: &str, since_ms: &str) -> omt_exec::agents::AgentRecord {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (agents, _) = omt_exec::agents::list_agents(&ctx.runtime_dir, home).unwrap();
+        if let Some(found) = agents.iter().find(|a| {
+            a.harness == "pi" && a.execs.first().map(|e| e.started_at.as_str()) > Some(since_ms)
+        }) {
+            return found.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "子 agent 未在 20s 内出现"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn now_ms() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .to_string()
+}
+
+/// KTD8：master 派发时模型传入的 parentAgentId 被忽略——记录里的 parent
+/// 由已校验的 master 身份推导；恢复会话（execId 变化）前后派发的两个
+/// 子 agent 挂在同一个主 agent 下（parent 是 agent 级）。
+#[test]
+fn master_dispatch_derives_parent_server_side_across_resume() {
+    let ctx = TestCtx::spawn_named("master-dispatch-parent");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi(&ctx);
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let master = seed_master_exec(&ctx, &home, "exec-md-1", true);
+    let marker = format!("{home}/{master}/exec-md-1");
+
+    // 模型试图把子 agent 挂到另一个 agent 名下——必须被忽略
+    let decoy = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        &home,
+        "pi",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-decoy".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        },
+    )
+    .unwrap();
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--parent",
+            &decoy.id,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    assert_eq!(
+        child.parent,
+        Some(omt_exec::agents::AgentParent {
+            home_id: home.to_string(),
+            agent_id: master.clone(),
+        }),
+        "parent 由 master 身份推导，模型传入的 parentAgentId（{}）被忽略",
+        decoy.id
+    );
+
+    // 恢复会话：主 agent 追加 exec-2（同 agent、新 execId），再派发一次
+    omt_exec::agents::update_agent_status(
+        &ctx.runtime_dir,
+        &home,
+        &master,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        omt_exec::agents::AgentAttachment::None,
+    )
+    .unwrap();
+    omt_exec::agents::append_exec(
+        &ctx.runtime_dir,
+        &home,
+        &master,
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-md-2".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .expect("append resumed master exec");
+    let pid = std::process::id();
+    let start = omt_exec::executor::process_start_identity(pid).ok();
+    omt_exec::agents::update_exec(&ctx.runtime_dir, &home, &master, "exec-md-2", |e| {
+        e.shim_pid = Some(pid);
+        e.shim_start_id = start;
+    })
+    .unwrap();
+    omt_exec::agents::update_agent_status(
+        &ctx.runtime_dir,
+        &home,
+        &master,
+        omt_exec::agents::AgentRecordStatus::Running,
+        omt_exec::agents::AgentAttachment::Live,
+    )
+    .unwrap();
+    let marker2 = format!("{home}/{master}/exec-md-2");
+    let since2 = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker2)],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child2 = wait_for_child(&ctx, &home, &since2);
+    assert_eq!(
+        child2.parent,
+        Some(omt_exec::agents::AgentParent {
+            home_id: home.to_string(),
+            agent_id: master.clone(),
+        }),
+        "恢复会话（execId 变化）后派发的子 agent 仍挂同一主 agent"
+    );
+    assert_ne!(child.id, child2.id);
+    daemon.kill();
+}
+
+/// KTD13 / R29：跨工作区派发——A 的 master 以 homeId 指派 B 的 ticket；
+/// B 未在 daemon 打开时经 known-homes 解析并声明，子 agent 落在 B 的存储、
+/// parent 指回 A 的主 agent，A 的 agents_list_value 出现嵌套索引。
+#[test]
+fn cross_home_master_dispatch_declares_target_and_nests() {
+    let (ctx, homes) = common::TestCtx::spawn_with_homes("master-dispatch-cross", 2);
+    let home_a_path = homes[0].display().to_string();
+    let home_b_path = homes[1].display().to_string();
+    // 初始化 B（建 ticket、登记 known-homes、拿 homeId），随后停掉它的 daemon
+    let b_home_id = {
+        let mut first = common::DaemonProcess::spawn(&ctx, &["--home", &home_b_path]);
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("daemon B");
+        install_fake_pi(&ctx);
+        let _ticket_b = create_ticket_chain(&ctx, &home_b_path);
+        let id = served_home_id(&ctx);
+        first.kill();
+        assert!(common::wait_descriptor_gone(
+            &ctx.runtime_dir,
+            std::time::Duration::from_secs(20)
+        ));
+        id
+    };
+    // daemon 只服务 A；master 在 A
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", &home_a_path]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon A");
+    let home_a = served_home_id(&ctx);
+    let ticket_a = create_ticket_chain(&ctx, &home_a_path);
+    let master = seed_master_exec(&ctx, &home_a, "exec-cross-m", true);
+    let marker = format!("{home_a}/{master}/exec-cross-m");
+
+    // 跨工作区派发到 B（homeId 形态；B 此刻未被服务）
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &b_home_id,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket_a,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert!(
+        out.status.success(),
+        "跨工作区派发应经 known-homes 解析并自动声明 B：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 子 agent 落在 B 的 home 存储（声明后的 id 可能轮换——按 parent 扫描）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut child: Option<omt_exec::agents::AgentRecord> = None;
+    let mut child_home = String::new();
+    while child.is_none() && std::time::Instant::now() < deadline {
+        for candidate in omt_exec::layout::home_ids(&ctx.runtime_dir) {
+            let Ok((agents, _)) = omt_exec::agents::list_agents(&ctx.runtime_dir, &candidate)
+            else {
+                continue;
+            };
+            if let Some(found) = agents.iter().find(|a| {
+                a.parent
+                    .as_ref()
+                    .is_some_and(|p| p.home_id == home_a && p.agent_id == master)
+            }) {
+                child = Some(found.clone());
+                child_home = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let child = child.expect("B 的 home 里应出现 parent 指回 A 主 agent 的子 agent");
+    assert_eq!(child.harness, "pi");
+    assert_ne!(child_home, home_a, "子 agent 存在于 B 的 home，不在 A");
+    // A 的 agents_list_value 嵌套索引可见（桌面端据此嵌套显示）
+    let value = omt_exec::agents::agents_list_value(&ctx.runtime_dir, &home_a).unwrap();
+    let children = value["crossHomeChildren"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(children.len(), 1, "{children:?}");
+    assert_eq!(children[0]["homeId"], serde_json::json!(child_home));
+    assert_eq!(children[0]["agent"]["id"], serde_json::json!(child.id));
+    daemon.kill();
+}
+
+/// KTD13：打开配额满（8 个 home）时，跨工作区声明被拒并点名工作区。
+#[test]
+fn cross_home_dispatch_beyond_quota_names_the_workspace() {
+    let (ctx, homes) = common::TestCtx::spawn_with_homes("master-dispatch-quota", 9);
+    let home_a_path = homes[0].display().to_string();
+    let overflow = homes[8].display().to_string();
+    // 先初始化 overflow（一次性的独立 daemon 轮换），登记进 known-homes
+    let overflow_id = {
+        let mut init_daemon = common::DaemonProcess::spawn(&ctx, &["--home", &overflow]);
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("daemon overflow init");
+        let id = overflow_known_home_id(&ctx, &overflow);
+        init_daemon.kill();
+        assert!(common::wait_descriptor_gone(
+            &ctx.runtime_dir,
+            std::time::Duration::from_secs(20)
+        ));
+        id
+    };
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", &home_a_path]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon A");
+    install_fake_pi(&ctx);
+    let home_a = served_home_id(&ctx);
+    let ticket = create_ticket_chain(&ctx, &home_a_path);
+    let master = seed_master_exec(&ctx, &home_a, "exec-quota-m", true);
+    let marker = format!("{home_a}/{master}/exec-quota-m");
+
+    // 声满配额：A 已占 1，再声明 home-01..home-07（declare 自动初始化空目录）
+    for path in homes.iter().take(8).skip(1) {
+        omt_exec::daemon_link::DaemonLink::connect(&ctx.runtime_dir, "cli", None, path, None)
+            .expect("declare filler home");
+    }
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &overflow_id,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(out.status.code(), Some(3), "配额满应拒绝派发");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "QUOTA_EXCEEDED", "{problem}");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&overflow),
+        "错误点名目标工作区：{problem}"
+    );
+    daemon.kill();
+}
+
+/// daemon 已服务 home 的 homeId（handshake homes[0]）。
+fn served_home_id(ctx: &TestCtx) -> String {
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let mut client = common::TestClient::connect(&descriptor.endpoint).expect("connect");
+    let handshake = client
+        .call(
+            "handshake/request",
+            serde_json::json!({
+                "protocolVersion": "1.0",
+                "client": { "kind": "cli", "name": "master-dispatch-spec" },
+            }),
+        )
+        .expect("helper handshake");
+    handshake["homes"][0]["homeId"]
+        .as_str()
+        .expect("served homeId")
+        .to_string()
+}
+
+/// known-homes 目录里某路径登记的 homeId（home/list-known，cli 凭据可读）。
+fn overflow_known_home_id(ctx: &TestCtx, path: &str) -> String {
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let (mut client, credential) =
+        common::connected_client(&descriptor.endpoint, "cli").expect("connect");
+    let listed = client
+        .call(
+            "home/list-known",
+            common::authed(serde_json::json!({}), &credential),
+        )
+        .expect("list known");
+    let homes = listed["homes"].as_array().cloned().unwrap_or_default();
+    // macOS 的 /var → /private/var：按 canonical 形态比较
+    let canonical = std::fs::canonicalize(path).expect("canonicalize overflow home");
+    homes
+        .iter()
+        .find(|entry| {
+            entry["path"]
+                .as_str()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                == Some(canonical.clone())
+        })
+        .and_then(|entry| entry["lastHomeId"].as_str())
+        .expect("overflow home 在 known-homes 里")
+        .to_string()
+}

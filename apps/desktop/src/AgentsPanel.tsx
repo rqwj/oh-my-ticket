@@ -20,6 +20,7 @@ import type {
   RunDetail,
   RunItemView,
   TerminalSessionState,
+  CrossHomeChild,
 } from './types'
 import type { HarnessEntry } from './store'
 import { harnessList } from './store'
@@ -33,6 +34,7 @@ import {
 import { TranscriptView } from './TranscriptView'
 import { TerminalPane, type TerminalConn } from './TerminalPane'
 import { DeleteIcon } from './icons'
+import { ask } from '@tauri-apps/plugin-dialog'
 
 // §41：无降级时的稳定空表（默认参数；避免每渲染新建数组击穿下游 memo）
 const EMPTY_CORRUPT: CorruptAgent[] = []
@@ -293,6 +295,10 @@ interface Props {
   onTerminalConn?: (execId: string, conn: TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
   /** U10/R13：「恢复会话」（terminal_resume：停旧 exec、同 agent 追加） */
   onResumeTerminalSession?: (execId: string) => Promise<boolean>
+  /** U12/KTD8：跨 home 子 agent（其他 home 里 parent 指向本 home） */
+  crossHomeChildren?: CrossHomeChild[]
+  /** U12/R29：图标栏里的 homeId 集合——跨 home 子行的「工作区不在列表中」标注 */
+  knownHomeIds?: string[]
 }
 
 export function AgentsPanel({
@@ -323,6 +329,8 @@ export function AgentsPanel({
   onOpenTerminal,
   onTerminalConn,
   onResumeTerminalSession,
+  crossHomeChildren = [],
+  knownHomeIds = [],
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -643,24 +651,59 @@ export function AgentsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAgentId, agents, homeId])
 
-  if (agents.length === 0) {
-    return (
-      <div className="agents-empty">
-        {degradedBanner}
-        {noticeRegion}
-        <p className="empty-hint">尚无 Agent——在 ticket 详情点『运行』派发，或打开一个终端主 agent</p>
-        {terminalMenu}
-        {terminalHint}
-        {gatePopup}
-        {gcBar}
-        <button className="chip" onClick={onOpenHarnessSettings}>
-          配置 Harness
-        </button>
-      </div>
+  // U12/KTD8：父子嵌套。本 home 的子 agent（parent 指向本 home 的存活父）
+  // 与跨 home 子 agent 都挂在父行下；父级已删除的子 agent 升到顶层并标注。
+  const agentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents])
+  const nested = useMemo(() => {
+    const childRowsByParent = new Map<string, Array<{ agent: AgentRecord; homeId: string | null }>>()
+    const orphanedRows: Array<{ agent: AgentRecord; homeId: string | null }> = []
+    const attach = (parentId: string, row: { agent: AgentRecord; homeId: string | null }) => {
+      const list = childRowsByParent.get(parentId) ?? []
+      list.push(row)
+      childRowsByParent.set(parentId, list)
+    }
+    for (const agent of agents) {
+      const parent = agent.parent
+      // 只认 parent 指向本 home 的记录（本 home 列表才能提供父行）
+      if (!parent || parent.homeId !== homeId) continue
+      if (agentIds.has(parent.agentId)) attach(parent.agentId, { agent, homeId: null })
+      else orphanedRows.push({ agent, homeId: null })
+    }
+    for (const entry of crossHomeChildren) {
+      const parent = entry.agent.parent
+      if (parent && agentIds.has(parent.agentId)) attach(parent.agentId, { agent: entry.agent, homeId: entry.homeId })
+      else orphanedRows.push({ agent: entry.agent, homeId: entry.homeId })
+    }
+    // 本 home 里「是别人的子 agent」的集合——顶层分组要排除它们
+    const childIds = new Set<string>()
+    for (const rows of childRowsByParent.values()) {
+      for (const row of rows) if (row.homeId === null) childIds.add(row.agent.id)
+    }
+    return { childRowsByParent, orphanedRows, childIds }
+  }, [agents, agentIds, crossHomeChildren, homeId])
+  /** R30：停止主 agent 时先问是否一并停止运行中的子 agent。 */
+  const stopAgentWithChildren = async (agent: AgentRecord, execId: string) => {
+    const runningKids = (nested.childRowsByParent.get(agent.id) ?? []).filter(
+      c => c.agent.status === 'running' || c.agent.status === 'starting',
     )
+    if (runningKids.length === 0) {
+      onStopAgent(execId)
+      return
+    }
+    const yes = await ask(
+      `该主 agent 有 ${runningKids.length} 个运行中的子 agent。是否一并停止？`,
+      { title: '停止主 agent', kind: 'warning' },
+    )
+    onStopAgent(execId)
+    if (yes) {
+      for (const kid of runningKids) {
+        const kidExec = latestExecOf(kid.agent)
+        if (kidExec) onStopAgent(kidExec.execId)
+      }
+    }
   }
-
   const groups = groupAgents(agents)
+
   // review F7（P-10）：确认框里显示的已认领项总数（拉不到 run 详情的 agent 不计入）
   const activeClaimed = groups.active.reduce<number | null>((sum, a) => {
     const exec = latestExecOf(a)
@@ -713,8 +756,29 @@ export function AgentsPanel({
   const selectedAwaiting = selectedStat
     ? selectedStat.items.filter(i => i.state === 'awaiting_confirmation').length
     : 0
+  if (agents.length === 0) {
+    return (
+      <div className="agents-empty">
+        {degradedBanner}
+        {noticeRegion}
+        <p className="empty-hint">尚无 Agent——在 ticket 详情点『运行』派发，或打开一个终端主 agent</p>
+        {terminalMenu}
+        {terminalHint}
+        {gatePopup}
+        {gcBar}
+        <button className="chip" onClick={onOpenHarnessSettings}>
+          配置 Harness
+        </button>
+      </div>
+    )
+  }
 
-  const renderRow = (agent: AgentRecord) => {
+
+  const renderRow = (
+    agent: AgentRecord,
+    opts: { nestedFrom?: string | null; foreignHome?: string | null; parentDeleted?: boolean } = {},
+  ) => {
+    const { nestedFrom = null, foreignHome = null, parentDeleted = false } = opts
     const exec = latestExecOf(agent)
     const stat = exec?.runId ? stats[exec.runId] : undefined
     const claimed = exec && stat ? claimedCountForExec(stat.items, exec.execId) : null
@@ -722,19 +786,29 @@ export function AgentsPanel({
     const stoppable =
       agent.attachment === 'live' && (agent.status === 'running' || agent.status === 'starting')
     const selectedClass = agent.id === selectedAgentId ? ' selected' : ''
+    const selectable = foreignHome === null
     return (
       <div
-        key={agent.id}
-        className={`agent-row${selectedClass}`}
-        role="button"
-        tabIndex={0}
-        onClick={() => onSelectAgent(agent.id)}
-        onKeyDown={event => {
+        key={`${foreignHome ?? ''}/${agent.id}`}
+        className={`agent-row${selectedClass}${nestedFrom !== null ? ' child-row' : ''}${foreignHome !== null ? ' foreign-row' : ''}`}
+        role={selectable ? 'button' : undefined}
+        tabIndex={selectable ? 0 : undefined}
+        title={foreignHome !== null ? `子 agent 位于其他工作区（${foreignHome}）——在它所属的工作区查看 transcript` : undefined}
+        onClick={selectable ? () => onSelectAgent(agent.id) : undefined}
+        onKeyDown={selectable ? event => {
           if (event.key === 'Enter') onSelectAgent(agent.id)
-        }}
+        } : undefined}
       >
         <div className="agent-row-main">
           <span className="agent-name">{agentDisplayName(agent)}</span>
+          {/* U12/R29：跨 home 子 agent 的标注（不在图标栏时点名） */}
+          {foreignHome !== null && (
+            <span className="chip child-scope-chip">
+              跨工作区{knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome) ? '·工作区不在列表中' : ''}
+            </span>
+          )}
+          {/* U12：父级已删除的子 agent 升顶层时的标注 */}
+          {parentDeleted && <span className="chip child-scope-chip">父级已删除</span>}
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
           <OriginChip origin={exec?.launchedBy} />
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
@@ -753,10 +827,11 @@ export function AgentsPanel({
           )}
           <span className="row-spacer" />
           {stoppable && exec && (
-            <ConfirmStopButton claimed={claimed} onConfirm={() => onStopAgent(exec.execId)} />
+            <ConfirmStopButton claimed={claimed} onConfirm={() => void stopAgentWithChildren(agent, exec.execId)} />
           )}
-          {/* F-DEL：右上角小删除 icon（运行中/不受控隐藏——先处理存活态） */}
-          {!stoppable && agent.attachment !== 'orphan' && (
+          {/* F-DEL：右上角小删除 icon（运行中/不受控隐藏——先处理存活态；
+              跨 home 子 agent 的删除属于它自己的工作区，这里不给入口） */}
+          {!stoppable && agent.attachment !== 'orphan' && foreignHome === null && (
             <button
               className="agent-delete-icon"
               title="删除该 agent"
@@ -826,12 +901,39 @@ export function AgentsPanel({
             </button>
           </div>
         )}
-        {groups.active.length > 0 && <p className="agents-group-label">运行中</p>}
-        {groups.active.map(renderRow)}
-        {groups.orphan.length > 0 && <p className="agents-group-label">不受控（执行进程已丢失）</p>}
-        {groups.orphan.map(renderRow)}
-        {groups.finished.length > 0 && <p className="agents-group-label">已结束</p>}
-        {groups.finished.map(renderRow)}
+        {(() => {
+          // 顶层行 = 非子 agent（子 agent 嵌套在父行下）；父级已删除的子
+          // agent（含跨 home）升到顶层并标注（U12/KTD8）
+          const renderWithChildren = (agent: AgentRecord) => (
+            <div key={agent.id} className="agent-nest">
+              {renderRow(agent)}
+              {(nested.childRowsByParent.get(agent.id) ?? []).map(child =>
+                renderRow(child.agent, {
+                  nestedFrom: agent.id,
+                  foreignHome: child.homeId,
+                }),
+              )}
+            </div>
+          )
+          const top = (list: AgentRecord[]) => list.filter(a => !nested.childIds.has(a.id))
+          const orphanedBlock = nested.orphanedRows.length > 0 ? (
+            <div className="agents-group-label">子 agent（父级已删除）</div>
+          ) : null
+          return (
+            <>
+              {groups.active.length > 0 && <p className="agents-group-label">运行中</p>}
+              {top(groups.active).map(renderWithChildren)}
+              {groups.orphan.length > 0 && <p className="agents-group-label">不受控（执行进程已丢失）</p>}
+              {groups.orphan.map(renderWithChildren)}
+              {groups.finished.length > 0 && <p className="agents-group-label">已结束</p>}
+              {top(groups.finished).map(renderWithChildren)}
+              {orphanedBlock}
+              {nested.orphanedRows.map(row =>
+                renderRow(row.agent, { foreignHome: row.homeId, parentDeleted: true }),
+              )}
+            </>
+          )
+        })()}
       </div>
       <div className="agents-transcript">
         {resumeError && <p className="error-banner">{resumeError}</p>}

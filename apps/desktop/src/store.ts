@@ -69,6 +69,7 @@ import {
 import type {
   AgentRecord,
   CorruptAgent,
+  CrossHomeChild,
   HomeInfo,
   LeaseNotice,
   LegacyUnmigrated,
@@ -427,6 +428,8 @@ export interface TreeState {
   legacyUnmigrated: LegacyUnmigrated | null
   /** §41：agent.json 已损坏的 agent（目录 + 留证文件名） */
   corruptAgents: CorruptAgent[]
+  /** U12/KTD8：跨 home 子 agent（其他 home 里 parent 指向本 home） */
+  crossHomeChildren: CrossHomeChild[]
   /** §47：强制删除时被放弃的租约通知（应用级，逐条关闭；换 home 不清） */
   leaseNotices: LeaseNotice[]
   selectedAgentId: string | null
@@ -473,6 +476,7 @@ const INITIAL: TreeState = {
   parseFailed: false,
   legacyUnmigrated: null,
   corruptAgents: [],
+  crossHomeChildren: [],
   leaseNotices: [],
   selectedAgentId: null,
   unviewedFailedIds: [],
@@ -761,11 +765,13 @@ export function useTreeStore() {
       // §49 5s-poll-side-effects：silent 轮询结果与上次落账结构相同 → 跳过
       // setState（引用稳定压住 AgentsPanel 的 effect 重跑）。非 silent 调用
       // 仍走原路径（focus / 派发后重拉要清全局 error）。
+      const crossHomeChildren = result.crossHomeChildren ?? []
       const signature = JSON.stringify({
         agents,
         parseFailed: result.parseFailed ?? false,
         legacyUnmigrated: result.legacyUnmigrated ?? null,
         corruptAgents: result.corruptAgents ?? [],
+        crossHomeChildren,
       })
       if (opts?.silent && signature === agentsSigRef.current) return
       agentsSigRef.current = signature
@@ -775,6 +781,7 @@ export function useTreeStore() {
         parseFailed: result.parseFailed ?? false,
         legacyUnmigrated: result.legacyUnmigrated ?? null,
         corruptAgents: result.corruptAgents ?? [],
+        crossHomeChildren,
         unviewedFailedIds: agents
           .filter(a => a.status === 'failed' && !viewedFailedRef.current.has(a.id))
           .map(a => a.id),
@@ -1529,6 +1536,7 @@ export function useTreeStore() {
         parseFailed: false,
         legacyUnmigrated: null,
         corruptAgents: [],
+        crossHomeChildren: [],
         selectedAgentId: null,
         unviewedFailedIds: [],
         // U9：绑定降级标志随 home 切换重置（表按 home 键保留）
@@ -1813,6 +1821,7 @@ export function useTreeStore() {
           parseFailed: false,
           legacyUnmigrated: null,
           corruptAgents: [],
+          crossHomeChildren: [],
         }))
         try {
           window.localStorage.removeItem(LAST_HOME_KEY)

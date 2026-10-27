@@ -155,6 +155,12 @@ export interface ExecRecord {
   pendingStatusDecision?: boolean
 }
 
+/** KTD8：父子关联——parent 是 agent 级，带 homeId 可定位另一个工作区的父。 */
+export interface AgentParent {
+  homeId: string
+  agentId: string
+}
+
 export interface AgentRecord {
   id: string
   displayName: string
@@ -166,8 +172,11 @@ export interface AgentRecord {
   lastExecId: string | null
   lastSessionId: string | null
   execs: ExecRecord[]
-  /** A8 / Q-7：新建该 agent 的显式派发参数写入的父 agent id；旧记录缺省。 */
+  /** A8 / Q-7：新建该 agent 的显式派发参数写入的父 agent id；旧记录缺省。
+   * KTD8 起读侧统一走 parent（旧值由后端折算）。 */
   parentAgentId?: string | null
+  /** U12/KTD8：父 agent（master 派发时由服务端写入）。 */
+  parent?: AgentParent | null
 }
 
 /** §41：未能迁移的旧版 home 级 agents.json（损坏 / 尚未迁移 / 只剩 .corrupt-* 留证）。 */
@@ -196,6 +205,15 @@ export interface AgentsListResult {
   legacyUnmigrated?: LegacyUnmigrated | null
   /** §41：缺省按空处理 */
   corruptAgents?: CorruptAgent[]
+  /** U12/KTD8：跨 home 子 agent 索引——其他 home 里 parent 指向本 home 的
+   * agent（R29 跨工作区派发的展示面）。缺省按空处理。 */
+  crossHomeChildren?: CrossHomeChild[] | null
+}
+
+/** 跨 home 子 agent：所在 homeId + 完整记录。 */
+export interface CrossHomeChild {
+  homeId: string
+  agent: AgentRecord
 }
 
 // ── U9 Bindings（R-C；wire 契约 = bindings_get / bindings_gc 的 json! 投影）──

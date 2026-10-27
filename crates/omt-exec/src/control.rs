@@ -416,7 +416,7 @@ mod tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
                 mode,
                 role: crate::agents::ExecRole::Worker,
             },

@@ -153,7 +153,7 @@ pub async fn terminal_open(
                     model: None,
                     resume_session: None,
                     target_agent_id: None,
-                    parent_agent_id: None,
+                    parent: None,
                     max_duration: omt_exec::desktop_settings::interactive_max_duration(
                         &loaded.settings,
                     ),

@@ -44,7 +44,7 @@ fn exec_completes_after_launcher_is_killed() {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
             mode: omt_exec::agents::ExecMode::Headless,
             role: omt_exec::agents::ExecRole::Worker,
         },

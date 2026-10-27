@@ -214,6 +214,7 @@ fn resolve_home(
     origin: LaunchOrigin,
     args: &Value,
     user_home: Option<&Path>,
+    master: Option<&MasterIdentity>,
 ) -> Result<(String, PathBuf, String), Problem> {
     let cli_home = match origin {
         LaunchOrigin::Cli => opt_str(args, "home"),
@@ -242,33 +243,94 @@ fn resolve_home(
     }
     if cli_home.is_some() {
         if let Some(path) = canonical.filter(|p| p.join("omt.db").is_file()) {
-            // §49 Q-13 judge-before-declare：全局 home / workspace 根等于
-            // 用户主目录的派发在这里直接拒绝——旧顺序先 home/declare 再由
-            // exec_start 判，被拒请求会在 daemon 里留下已登记的 home。
-            if let Some(denial) = pre_declare_scope_denial(&path, user_home) {
-                return Err(denial.into_problem());
-            }
-            let link = crate::daemon_link::DaemonLink::connect(
-                &ctx.runtime_dir,
-                "cli",
-                ctx.daemon_bin.as_deref(),
-                &path,
-                None,
-            )
-            .map_err(io)?;
-            if let Some(id) = link.home_id_for(&path) {
-                // kind 取声明后握手自己的 homes[]（缺 kind → "unknown"，
-                // Q-13 fail closed——绝不默认 workspace）
-                let kind = link
-                    .home_kind_for(&path)
-                    .unwrap_or_else(|| "unknown".into());
-                return Ok((id, path, kind));
-            }
+            return declare_and_resolve(ctx, &path, user_home);
+        }
+    }
+    // KTD13 / R29：master 派发到尚未打开的工作区——按 homeId 在 known-homes
+    // 目录里登记过的条目解析路径，再走同一声明路径（目标 daemon 打开数满
+    // 时 daemon 会以 QUOTA_EXCEEDED 拒绝，这里点名工作区与配额）。仅限
+    // 已校验的 master 身份；其他 MCP 调用方维持「只认已服务 homeId」。
+    if master.is_some() && !wanted.contains(std::path::MAIN_SEPARATOR) {
+        if let Some(path) = known_home_path_of(ctx, wanted)? {
+            return declare_and_resolve(ctx, &path, user_home);
         }
     }
     Err(not_found(format!(
         "home {wanted} 不在 daemon 当前服务的 home 中"
     )))
+}
+
+/// 声明一个已初始化（含 omt.db）的 home 并解析其 `(homeId, path, kind)`。
+/// §49 Q-13 judge-before-declare：全局 home / workspace 根等于用户主目录
+/// 的派发在这里直接拒绝——先声明再判会在 daemon 里留下已登记的 home。
+fn declare_and_resolve(
+    ctx: &Ctx,
+    path: &Path,
+    user_home: Option<&Path>,
+) -> Result<(String, PathBuf, String), Problem> {
+    if let Some(denial) = pre_declare_scope_denial(path, user_home) {
+        return Err(denial.into_problem());
+    }
+    let link = crate::daemon_link::DaemonLink::connect(
+        &ctx.runtime_dir,
+        "cli",
+        ctx.daemon_bin.as_deref(),
+        path,
+        None,
+    )
+    .map_err(|err| quota_or_io(ctx, path, err))?;
+    if let Some(id) = link.home_id_for(path) {
+        // kind 取声明后握手自己的 homes[]（缺 kind → "unknown"，
+        // Q-13 fail closed——绝不默认 workspace）
+        let kind = link.home_kind_for(path).unwrap_or_else(|| "unknown".into());
+        return Ok((id, path.to_path_buf(), kind));
+    }
+    Err(io(format!("home {} 声明后未出现在握手中", path.display())))
+}
+
+/// KTD13：daemon 打开配额满时把声明失败翻成点名工作区与配额的 Problem
+///（QUOTA_EXCEEDED 的正文由 daemon 给出，这里补上下文）；其余错误按 IO 透传。
+fn quota_or_io(ctx: &Ctx, path: &Path, err: String) -> Problem {
+    if err.contains("QUOTA_EXCEEDED") || err.contains("open-homes") {
+        return Problem::with_details(
+            "QUOTA_EXCEEDED",
+            format!(
+                "工作区 {} 无法在 daemon 打开（已达打开上限；先关闭或移除部分工作区再派发）：{err}",
+                path.display()
+            ),
+            |d| {
+                d.insert("homePath".into(), path.display().to_string().into());
+                d.insert(
+                    "runtimeDir".into(),
+                    ctx.runtime_dir.display().to_string().into(),
+                );
+            },
+        );
+    }
+    io(err)
+}
+
+/// KTD13：按 homeId 查 known-homes 目录（daemon 的 `home/list-known`，cli
+/// 凭据有 home 族权限）里登记过的路径。返回 None = 没登记过（调用方按
+/// NOT_FOUND 走）。连接用已服务 home 的 plain RPC（只读查询，不声明）。
+fn known_home_path_of(ctx: &Ctx, home_id: &str) -> Result<Option<PathBuf>, Problem> {
+    let served = crate::daemon_link::served_homes(&ctx.runtime_dir, ctx.daemon_bin.as_deref())
+        .map_err(io)?;
+    let Some(anchor) = served.first() else {
+        return Ok(None);
+    };
+    let rpc = crate::daemon_link::plain_connector(ctx.runtime_dir.clone(), ctx.daemon_bin.clone())(
+        &anchor.path,
+        &anchor.home_id,
+    )
+    .map_err(io)?;
+    let listed = rpc("home/list-known", serde_json::json!({})).map_err(io)?;
+    let entries = listed["homes"].as_array().cloned().unwrap_or_default();
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry["lastHomeId"].as_str() == Some(home_id))
+        .find_map(|entry| entry["path"].as_str().map(PathBuf::from))
+        .filter(|path| path.join("omt.db").is_file()))
 }
 
 /// 声明前的路径预判（§49 Q-13）：kind 尚无 daemon 映射，按 daemon 的规范
@@ -361,7 +423,8 @@ pub fn exec_start(
         }
     };
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let (home_id, home_path, home_kind) = resolve_home(ctx, origin, args, user_home.as_deref())?;
+    let (home_id, home_path, home_kind) =
+        resolve_home(ctx, origin, args, user_home.as_deref(), master)?;
     if let Some(denial) = workspace_scope_denial(&home_kind, &home_path, user_home.as_deref()) {
         return Err(denial.into_problem());
     }
@@ -369,6 +432,19 @@ pub fn exec_start(
         &home_path, &home_id,
     )
     .map_err(io)?;
+    // KTD8：父子关联由服务端写入——master 派发时从已校验身份推导 parent，
+    // 模型传入的 parentAgentId 一律忽略（伪造不了别人的父子关系）；非
+    // master 调用保留 Q-7 语义（同 home 的显式指定）。
+    let parent = match master {
+        Some(identity) => Some(crate::agents::AgentParent {
+            home_id: identity.home_id.clone(),
+            agent_id: identity.agent_id.clone(),
+        }),
+        None => opt_str(args, "parentAgentId").map(|agent_id| crate::agents::AgentParent {
+            home_id: home_id.clone(),
+            agent_id: agent_id.to_string(),
+        }),
+    };
     let request = crate::launch::LaunchRequest {
         runtime_dir: &ctx.runtime_dir,
         omt_bin: &ctx.omt_bin,
@@ -384,7 +460,7 @@ pub fn exec_start(
         model: opt_str(args, "model"),
         resume_session: None,
         target_agent_id: opt_str(args, "agentId"),
-        parent_agent_id: opt_str(args, "parentAgentId"),
+        parent,
         max_duration: Some(crate::policy::effective_max_duration(&policy, requested)),
         mode: crate::spec::LaunchMode::Headless,
         role: crate::agents::ExecRole::Worker,
@@ -445,6 +521,7 @@ pub fn exec_status(ctx: &Ctx, exec_id: &str) -> Result<Value, Problem> {
             "harness": loc.agent.harness,
             "status": loc.agent.status,
             "attachment": loc.agent.attachment,
+            "parent": loc.agent.parent,
             "parentAgentId": loc.agent.parent_agent_id,
         },
         "exec": exec,
@@ -537,7 +614,7 @@ mod tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: Some(LaunchOrigin::Desktop),
-                parent_agent_id: None,
+                parent: None,
                 mode,
                 role,
             },
@@ -713,7 +790,7 @@ mod tests {
                 ],
                 model: None,
                 launched_by: Some(LaunchOrigin::Cli),
-                parent_agent_id: None,
+                parent: None,
                 mode: crate::agents::ExecMode::Headless,
                 role: crate::agents::ExecRole::Worker,
             },

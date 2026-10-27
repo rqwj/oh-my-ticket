@@ -161,7 +161,7 @@ pub async fn exec_start(
                     model: model.as_deref(),
                     resume_session: resume_session.as_deref(),
                     target_agent_id: agent_id.as_deref(),
-                    parent_agent_id: None,
+                    parent: None,
                     max_duration: omt_exec::desktop_settings::desktop_max_duration(
                         &loaded.settings,
                     ),

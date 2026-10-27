@@ -781,3 +781,21 @@ body {
   outline: 2px dashed var(--accent, #388bfd);
   outline-offset: -4px;
 }
+
+/* U12/KTD8：父子嵌套——子 agent 行缩进挂在父行下；跨 home 子行弱化 */
+.agent-nest { display: flex; flex-direction: column; gap: 6px; }
+.agent-nest .agent-row.child-row {
+  margin-left: 22px;
+  border-style: dashed;
+  opacity: 0.92;
+}
+.agent-row.child-row .agent-name { font-size: 0.95em; }
+.child-scope-chip {
+  font-size: 0.72em;
+  padding: 1px 6px;
+  border: 1px solid var(--muted);
+  border-radius: 8px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.agent-row.foreign-row { background: rgba(88, 166, 255, 0.04); }

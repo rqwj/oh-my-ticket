@@ -35,8 +35,9 @@ pub struct LaunchRequest<'a> {
     pub model: Option<&'a str>,
     pub resume_session: Option<&'a str>,
     pub target_agent_id: Option<&'a str>,
-    /// Q-7：父 agent（仅新建 agent 时写入）
-    pub parent_agent_id: Option<&'a str>,
+    /// KTD8：父 agent（master 派发时由服务端从已校验身份推导；仅新建
+    /// agent 时写入，续跑沿用既有父关系）
+    pub parent: Option<crate::agents::AgentParent>,
     /// KTD5：`None` = 不限时（desktop.json 里对应项为 null 时）
     pub max_duration: Option<Duration>,
     /// KTD4：承载形态（interactive 携带初始 cols/rows；默认 headless）
@@ -157,7 +158,7 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         req.model,
         req.resume_session,
         req.target_agent_id,
-        req.parent_agent_id,
+        req.parent.clone(),
         req.mode,
         req.role,
     )?;
@@ -351,7 +352,7 @@ pub fn resume_terminal(
             model: None,
             resume_session: session_ref.as_deref(),
             target_agent_id: Some(agent_id),
-            parent_agent_id: None,
+            parent: None,
             max_duration,
             mode: crate::spec::LaunchMode::Interactive {
                 cols: cols.max(1),
@@ -557,7 +558,7 @@ mod tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
                 mode: crate::agents::ExecMode::Headless,
                 role: crate::agents::ExecRole::Worker,
             },
@@ -737,7 +738,7 @@ mod policy_gate_tests {
             model: None,
             resume_session: None,
             target_agent_id: None,
-            parent_agent_id: None,
+            parent: None,
             max_duration: Some(crate::executor::DEFAULT_MAX_DURATION),
             mode: crate::spec::LaunchMode::Headless,
             role: crate::agents::ExecRole::Worker,
@@ -858,7 +859,7 @@ mod policy_gate_tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
                 mode: crate::agents::ExecMode::Headless,
                 role: crate::agents::ExecRole::Worker,
             },

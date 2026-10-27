@@ -90,7 +90,7 @@ fn interactive_request<'a>(
         model: None,
         resume_session: None,
         target_agent_id: None,
-        parent_agent_id: None,
+        parent: None,
         max_duration: None,
         mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
         role: omt_exec::agents::ExecRole::Master,
@@ -780,7 +780,7 @@ fn claude_request<'a>(
         model: None,
         resume_session: resume,
         target_agent_id: target_agent,
-        parent_agent_id: None,
+        parent: None,
         max_duration: None,
         mode: omt_exec::spec::LaunchMode::Interactive {
             cols: 100,

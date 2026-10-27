@@ -263,7 +263,7 @@ fn forged_master_marker_denies_dispatch_as_nested() {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
             mode: omt_exec::agents::ExecMode::Interactive,
             role: omt_exec::agents::ExecRole::Master,
         },

@@ -979,7 +979,7 @@ fn seed_master_exec(ctx: &TestCtx, exec_id: &str, live: bool) -> String {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
             mode: omt_exec::agents::ExecMode::Interactive,
             role: omt_exec::agents::ExecRole::Master,
         },

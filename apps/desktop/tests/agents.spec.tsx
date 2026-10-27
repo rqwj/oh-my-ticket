@@ -36,6 +36,11 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }))
+// U12/R30：停止主 agent 时的「一并停止子 agent」询问
+const askMock = vi.fn().mockResolvedValue(false)
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  ask: (...args: unknown[]) => askMock(...args),
+}))
 // U8：terminalCache mock——jsdom 承载不了真实 xterm 渲染循环（matchMedia
 // 等缺失）；面板测试只需要实例复用语义
 vi.mock('../src/terminalCache', () => {
@@ -160,6 +165,9 @@ interface PanelProps {
   onDeleteAgent?: (agent: AgentRecord) => Promise<void>
   onKillOrphan: (agentId: string, execId: string) => void
   onOpenHarnessSettings: () => void
+  homeId?: string
+  crossHomeChildren?: import('../src/types').CrossHomeChild[]
+  knownHomeIds?: string[]
   terminalCapable?: boolean
   terminalSessions?: Record<string, import('../src/types').TerminalSessionState>
   onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<import('../src/bridge').ExecStartOutcome | null>
@@ -1206,5 +1214,129 @@ describe('U10 store：终端重连与恢复', () => {
       failed = await result.current.resumeTerminalSession('exec-new')
     })
     expect(failed).toBe(false)
+  })
+})
+
+// ── U12：父子嵌套 / 跨 home 标注 / 停止主 agent 询问（R30）──────────────
+
+describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+    invokeMock.mockResolvedValue({})
+    askMock.mockReset()
+    askMock.mockResolvedValue(false)
+  })
+
+  it('子 agent 嵌套在主 agent 行下；跨 home 子行带「跨工作区」标注（不在图标栏时点名）', async () => {
+    const master = makeAgent('a-master', 'exec-m1', { harness: 'claude' })
+    master.execs[0].mode = 'interactive'
+    const child = makeAgent('a-child', 'exec-c1', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master' },
+    })
+    const crossChild = makeAgent('a-cross', 'exec-c2', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master' },
+    })
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [master, child],
+      crossHomeChildren: [{ homeId: 'h_far', agent: crossChild }],
+      knownHomeIds: ['h_here'],
+      onStopAgent: noop,
+    })
+    // 同 home 子 agent 与跨 home 子 agent 都嵌套在主行下（.agent-nest 内）
+    const nests = document.querySelectorAll('.agent-nest')
+    expect(nests.length).toEqual(1)
+    expect(nests[0].querySelectorAll('.agent-row').length).toEqual(3)
+    // 跨 home 子行带标注；h_far 不在图标栏 → 点名
+    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
+    // 跨 home 子行不可选中（展示面）
+    const crossRow = screen.getByText(`Agent a-cross`).closest('.agent-row')!
+    expect(crossRow.classList.contains('foreign-row')).toBe(true)
+  })
+
+  it('父级已删除的子 agent 升顶层并标注；同 home 的孤儿子 agent 不再嵌套', async () => {
+    const child = makeAgent('a-orphan-child', 'exec-oc', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-gone' },
+    })
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [child],
+      crossHomeChildren: [],
+      knownHomeIds: ['h_here'],
+    })
+    expect(screen.getByText('父级已删除')).toBeTruthy()
+    // 顶层渲染：无子行（自己的 nest 块里只有一行）
+    const nests = document.querySelectorAll('.agent-nest')
+    expect(nests.length).toEqual(1)
+    expect(nests[0].querySelectorAll('.agent-row').length).toEqual(1)
+  })
+
+  it('R30：停止带运行中子 agent 的主 agent——询问「一并停止」；选否只停主 agent', async () => {
+    const onStopAgent = vi.fn()
+    const master = makeAgent('a-master2', 'exec-m2', { harness: 'claude' })
+    master.execs[0].mode = 'interactive'
+    const kid1 = makeAgent('a-k1', 'exec-k1', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master2' },
+    })
+    const kid2 = makeAgent('a-k2', 'exec-k2', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master2' },
+    })
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [master, kid1, kid2],
+      onStopAgent,
+      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
+    })
+    // 两段式停止按钮：首击进入确认态，二击确认（master 在列表首位）
+    fireEvent.click(screen.getAllByRole('button', { name: '终止' })[0])
+    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
+    await waitFor(() => expect(askMock).toHaveBeenCalledTimes(1))
+    expect(askMock.mock.calls[0][0]).toContain('2 个运行中的子 agent')
+    // 选否（askMock 默认 false）：只停主 agent
+    await waitFor(() => expect(onStopAgent).toHaveBeenCalledTimes(1))
+    expect(onStopAgent).toHaveBeenCalledWith('exec-m2')
+  })
+
+  it('R30：选是——主 agent 与运行中子 agent 一并停止', async () => {
+    askMock.mockResolvedValue(true)
+    const onStopAgent = vi.fn()
+    const master = makeAgent('a-master3', 'exec-m3', { harness: 'claude' })
+    master.execs[0].mode = 'interactive'
+    const kid = makeAgent('a-k3', 'exec-k3', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master3' },
+    })
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [master, kid],
+      onStopAgent,
+      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: '终止' })[0])
+    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
+    await waitFor(() => expect(onStopAgent).toHaveBeenCalledTimes(2))
+    expect(onStopAgent).toHaveBeenCalledWith('exec-m3')
+    expect(onStopAgent).toHaveBeenCalledWith('exec-k3')
+  })
+
+  it('没有运行中子 agent 的主 agent 停止时不询问', async () => {
+    const onStopAgent = vi.fn()
+    const master = makeAgent('a-solo', 'exec-s1', { harness: 'claude' })
+    master.execs[0].mode = 'interactive'
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [master],
+      onStopAgent,
+      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
+    })
+    fireEvent.click(screen.getByRole('button', { name: '终止' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
+    await waitFor(() => expect(onStopAgent).toHaveBeenCalledWith('exec-s1'))
+    expect(askMock).not.toHaveBeenCalled()
   })
 })
