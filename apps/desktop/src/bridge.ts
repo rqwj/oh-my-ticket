@@ -558,14 +558,13 @@ export type TerminalChannelMessage = ArrayBuffer | { type: string; [key: string]
 /** 打开内嵌终端主 agent（terminal_open；交互式/Workspace/master）。 */
 export async function terminalOpen(input: {
   homeId: string
-  homePath: string
   harness: string
   cols: number
   rows: number
 }): Promise<ExecStartOutcome> {
+  // home 路径由后端按 homeId 从握手 homes 解析（F-TERM-50），前端不传
   return invoke<ExecStartOutcome>('terminal_open', {
     homeId: input.homeId,
-    homePath: input.homePath,
     harness: input.harness,
     cols: input.cols,
     rows: input.rows,

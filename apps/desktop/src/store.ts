@@ -855,7 +855,6 @@ export function useTreeStore() {
       try {
         const outcome = await terminalOpen({
           homeId: home.homeId,
-          homePath: home.path ?? '',
           harness,
           cols,
           rows,
