@@ -29,7 +29,7 @@ import {
   terminalWrite,
   type TerminalChannelMessage,
 } from './bridge'
-import { acquireTerminal, hasContent, hideTerminal, noteOffset, offsetOf } from './terminalCache'
+import { acquireTerminal, dropTerminal, hasContent, hideTerminal, noteOffset, offsetOf } from './terminalCache'
 import { handleTerminalKey } from './terminalKeymap'
 import { bracketedPasteBytes, payloadFromDataTransfer } from './dropPayload'
 
@@ -57,6 +57,17 @@ export interface TerminalPaneProps {
 const RESIZE_DEBOUNCE_MS = 150
 /** F-TERM-30：ack 按批回报的粒度（字节数） */
 const ACK_BATCH_BYTES = 128 * 1024
+/** F-TERM-138：一次 xterm write 的回调超过此时长仍未落地 = 实例已卡死。
+ * xterm 6.0.0 解析中途抛错（如 resize 后 `lines.get(ybase+y)` 为
+ * undefined）时 WriteBuffer 中断且不再调度，此后的 write 全部积压、屏幕
+ * 永远不再更新。阈值留足后台窗口的定时器节流余量；误判的代价只是一次
+ * 快照重连。 */
+export const WRITE_STALL_MS = 10_000
+/** F-TERM-138：越过宿主环形缓冲末端的偏移——宿主走快照路径（KTD3：
+ * 快照 + 两次尺寸变化强制重绘）。无内容的新实例（应用重启、LRU 淘汰、
+ * 卡死重建）用它 attach：整段原样回放的历史是按当时的窗口尺寸产生的，
+ * 在新尺寸下重放会错位，而全屏 TUI 不会自行重绘。 */
+export const SNAPSHOT_OFFSET = Number.MAX_SAFE_INTEGER
 
 export function TerminalPane({
   execId,
@@ -82,6 +93,8 @@ export function TerminalPane({
   const writeChainRef = useRef<Promise<void>>(Promise.resolve())
   /** ack 批量累计（F-TERM-30） */
   const ackPendingRef = useRef(0)
+  /** F-TERM-138：在途 write 的发起时刻（回调落地清空）——看门狗据此判卡死 */
+  const writeInFlightSinceRef = useRef<number | null>(null)
   const [status, setStatus] = useState<TerminalConn>(conn)
   const [exit, setExit] = useState(exitInfo ?? null)
   const [hintShown, setHintShown] = useState(approvalHint ?? false)
@@ -167,7 +180,9 @@ export function TerminalPane({
             // F-TERM-87：ack 只计二进制写入——后端 sent 只累计 Data 字节，
             // 控制序列（字符串）计入会让 acked 超过 sent、水位变松
             const size = typeof bytes === 'string' ? 0 : bytes.byteLength
+            writeInFlightSinceRef.current = Date.now()
             terminal.write(bytes, () => {
+              writeInFlightSinceRef.current = null
               ackPendingRef.current += size
               if (ackPendingRef.current >= ACK_BATCH_BYTES) {
                 const batch = ackPendingRef.current
@@ -283,7 +298,7 @@ export function TerminalPane({
         execId,
         cols: Math.max(1, terminal.cols || 80),
         rows: Math.max(1, terminal.rows || 24),
-        lastOffset: offsetOf(execId),
+        lastOffset: hasContent(execId) ? offsetOf(execId) : SNAPSHOT_OFFSET,
         channel,
       }).then(result => {
         if (result.status === 'attached' && cancelled) {
@@ -345,9 +360,22 @@ export function TerminalPane({
     })
     observer.observe(host)
 
+    // F-TERM-138：写入看门狗——实例卡死后丢弃（缓存里的坏实例重连也救不
+    // 回来），写链与 ack 归零，以快照重新 attach 到一个新实例
+    const watchdog = setInterval(() => {
+      const since = writeInFlightSinceRef.current
+      if (since === null || Date.now() - since <= WRITE_STALL_MS) return
+      writeInFlightSinceRef.current = null
+      writeChainRef.current = Promise.resolve()
+      ackPendingRef.current = 0
+      try { dropTerminal(execId) } catch { /* 坏实例 dispose 抛错也不影响重建 */ }
+      setAttachAttempt(n => n + 1)
+    }, 1_000)
+
     return () => {
       cancelled = true
       channelCancelled = true
+      clearInterval(watchdog)
       observer.disconnect()
       if (resizeTimer !== null) clearTimeout(resizeTimer)
       dataDisp.dispose()

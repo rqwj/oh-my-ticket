@@ -69,6 +69,8 @@ class FakeTerminal {
   keyHandlers: Array<(event: unknown) => boolean> = []
   cols = 80
   rows = 24
+  /** F-TERM-138：模拟 xterm 6.0.0 解析抛错后 WriteBuffer 卡死——写回调永不落地 */
+  stuck = false
   onData(handler: (data: string) => void) {
     this.dataHandlers.push(handler)
     return {
@@ -87,7 +89,7 @@ class FakeTerminal {
   }
   write(data: string | Uint8Array, callback?: () => void) {
     this.writes.push(data)
-    callback?.()
+    if (!this.stuck) callback?.()
   }
   open() {/* jsdom：无渲染 */}
   dispose() {/* 由缓存管理 */}
@@ -113,7 +115,12 @@ const acquireMock = vi.fn((execId: string, _harness: string, _parent: HTMLElemen
   }
 })
 const hideMock = vi.fn()
+const dropMock = vi.fn((execId: string) => {
+  FakeTerminal.byExec.delete(execId)
+  offsets.delete(execId)
+})
 vi.mock('../src/terminalCache', () => ({
+  dropTerminal: (...args: unknown[]) => dropMock(...(args as [string])),
   acquireTerminal: (...args: unknown[]) => acquireMock(...(args as [string, string, HTMLElement])),
   hideTerminal: (...args: unknown[]) => hideMock(...(args as [string])),
   noteOffset: (execId: string, offset: number, hasContent?: boolean) => {
@@ -128,7 +135,7 @@ vi.mock('../src/terminalCache', () => ({
   hasContent: (execId: string) => offsets.get(execId)?.hasContent ?? false,
 }))
 
-import { TerminalPane, type TerminalConn } from '../src/TerminalPane'
+import { SNAPSHOT_OFFSET, TerminalPane, WRITE_STALL_MS, type TerminalConn } from '../src/TerminalPane'
 
 const ackMock = vi.fn().mockResolvedValue(undefined)
 ackRegistry.mock = (...args: unknown[]) => ackMock(args[0] as string, args[1] as number, args[2] as number)
@@ -164,6 +171,14 @@ async function unpauseViaReplayEnd() {
     lastChannel().send({ type: 'replayEnd' })
   })
   await new Promise(resolve => setTimeout(resolve, 30))
+}
+
+/** 伪造了 setInterval 时 waitFor 的轮询不跑——用真实 setTimeout 轮询条件 */
+async function settle(check: () => boolean) {
+  for (let i = 0; i < 100 && !check(); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  expect(check()).toBe(true)
 }
 
 function lastChannel() {
@@ -256,7 +271,8 @@ describe('TerminalPane', () => {
   it('attaches and pipes channel bytes into the terminal; status becomes 已连接', async () => {
     const { onConnChange } = renderPane()
     await waitFor(() =>
-      expect(attachMock).toHaveBeenCalledWith(expect.objectContaining({ execId: 'exec-1', lastOffset: 0 })),
+      // F-TERM-138：无内容的新实例请求快照，不整段回放历史
+      expect(attachMock).toHaveBeenCalledWith(expect.objectContaining({ execId: 'exec-1', lastOffset: SNAPSHOT_OFFSET })),
     )
     await waitFor(() => expect(onConnChange).toHaveBeenCalledWith('exec-1', 'attached'))
     expect(screen.getByText('已连接')).toBeInTheDocument()
@@ -304,6 +320,63 @@ describe('TerminalPane', () => {
       })
       expect(fitCalls).toBeGreaterThanOrEqual(1)
       expect(resizeMock).toHaveBeenCalledWith('exec-1', 7, 132, 41)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-138：xterm 写回调超时不落地 → 丢弃卡死实例、以快照重新 attach，新实例照常写入', async () => {
+    // 只伪造看门狗用到的 setInterval 与时钟（waitFor 仍走真实 setTimeout）
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      renderPane()
+      await settle(() => screen.queryByText('已连接') !== null)
+      const stuckFake = FakeTerminal.byExec.get('exec-1')!
+      stuckFake.stuck = true
+      act(() => {
+        lastChannel().send({ type: 'hello', offset: 100 })
+        lastChannel().send(new TextEncoder().encode('lost').buffer as ArrayBuffer)
+      })
+      await settle(() => stuckFake.writes.length > 0)
+      act(() => {
+        vi.advanceTimersByTime(WRITE_STALL_MS - 1_000)
+      })
+      expect(dropMock).not.toHaveBeenCalled()
+      act(() => {
+        vi.advanceTimersByTime(3_000)
+      })
+      expect(dropMock).toHaveBeenCalledWith('exec-1')
+      await settle(() => attachMock.mock.calls.length === 2)
+      // 卡死实例的缓存偏移（104）不再沿用：新实例无内容 → 快照路径
+      expect(attachMock).toHaveBeenLastCalledWith(expect.objectContaining({ execId: 'exec-1', lastOffset: SNAPSHOT_OFFSET }))
+      const freshFake = FakeTerminal.byExec.get('exec-1')!
+      expect(freshFake).not.toBe(stuckFake)
+      const bytes = new TextEncoder().encode('again')
+      act(() => {
+        lastChannel().send(bytes.buffer as ArrayBuffer)
+      })
+      await settle(() => freshFake.writes.length > 0)
+      expect(freshFake.writes).toContainEqual(bytes)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-138：写回调按时落地时看门狗不触发', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      renderPane()
+      await settle(() => screen.queryByText('已连接') !== null)
+      const fake = FakeTerminal.byExec.get('exec-1')!
+      act(() => {
+        lastChannel().send(new TextEncoder().encode('fine').buffer as ArrayBuffer)
+      })
+      await settle(() => fake.writes.length > 0)
+      act(() => {
+        vi.advanceTimersByTime(WRITE_STALL_MS * 3)
+      })
+      expect(dropMock).not.toHaveBeenCalled()
+      expect(attachMock).toHaveBeenCalledTimes(1)
     } finally {
       vi.useRealTimers()
     }
