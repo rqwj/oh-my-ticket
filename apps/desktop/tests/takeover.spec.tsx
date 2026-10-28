@@ -8,7 +8,7 @@
  */
 import '@testing-library/jest-dom/vitest'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 
 afterEach(cleanup)
 
@@ -31,6 +31,14 @@ vi.mock('@tauri-apps/api/core', () => {
 })
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
+}))
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  ask: vi.fn().mockResolvedValue(false),
+}))
+vi.mock('@tauri-apps/plugin-notification', () => ({
+  sendNotification: vi.fn(),
+  isPermissionGranted: vi.fn().mockReturnValue(false),
+  requestPermission: vi.fn().mockResolvedValue('denied'),
 }))
 // U8 同款：terminalCache mock——jsdom 承载不了真实 xterm 渲染循环
 vi.mock('../src/terminalCache', () => {
@@ -497,5 +505,88 @@ describe('U13 §89 修复轮：接管结束的界面状态与裁决守卫', () =
     // master 行（interactive 运行中）与跨 home 行都不出现入口
     expect(screen.queryByRole('button', { name: '进入会话' })).toBeNull()
     expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
+  })
+})
+
+describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
+  it('节点加载完成前不清除待裁决；加载后弹出对话框，裁决走 node/update + 清除', async () => {
+    invokeMock.mockReset()
+    window.localStorage.clear()
+    const pendingAgent: AgentRecord = makeAgent('a-app', 'exec-tk-app', {
+      status: 'exited',
+      lastSessionId: 's-app',
+      execs: [
+        makeExec('exec-h-app', { nodeId: 'TICKET-0042' }),
+        makeExec('exec-tk-app', {
+          nodeId: null,
+          mode: 'interactive',
+          role: 'takeover',
+          pendingStatusDecision: true,
+        }),
+      ],
+    })
+    let resolveTree!: (v: unknown) => void
+    const treePromise = new Promise<unknown>(done => { resolveTree = done })
+    invokeMock.mockImplementation((cmd: string, args?: { method?: string }) => {
+      if (cmd === 'daemon_homes') {
+        return Promise.resolve({ homes: [{ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' }] })
+      }
+      if (cmd === 'omt_call' && args?.method === 'home/list-known') {
+        return Promise.resolve({ homes: [] })
+      }
+      if (cmd === 'omt_call' && args?.method === 'node/tree') return treePromise
+      if (cmd === 'agents_list') {
+        return Promise.resolve({ agents: [pendingAgent], agentSeq: 1, parseFailed: false, crossHomeChildren: [] })
+      }
+      if (cmd === 'bindings_get') return Promise.resolve({ bindings: {}, parseFailed: false })
+      return Promise.resolve({})
+    })
+    const { App } = await import('../src/App')
+    render(<App />)
+    fireEvent.click(await screen.findByText('Agents'))
+    // 节点未加载完成：不弹对话框，也不自动清除（X1/X2/D3 回退在此失败）
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('agents_list', expect.anything()))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    // 节点树返回（嵌套 ticket）：对话框出现
+    await act(async () => {
+      resolveTree({
+        trees: [{
+          nodeId: 'EPIC-1', type: 'epic', title: '史诗', status: 'open', priority: 'normal',
+          children: [{ nodeId: 'TICKET-0042', type: 'ticket', title: '嵌套裁决', status: 'in_progress', priority: 'normal' }],
+        }],
+      })
+    })
+    const dialog = await screen.findByRole('dialog', { name: /请裁决 ticket 状态/ })
+    expect(dialog).toBeTruthy()
+    // 节点标题在树面板也会出现——在对话框范围内断言
+    expect(dialog.textContent).toContain('嵌套裁决')
+    fireEvent.click(screen.getByRole('button', { name: '完成' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('omt_call', expect.objectContaining({
+        method: 'node/update',
+        params: expect.objectContaining({
+          changes: expect.objectContaining({ status: 'done' }),
+        }),
+      })),
+    )
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('takeover_decision_clear', { execId: 'exec-tk-app' }),
+    )
+  })
+
+  it('§91 F-TERM-124(D9)：已结束的交互 master 不给「进入会话」入口（用恢复会话）', async () => {
+    const endedMaster = makeAgent('a-m-end', 'exec-m-end', {
+      harness: 'claude',
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-m-end', { mode: 'interactive', role: 'master' })],
+    })
+    await renderPanel({
+      agents: [endedMaster],
+      onTakeoverAgent: vi.fn().mockResolvedValue(true),
+    })
+    expect(screen.queryByRole('button', { name: '进入会话' })).toBeNull()
   })
 })

@@ -316,3 +316,108 @@ fn cli_launches_respect_max_concurrent_across_calls() {
         .args(["--runtime-dir", runtime.to_str().unwrap(), "daemon-stop"])
         .status();
 }
+
+// ── §91 F-TERM-123：launch 层守卫直测 ─────────────────────────────────────
+
+/// §91 F-TERM-123(a)：launch::start 的 master 闸门独立于 local.rs 层成立——
+/// master_dispatch=true 且开关关闭时拒绝、零 daemon RPC；单删 launch 层
+/// 分支的变异在此失败。Cli 来源同样读 terminalMasterDispatch（F-TERM-105）。
+#[test]
+fn launch_gate_denies_master_dispatch_regardless_of_origin() {
+    let (t, runtime, home_path) = setup("sleep 5\nexit 0");
+    let _serial = isolated(t.path());
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon {
+        calls: Mutex::new(vec![]),
+    };
+    // 默认无 desktop.json（开关关闭）
+    let mut req = request(&runtime, &home_path, &omt);
+    req.origin = omt_exec::policy::LaunchOrigin::Cli;
+    req.master_dispatch = true;
+    req.harness = "pi";
+    let err =
+        omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req).unwrap_err();
+    assert!(err.contains("terminalMasterDispatch"), "{err}");
+    {
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls.is_empty(), "闸门拒绝先于任何 daemon RPC：{calls:?}");
+    }
+
+    // 开关开启 → 闸门放行（用白名单外的 harness 让失败落在白名单检查上，
+    // 不发起真实 spawn）：错误不再指向 terminalMasterDispatch
+    omt_exec::desktop_settings::save(
+        &runtime,
+        &omt_exec::desktop_settings::DesktopSettings {
+            terminal_master_dispatch: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut req = request(&runtime, &home_path, &omt);
+    req.origin = omt_exec::policy::LaunchOrigin::Cli;
+    req.master_dispatch = true;
+    req.harness = "harness-ghost";
+    let err =
+        omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req).unwrap_err();
+    assert!(err.contains("白名单"), "{err}");
+    assert!(
+        !err.contains("terminalMasterDispatch"),
+        "开关开启后不再被该闸门拒绝：{err}"
+    );
+    let calls = fake.calls.lock().unwrap();
+    assert!(calls.is_empty(), "两段都零 daemon RPC：{calls:?}");
+}
+
+/// §91 F-TERM-123(c)：takeover_agent 拒绝含 master 角色 exec 的 agent——
+/// 终端主 agent 用「恢复会话」，不是接管对象。
+#[test]
+fn takeover_rejects_master_role_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path();
+    let agent = omt_exec::agents::register_agent(
+        runtime,
+        "h_tk_m",
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-masterish".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .unwrap();
+    omt_exec::agents::update_agent_status(
+        runtime,
+        "h_tk_m",
+        &agent.id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        omt_exec::agents::AgentAttachment::None,
+    )
+    .unwrap();
+    // 手工补会话引用（update_exec 不写 agent 级字段——直接改 JSON）
+    let path = omt_exec::layout::agent_file(runtime, "h_tk_m", &agent.id).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["lastSessionId"] = serde_json::json!("s-master");
+    std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    let err = omt_exec::launch::takeover_agent(
+        &dummy,
+        runtime,
+        std::path::Path::new("/bin/true"),
+        "h_tk_m",
+        std::path::Path::new("/tmp/ws/.omt"),
+        &agent.id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("主 agent"), "{err}");
+}

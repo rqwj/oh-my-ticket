@@ -1125,7 +1125,8 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
     // 假 pi：退出前把环境快照落进工作区根（验证 KTD6 的不继承）
     install_fake_pi(
         &ctx,
-        r#"env | grep -E '^OMT_(MASTER_EXEC|EXEC_ID)=' > env-snapshot.txt || true; sleep 1; exit 0"#,
+        // §91 F-TERM-127(1)：先写临时文件再 rename，轮询 is_file() 后读到的必是完整内容
+        r#"env | grep -E '^OMT_(MASTER_EXEC|EXEC_ID)=' > env-snapshot.txt.tmp || true; mv env-snapshot.txt.tmp env-snapshot.txt; sleep 1; exit 0"#,
     );
     let ticket = create_ticket_chain(&ctx);
     let home_id = served_home_id(&ctx);
@@ -1243,6 +1244,7 @@ fn daemon_restart_reconnects_on_next_call() {
     let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon");
+    let home_id = served_home_id(&ctx);
     let agent_id = seed_master_exec(&ctx, "exec-recon", true);
     let marker = format!("h_master/{agent_id}/exec-recon");
     let mut mcp = McpProcess::spawn_with(
@@ -1260,16 +1262,23 @@ fn daemon_restart_reconnects_on_next_call() {
         &ctx.runtime_dir,
         std::time::Duration::from_secs(20)
     ));
-    // §89 F-TERM-111（M7）：断线后的**写**调用不自动重放——半途失败的
-    // 写结果不可知，交还调用方（变异「写也重放」会在这里返回成功）
+    // §91 F-TERM-125(M7)：断线后的**写**调用快败——不重放、也不借机重连
+    //（变异「写也重放/写也重连」会先走 ~2.9s 的退避再谈成败；这里同时
+    // 断言报错、真实 homeId、以及耗时远小于重连退避总和）
+    let write_started = std::time::Instant::now();
     let write_result = call_tool(
         &mut mcp,
         "node__create",
-        json!({"homeId": "h_any", "changes": {"type": "ticket", "title": "replay-probe"}}),
+        json!({"homeId": home_id, "changes": {"type": "ticket", "title": "replay-probe"}}),
     );
+    let write_elapsed = write_started.elapsed();
     assert_eq!(
         write_result["result"]["isError"], true,
         "断线期间的写调用必须报错而非重放：{write_result}"
+    );
+    assert!(
+        write_elapsed < std::time::Duration::from_millis(2500),
+        "写快败不得等重连退避（{write_elapsed:?}；重连退避共 ~2.9s）"
     );
     let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
@@ -1279,6 +1288,14 @@ fn daemon_restart_reconnects_on_next_call() {
     assert_eq!(
         result["result"]["isError"], false,
         "daemon 重启后的下一次调用应经重连成功：{result}"
+    );
+    // 快败的写没有落库：daemon 回来后重放一次写，确认此前未创建过节点
+    let list = call_tool(&mut mcp, "node__list", json!({}));
+    let payload = tool_payload(&list);
+    let serialized = serde_json::to_string(&payload).unwrap_or_default();
+    assert!(
+        !serialized.contains("replay-probe"),
+        "断线期间的写不得已生效：{serialized}"
     );
     mcp.shutdown();
 }

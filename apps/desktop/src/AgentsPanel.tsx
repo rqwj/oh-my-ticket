@@ -995,36 +995,46 @@ export function AgentsPanel({
           // 顶层行 = 非子 agent（子 agent 递归嵌套在父行下，孙辈可见）；
           // 父级已删除的本 home 子 agent 留在正常分组（只画一次）并带标注；
           // 跨 home 的孤儿单独一块（§89 F-TERM-112）
+          // §91 F-TERM-126(1)：visited 守卫——id 撞车（跨 home 子 agent 与
+          // 本地父级同 agentId）或数据自指会让递归无限展开，整个面板崩掉；
+          // 已渲染过的 agent 不再下钻
           const renderWithChildren = (
             agent: AgentRecord,
             opts: { nestedFrom?: string | null; foreignHome?: string | null } = {},
-          ) => (
-            <div
-              key={`${opts.foreignHome ?? ''}/${agent.id}`}
-              className="agent-nest"
-            >
-              {renderRow(agent, {
-                nestedFrom: opts.nestedFrom ?? null,
-                foreignHome: opts.foreignHome ?? null,
-                // 本 home 父级已删除的子 agent 在正常分组渲染时带标注
-                parentDeleted: nested.orphanedLocalIds.has(agent.id),
-              })}
-              {(nested.childRowsByParent.get(agent.id) ?? []).map(child =>
-                renderWithChildren(child.agent, {
-                  nestedFrom: agent.id,
-                  foreignHome: child.homeId,
-                }),
-              )}
-            </div>
-          )
+            seen: Set<string> = new Set(),
+          ) => {
+            const selfKey = `${opts.foreignHome ?? ''}/${agent.id}`;
+            if (seen.has(selfKey)) return null
+            const nextSeen = new Set(seen)
+            nextSeen.add(selfKey)
+            return (
+              <div key={selfKey} className="agent-nest">
+                {renderRow(agent, {
+                  nestedFrom: opts.nestedFrom ?? null,
+                  foreignHome: opts.foreignHome ?? null,
+                  // 本 home 父级已删除的子 agent 在正常分组渲染时带标注
+                  parentDeleted: nested.orphanedLocalIds.has(agent.id),
+                })}
+                {(nested.childRowsByParent.get(agent.id) ?? []).map(child =>
+                  renderWithChildren(
+                    child.agent,
+                    { nestedFrom: agent.id, foreignHome: child.homeId },
+                    nextSeen,
+                  ),
+                )}
+              </div>
+            )
+          }
           const top = (list: AgentRecord[]) => list.filter(a => !nested.childIds.has(a.id))
+          // §91 F-TERM-126(3)：分组标签按过滤后的行数——子 agent 全嵌套时
+          // 不留空标签
           return (
             <>
-              {groups.active.length > 0 && <p className="agents-group-label">运行中</p>}
+              {top(groups.active).length > 0 && <p className="agents-group-label">运行中</p>}
               {top(groups.active).map(a => renderWithChildren(a))}
-              {groups.orphan.length > 0 && <p className="agents-group-label">不受控（执行进程已丢失）</p>}
+              {top(groups.orphan).length > 0 && <p className="agents-group-label">不受控（执行进程已丢失）</p>}
               {top(groups.orphan).map(a => renderWithChildren(a))}
-              {groups.finished.length > 0 && <p className="agents-group-label">已结束</p>}
+              {top(groups.finished).length > 0 && <p className="agents-group-label">已结束</p>}
               {top(groups.finished).map(a => renderWithChildren(a))}
               {nested.orphanedForeign.length > 0 && (
                 <p className="agents-group-label">跨工作区子 agent（父级已删除）</p>

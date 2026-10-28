@@ -2564,6 +2564,37 @@ mod tests {
         assert_eq!(listed.parent, migrated.parent);
     }
 
+    /// §91 F-TERM-123(b)：append_exec 锁内的待裁决拦截（桌面派发/恢复
+    /// 路径只有这一道——单删此检查的变异在此失败）。
+    #[test]
+    fn append_exec_rejects_pending_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pd2";
+        let agent = register_agent(runtime, home, "pi", plain_new_exec("exec-pd2")).unwrap();
+        update_agent_status(
+            runtime,
+            home,
+            &agent.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+        update_exec(runtime, home, &agent.id, "exec-pd2", |e| {
+            e.pending_status_decision = true;
+        })
+        .unwrap();
+        let err = append_exec(
+            runtime,
+            home,
+            &agent.id,
+            "pi",
+            plain_new_exec("exec-pd2-next"),
+        )
+        .unwrap_err();
+        assert!(err.contains("裁决"), "{err}");
+    }
+
     /// §89 F-TERM-117（P2 变异）：append_exec 不得覆盖既有 parent——续跑/
     /// 接管追加的 exec 都沿用 agent 级父子关系（KTD8：parent 是 agent 级）。
     #[test]

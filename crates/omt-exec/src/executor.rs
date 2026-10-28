@@ -984,6 +984,74 @@ impl std::fmt::Display for ProcessIdentityError {
     }
 }
 
+/// §91 F-TERM-122：读某进程的 argv（macOS 经 sysctl KERN_PROCARGS2，linux
+/// 读 /proc/<pid>/cmdline）。解析失败/不可读返回 None（调用方按「不是
+/// exec-shim」处理——同用户读自己祖先的 argv 总是可行的，读不到的不会是
+/// 我们的 shim）。
+#[cfg(target_os = "macos")]
+pub fn process_argv(pid: u32) -> Option<Vec<String>> {
+    use std::ffi::c_void;
+    let pid_i = i32::try_from(pid).ok()?;
+    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i];
+    let mut len: libc::size_t = 0;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut::<c_void>(),
+            0,
+        )
+    } != 0
+        || len < 8
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut::<c_void>(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buf.truncate(len);
+    // 布局：argc(u32 NE) + NUL 分隔的 argv（argv[0] 是可执行路径），随后 envp
+    let argc = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if argc == 0 || argc > 1024 {
+        return None;
+    }
+    // KERN_PROCARGS2 的字符串区在 argv 与 envp 之间、argv[0] 前后都有对齐
+    // NUL——按 argc 精确切片会得到空段（实测 `env sleep 30` 切出
+    // ["/usr/bin/env","",""]）。这里收集全部**非空** token：顺序保持，
+    // 调用方只做「含 exec-shim 动词 + 其后第 3 个 token」的判定，空段无影响。
+    let args: Vec<String> = buf[4..]
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .take(argc.saturating_mul(2))
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_argv(pid: u32) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = text
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
 /// §89 F-TERM-109：当前进程的祖先 pid 链（含自身；到 pid 1 或读取失败为
 /// 止，迭代上限防病态环）。master 身份校验用它把「标记」绑定到调用进程——
 /// 只有该 master 的 shim 的后代（harness、注入的 omt mcp 桥）才能凭它派发，
@@ -2234,6 +2302,28 @@ fn held_failed_by_release(resp: &serde_json::Value, exec_id: &str) -> Vec<String
 
 #[cfg(test)]
 mod tests {
+
+    /// §91 F-TERM-122：process_argv 解析器——macOS KERN_PROCARGS2 / linux
+    /// /proc 的 argv 读取（冒充检测依赖它读出 exec-shim 的动词）。
+    #[test]
+    fn process_argv_reads_own_and_child_argv() {
+        // 自己：argv[0] 是当前测试二进制路径
+        let self_argv = process_argv(std::process::id()).expect("read own argv");
+        assert!(!self_argv.is_empty(), "{self_argv:?}");
+        // 子进程：sleep 的 argv 必须含 "sleep"
+        let mut child = std::process::Command::new("/usr/bin/env")
+            .args(["sleep", "30"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn env sleep");
+        let argv = process_argv(child.id()).expect("read child argv");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(argv.iter().any(|a| a == "sleep"), "{argv:?}");
+        // 不存在的 pid → None
+        assert!(process_argv(999_999).is_none());
+    }
+
     use super::*;
     use crate::policy::LaunchOrigin;
     use std::collections::BTreeMap;

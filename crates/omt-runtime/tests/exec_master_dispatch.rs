@@ -640,7 +640,7 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         &ctx,
         // headless 与交互两种模式共用：会话行只在 stdout 有管道时无害；env
         // 快照每次覆盖（两个 exec 各写一次，断言读的是接管那次）
-        r#"echo '{"type":"session","id":"s-tk-1"}'; env > takeover-env.txt; sleep 1; exit 0"#,
+        r#"echo '{"type":"session","id":"s-tk-1"}'; env > takeover-env.txt.tmp && mv takeover-env.txt.tmp takeover-env.txt; sleep 1; exit 0"#,
     );
     let home = served_home_id(&ctx);
     let ticket = create_ticket_chain(&ctx, ctx.home_str());
@@ -717,6 +717,15 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         "接管运行期间续跑必须立刻被拒：{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["details"]["field"], "agentBusy", "{problem}");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("接管"),
+        "忙碌原因说明正在接管：{problem}"
+    );
 
     // 记录与 argv：interactive + takeover；续接参数带归档会话；无无人值守参数
     let agent = wait_agent_settled(&ctx, &home, &agent_id);
@@ -752,8 +761,11 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         std::fs::read_to_string(std::path::Path::new(ctx.home_str()).join("takeover-env.txt"))
             .unwrap_or_default();
     assert!(
-        env_dump.lines().any(|l| l.starts_with("OMT_EXEC_ID=")),
-        "接管 harness 必须带嵌套标记：\n{env_dump}"
+        env_dump
+            .lines()
+            .any(|l| l == format!("OMT_EXEC_ID={}", tk.exec_id)),
+        "接管 harness 必须带**本 exec** 的嵌套标记（OMT_EXEC_ID={}）：\n{env_dump}",
+        tk.exec_id
     );
     assert!(
         !env_dump.contains("OMT_MASTER_EXEC"),
@@ -842,6 +854,83 @@ fn takeover_appends_interactive_exec_and_marks_pending_decision() {
         String::from_utf8_lossy(&out.stderr)
     );
     daemon.kill();
+}
+
+/// §91 F-TERM-122 用：最小 MCP stdio 客户端——驱动真实 `omt --actor
+/// master:<id> mcp` 桥（桥是 master shim 的存活后代，它派发的子 shim 的
+/// 父进程就是桥，谱系链接在派发后仍然成立——CLI 派发路径复现不了：CLI
+/// 进程派发完即退出，子 shim 被 launchd 收养）。
+struct MiniMcp {
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl MiniMcp {
+    fn spawn(ctx: &TestCtx, marker: &str, exec_id: &str) -> MiniMcp {
+        let mut child = std::process::Command::new(omt_path())
+            .arg("--runtime-dir")
+            .arg(ctx.runtime_dir_str())
+            .arg("--actor")
+            .arg(format!("master:{exec_id}"))
+            .arg("mcp")
+            .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+            .env("OMT_MASTER_EXEC", marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn omt mcp");
+        let stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        MiniMcp {
+            child,
+            stdout,
+            next_id: 0,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead as _, Write as _};
+        self.next_id += 1;
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params
+        });
+        let stdin = self.child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, "{body}").expect("write");
+        stdin.flush().expect("flush");
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).expect("read");
+            assert!(n > 0, "mcp stdout closed");
+            let value: serde_json::Value = serde_json::from_str(line.trim()).expect("line json");
+            if value["id"].as_u64() == Some(self.next_id) {
+                return value;
+            }
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        let reply = self.request(
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": args }),
+        );
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        serde_json::from_str(&text).unwrap_or(serde_json::json!({ "raw": text }))
+    }
+}
+
+impl Drop for MiniMcp {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        // 先真关 stdin（EOF）再等退出——serve 循环靠 stdin 关闭退出
+        if let Some(mut stdin) = self.child.stdin.take() {
+            let _ = stdin.flush();
+        }
+        let _ = self.child.wait();
+    }
 }
 
 // ── §89 修复轮的守护用例 ──────────────────────────────────────────────────
@@ -951,20 +1040,33 @@ fn seed_master_exec_no_switch(ctx: &TestCtx, home: &str, exec_id: &str, live: bo
     agent.id
 }
 
-/// §89 F-TERM-111(M13/M4c)：真实交互式 master shim 的注入守护——launch
-/// 全链路（真 shim + PTY + 假 claude），harness 落盘自己的 env 与 argv：
+/// §89 F-TERM-111(M13)：真实交互式 master shim 的注入守护——launch 全
+/// 链路（真 shim + PTY + 假 claude），harness 落盘自己的 env 与 argv：
 /// master 必须带 OMT_MASTER_EXEC=<homeId>/<agentId>/<execId> 且**没有**
-/// OMT_EXEC_ID。（变异：shim 给 master 注 OMT_EXEC_ID / 两处清洗同删时
-/// 在此失败。）
+/// OMT_EXEC_ID。（变异「shim 给 master 注 OMT_EXEC_ID」在此失败。spawn_shim
+/// / 执行器两处清洗的子 agent 侧形态由 mcp_spec 的 env 快照 e2e 守护——
+/// 本测试进程自身不携带任何标记，守不了清洗删除的变异。）
 #[test]
 fn real_master_shim_injects_master_marker_not_nested() {
     let ctx = TestCtx::spawn_named("f111-real-shim-env");
     let runtime = ctx.runtime_dir.clone();
     // 假 claude：把 env 与 argv 落进 cwd（= 工作区根）后退出
     let fake = ctx.dir.path().join("fake-claude");
+    // env/argv 落盘之外，再以继承的 OMT_MASTER_EXEC 对不存在的 exec 调
+    // exec/stop（§91 F-TERM-125(3)：真实 shim 后代应通过 master 闸门——
+    // 结果是 NOT_FOUND 而非 POLICY_DENIED/nestedDispatch）
     std::fs::write(
         &fake,
-        "#!/bin/sh\nenv > master-env.txt\nprintf 'ARG:%s\\n' \"$@\" >> master-env.txt\nexit 0\n",
+        format!(
+            // §91 F-TERM-127(1)：快照先写临时文件再 rename——轮询 is_file()
+            // 后立刻读不会再撞上「文件已建但尚未写完」的空窗
+            "#!/bin/sh\nenv > master-env.txt.tmp && mv master-env.txt.tmp master-env.txt\nprintf 'ARG:%s\\n' \"$@\" >> master-env.txt\n{omt} --runtime-dir {rt} exec stop exec-missing > {out} 2> {err}; echo \"$?\" > {code}\nexit 0\n",
+            omt = omt_path().display(),
+            rt = ctx.runtime_dir_str(),
+            out = ctx.dir.path().join("gate-probe-out.txt").display(),
+            err = ctx.dir.path().join("gate-probe-err.txt").display(),
+            code = ctx.dir.path().join("gate-probe-code.txt").display(),
+        ),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -1028,6 +1130,26 @@ fn real_master_shim_injects_master_marker_not_nested() {
     assert!(
         !dump.contains("OMT_EXEC_ID="),
         "master harness 不得带嵌套标记 OMT_EXEC_ID：\n{dump}"
+    );
+    // §91 F-TERM-125(3)：真实 shim 后代的闸门放行——exit 3 且问题是
+    // NOT_FOUND（exec 不存在的常规语义）；被误伤则是 POLICY_DENIED
+    let gate_code = ctx.dir.path().join("gate-probe-code.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !gate_code.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let code = std::fs::read_to_string(&gate_code).unwrap_or_default();
+    assert!(code.trim() == "3", "gate probe 应以问题退出（3）：{code}");
+    let gate_err =
+        std::fs::read_to_string(ctx.dir.path().join("gate-probe-err.txt")).unwrap_or_default();
+    let problem: serde_json::Value = gate_err
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("gate probe 结构化 problem");
+    assert_eq!(
+        problem["code"], "NOT_FOUND",
+        "真实 shim 后代应通过闸门：{problem}"
     );
     // 等 shim 收口，避免悬挂进程
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1216,5 +1338,111 @@ fn resume_of_takeover_keeps_role_and_respects_pending_decision() {
         .unwrap();
     assert_eq!(exec.role, omt_exec::agents::ExecRole::Takeover);
     assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
+    daemon.kill();
+}
+
+/// §91 F-TERM-122：master 经桥派出的子 agent 不能冒充 master——子 agent 的
+/// shim 是派发方（omt mcp 桥 / 这里的 CLI 派发进程）的子进程，其谱系的
+/// 祖先链里确实有 master 的 shim，但**最近的 exec-shim 祖先**是自己的
+/// 子 shim。校验按最近 exec-shim 祖先判定：假 pi（真子 shim 的 harness）
+/// 内部以 master 标记发起派发必须被按嵌套拒绝（stop 走同一闸门）。
+#[test]
+fn subagent_shim_lineage_cannot_impersonate_master() {
+    let ctx = TestCtx::spawn_named("f122-lineage");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let master = seed_master_exec(&ctx, &home, "exec-imp", true);
+    let marker = format!("{home}/{master}/exec-imp");
+    // 假 pi：作为真子 shim 的 harness，在会话行之后以 master 标记发起
+    // 冒充派发（env -u 清掉自己的嵌套标记——这是评审实测的攻击形态）
+    let fake = ctx.dir.path().join("fake-pi");
+    let body = format!(
+        r#"echo '{{"type":"session","id":"s-imp"}}'
+env -u OMT_EXEC_ID OMT_MASTER_EXEC='{marker}' {omt} --runtime-dir {rt} --home {home} exec start --harness pi --node {ticket} --json > {out} 2> {err}; echo "exit:$?" > {code}.tmp && mv {code}.tmp {code}
+sleep 1
+exit 0"#,
+        omt = omt_path().display(),
+        rt = ctx.runtime_dir_str(),
+        out = ctx.dir.path().join("rogue-out.json").display(),
+        err = ctx.dir.path().join("rogue-err.json").display(),
+        code = ctx.dir.path().join("rogue-code.txt").display(),
+    );
+    std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omt_harness::harness::upsert_config(
+        &ctx.runtime_dir,
+        "pi",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: fake.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+
+    // 经**真实 master 桥**派发该子 agent（桥保持存活——子 shim 的父进程
+    // 就是桥，谱系链接在派发后仍成立；CLI 路径派发进程即退、子 shim 被
+    // launchd 收养，链会断）
+    let mut bridge = MiniMcp::spawn(&ctx, &marker, "exec-imp");
+    let _ = bridge.request(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": { "name": "f122", "version": "0" }
+        }),
+    );
+    let dispatched = bridge.call_tool(
+        "exec__start",
+        serde_json::json!({ "homeId": home, "harness": "pi", "nodeId": ticket }),
+    );
+    assert!(
+        dispatched["execId"].as_str().is_some_and(|v| !v.is_empty()),
+        "桥派发应成功（开关已开）：{dispatched}"
+    );
+    let sub_agent = dispatched["agentId"].as_str().unwrap().to_string();
+    let _ = wait_agent_settled(&ctx, &home, &sub_agent);
+
+    // 冒充结果：退出码 3 + POLICY_DENIED nestedDispatch（身份校验失败）
+    let code_path = ctx.dir.path().join("rogue-code.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !code_path.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let code = std::fs::read_to_string(&code_path).unwrap_or_default();
+    assert!(
+        code.trim() == "exit:3",
+        "冒充派发必须被拒（exit 3）：{code}"
+    );
+    let stderr = std::fs::read_to_string(ctx.dir.path().join("rogue-err.json")).unwrap_or_default();
+    // stderr 可能带生命周期日志行——取最后一个能解析成 JSON 的行
+    let problem: serde_json::Value = stderr
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .expect("结构化 problem");
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "nestedDispatch", "{problem}");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("另一个 exec"),
+        "拒绝信息点名谱系不符：{problem}"
+    );
+    // 冒充失败 → 没有孙辈被派发（agents 列表里只有 master + 子 agent）
+    let (agents, _) = omt_exec::agents::list_agents(&ctx.runtime_dir, &home).unwrap();
+    assert_eq!(
+        agents.len(),
+        2,
+        "冒充不得产生孙辈：{:?}",
+        agents.iter().map(|a| &a.id).collect::<Vec<_>>()
+    );
     daemon.kill();
 }

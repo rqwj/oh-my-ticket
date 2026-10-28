@@ -1012,6 +1012,21 @@ mod tests {
 
     /// KTD4/R26/KTD11：交互 argv——全新启动带预分配会话；恢复带 --resume 且
     /// 不带 --session-id；注入参数追加；系统提示在尾部；无 headless/json。
+    /// §91 F-TERM-123(f)：交互 argv 用 interactive_argv_prefix——opencode 的
+    /// TUI 不带 `run` 子命令（headless 前缀照旧）。
+    #[test]
+    fn interactive_args_use_interactive_prefix_not_run() {
+        let plan = resolve_launch_shape_of("opencode");
+        assert_eq!(plan.argv_prefix, vec!["run".to_string()]);
+        assert!(plan.interactive_argv_prefix.is_empty());
+        let args = compose_interactive_args(&plan, None, Some("s-1"), None, &[], None);
+        assert!(
+            !args.iter().any(|a| a == "run"),
+            "交互 argv 不得带 run 子命令：{args:?}"
+        );
+        assert!(args.contains(&"-s".to_string()) && args.contains(&"s-1".to_string()));
+    }
+
     #[test]
     fn compose_interactive_args_full_and_resume_shapes() {
         let plan = resolve_launch_shape_of("claude");

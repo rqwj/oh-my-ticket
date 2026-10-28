@@ -308,6 +308,27 @@ describe('U5 store: transcript 归并', () => {
     expect(note.body).toMatch(/exit 1/)
   })
 
+  it('§91 F-TERM-124：nodesLoaded 随 node/tree 成功置位、切换 home 复位（删掉 store 任一处置的变异在此失败）', async () => {
+    invokeMock.mockImplementation((cmd: string, args?: { method?: string }) => {
+      if (cmd === 'omt_call' && args?.method === 'node/tree') {
+        return Promise.resolve({ trees: [{ nodeId: 'TICKET-1', type: 'ticket', title: 't', status: 'open', priority: 'normal', children: [] }] })
+      }
+      return Promise.resolve({})
+    })
+    const { result } = await setupStore()
+    const home1 = { homeId: 'h1', kind: 'workspace' as const, path: '/tmp/h1/.omt' }
+    const home2 = { homeId: 'h2', kind: 'workspace' as const, path: '/tmp/h2/.omt' }
+    await act(async () => { await result.current.selectHome(home1) })
+    expect(result.current.state.nodesLoaded).toBe(true)
+    // 切到 h2：先复位 false，node/tree 成功后再回 true
+    let selectH2!: Promise<void>
+    act(() => { selectH2 = result.current.selectHome(home2) })
+    expect(result.current.state.nodesLoaded).toBe(false)
+    await act(async () => { await selectH2 })
+    expect(result.current.state.nodesLoaded).toBe(true)
+    expect(result.current.state.nodes.length).toBeGreaterThan(0)
+  })
+
   it('切换 workspace 后丢弃上一个 home 延迟返回的 agents/bindings 结果', async () => {
     const agentsH1 = deferred<unknown>()
     const agentsH2 = deferred<unknown>()
@@ -1308,6 +1329,24 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     const outer = nests[0]
     expect(outer.querySelectorAll('.agent-row').length).toEqual(2)
     expect(document.querySelectorAll('.agent-row').length).toEqual(2)
+  })
+
+  it('§91 F-TERM-126：跨 home 子 agent 与本地父级 agentId 撞车不崩（visited 守卫）', async () => {
+    const local = makeAgent('a-collide', 'exec-local', { harness: 'claude' })
+    // 跨 home 子 agent 的 id 与本地 agent 相同（拷贝/复制 agent 目录的形态）
+    const cross = makeAgent('a-collide', 'exec-cross', {
+      harness: 'pi',
+      parent: { homeId: 'h_home', agentId: 'a-collide' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [local],
+      crossHomeChildren: [{ homeId: 'h_far', agent: cross }],
+      knownHomeIds: ['h_home'],
+    })
+    // 不抛 RangeError（无限递归），行照常渲染
+    expect(document.querySelectorAll('.agent-row').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
   })
 
   it('§89 F-TERM-112：孙辈递归嵌套（子 agent 的子 agent 也显示）', async () => {

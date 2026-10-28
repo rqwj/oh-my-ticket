@@ -158,11 +158,31 @@ pub fn validate_master_identity(
             identity.exec_id
         ));
     };
-    if !crate::executor::ancestor_pids().contains(&shim_pid) {
+    let ancestors = crate::executor::ancestor_pids();
+    let Some(position) = ancestors.iter().position(|&p| p == shim_pid) else {
         return Err(format!(
             "master 标记与调用进程不符（本进程不是 exec {} 的 shim 的后代）",
             identity.exec_id
         ));
+    };
+    // §91 F-TERM-122：**最近的 exec-shim 祖先**必须是该 master 自己的 shim。
+    // spawn_shim 只 setsid 不 double-fork：master 经 omt mcp 桥派出的子
+    // agent 的 shim 是桥的子进程，其整条谱系的祖先链里同样有 master 的
+    // shim——单查包含关系挡不住子 agent 冒充（还能借 master 开关在
+    // allowFromCli=false 时派发、伪造血缘进入 master 可停范围）。这里逐个
+    // 看调用者与 master shim 之间的祖先：夹着任何一个别的 exec-shim（argv
+    // 含 `exec-shim <home> <agent> <exec>`）即拒绝。
+    for pid in &ancestors[0..position] {
+        let Some(argv) = crate::executor::process_argv(*pid) else {
+            continue;
+        };
+        if let Some(verb_at) = argv.iter().position(|a| a == "exec-shim") {
+            let exec_of_that_shim = argv.get(verb_at + 3).cloned().unwrap_or_default();
+            return Err(format!(
+                "master 标记与调用进程不符（本进程属于另一个 exec（{exec_of_that_shim}）的 shim 谱系，不是 exec {} 的 master）",
+                identity.exec_id
+            ));
+        }
     }
     Ok(identity)
 }
@@ -775,6 +795,80 @@ mod tests {
         assert!(
             validate_master_identity(rt, &format!("h_m/{dead_id}/exec-dead"), None).is_err(),
             "已死的 master 标记必须按嵌套处理"
+        );
+    }
+
+    /// §91 F-TERM-123(e)：pid 复用/起始身份不符——pid 仍在祖先链里但
+    /// shim_alive（start id 比对）必须先拦下（单删 shim_alive 的变异在此
+    /// 失败：祖先检查会因「pid 在链上」放行）。
+    #[test]
+    fn validate_master_identity_checks_start_identity_not_just_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        // shim_pid = 测试进程（一定在祖先链上），但 start id 是伪造值
+        let agent_id = seed_master_exec(
+            rt,
+            "h_sid",
+            "exec-sid",
+            crate::agents::ExecMode::Interactive,
+            crate::agents::ExecRole::Master,
+            std::process::id(),
+        );
+        crate::agents::update_exec(rt, "h_sid", &agent_id, "exec-sid", |e| {
+            e.shim_start_id = Some("macos:0:0-forged".into());
+        })
+        .unwrap();
+        let err = validate_master_identity(
+            rt,
+            &format!("h_sid/{agent_id}/exec-sid"),
+            Some("master:exec-sid"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("不在运行") || err.contains("不符"),
+            "身份不符必须拒绝：{err}"
+        );
+    }
+
+    /// §91 F-TERM-123(d)：master_may_stop 的 parent 比对含 homeId——同
+    /// agentId 字符串出现在别的 home、parent.homeId 不同的一律拒绝。
+    #[test]
+    fn master_may_stop_matches_home_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let master = MasterIdentity {
+            home_id: "h_A".into(),
+            agent_id: "agent-same".into(),
+            exec_id: "exec-m".into(),
+        };
+        // 同 agentId，但 parent 的 homeId 指向别的 home（变异「只比 agentId」
+        // 在此放行）
+        let agent = crate::agents::register_agent(rt, "h_B", "pi", {
+            let mut e = crate::agents::NewExec {
+                exec_id: "exec-b".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            };
+            e.parent = Some(crate::agents::AgentParent {
+                home_id: "h_OTHER".into(),
+                agent_id: "agent-same".into(),
+            });
+            e
+        })
+        .unwrap();
+        let _ = agent;
+        let err = master_may_stop(rt, &master, "exec-b").unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["field"],
+            "masterStopScope",
+            "{err:?}"
         );
     }
 

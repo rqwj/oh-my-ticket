@@ -385,13 +385,12 @@ impl DaemonLink {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Problem> {
         match self.client.call(action, params.clone()) {
-            Err(problem) if problem.code == "IO" => {
+            // §91 F-TERM-125(M7)：传输层失败的**写操作快败**——既不重放
+            //（半途失败的结果不可知），也不借机重连（下一次调用自会重连），
+            // 原始错误立即交还调用方。只读动词才走有界重连 + 重试。
+            Err(problem) if problem.code == "IO" && READ_ONLY_ACTIONS.contains(&action) => {
                 self.reconnect_bounded()?;
-                if READ_ONLY_ACTIONS.contains(&action) {
-                    self.client.call(action, params)
-                } else {
-                    Err(problem)
-                }
+                self.client.call(action, params)
             }
             other => other,
         }
