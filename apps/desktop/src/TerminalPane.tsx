@@ -139,10 +139,11 @@ export function TerminalPane({
       void terminalWrite(execId, generationRef.current, bytes).catch(() => {/* 断开中——丢弃 */})
     })
     // xterm 6 的 attachCustomKeyEventHandler 不返回 disposable——用失效标志
-    // 拦截：旧 effect 的 handler 直接放行（false），不再发送
+    // 拦截：旧 effect 的 handler 直接交还 xterm（true = xterm 照常处理），
+    // 不再自行发送
     let keyHandlerAlive = true
     terminal.attachCustomKeyEventHandler(event => {
-      if (!keyHandlerAlive) return false
+      if (!keyHandlerAlive) return true
       const domEvent = event as KeyboardEvent & { type: 'keydown' | 'keypress' | 'keyup' }
       return handleTerminalKey(harness, {
         type: domEvent.type,

@@ -23,7 +23,9 @@ export type TerminalKey = 'keydown' | 'keypress' | 'keyup'
 
 /**
  * xterm 的 attachCustomKeyEventHandler 回调内核（纯函数以便单测）。
- * 返回 true = 事件已处理（xterm 不再走默认处理）；false = 交还 xterm。
+ * 返回值沿用 xterm 的约定：**true = 交给 xterm 照常处理；false = xterm
+ * 不再处理**（§100 F-TERM-135：此前写反，真机上除可打印字符外的按键——
+ * Enter、方向键、Esc、Ctrl+C——全部被吞，Shift+Enter 还多发一个 `\r`）。
  *
  * `send` 把序列写入 PTY；handler 自身不直接碰 terminal_write——发送失败
  * 的重试语义归调用方（TerminalPane）。
@@ -36,16 +38,11 @@ export function handleTerminalKey(
   const isEnter = event.key === 'Enter'
   // 只认裸的 Shift+Enter——Ctrl/Cmd/Alt 组合（选择、快捷键）原样交还
   const bareShiftEnter = isEnter && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
-  if (!bareShiftEnter) return false
+  if (!bareShiftEnter) return true
   const sequence = shiftEnterSequence(harness)
-  if (sequence === null) return false
-  switch (event.type) {
-    case 'keydown':
-      send(sequence)
-      return true
-    // keypress / keyup：吞掉，不再发送（同一按键链只发一次）
-    case 'keypress':
-    case 'keyup':
-      return true
-  }
+  if (sequence === null) return true
+  // 自行发送并拦下 xterm：keydown 发一次；keypress / keyup 同样拦下（同一
+  // 按键链只发一次，xterm 也不得再补发 `\r`）
+  if (event.type === 'keydown') send(sequence)
+  return false
 }

@@ -516,9 +516,14 @@ describe('TerminalPane', () => {
     await unpauseViaReplayEnd()
     const fake = FakeTerminal.byExec.get('exec-1')!
     const handler = fake.keyHandlers[fake.keyHandlers.length - 1]
+    // §100 F-TERM-135：xterm 约定 false = 不再处理——Shift+Enter 自行发送并
+    // 拦下 xterm（否则多发 \r）；其他键交还 xterm（返回 true）
+    let handled: boolean | undefined
     act(() => {
-      handler({ type: 'keydown', key: 'Enter', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false })
+      handled = handler({ type: 'keydown', key: 'Enter', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false })
     })
+    expect(handled).toBe(false)
+    expect(handler({ type: 'keydown', key: 'ArrowUp', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false })).toBe(true)
     await waitFor(() => expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('\x1b\r')))
   })
 
