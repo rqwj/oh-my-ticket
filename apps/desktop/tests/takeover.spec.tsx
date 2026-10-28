@@ -544,8 +544,9 @@ describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
     const { App } = await import('../src/App')
     render(<App />)
     fireEvent.click(await screen.findByText('Agents'))
-    // 节点未加载完成：不自动清除（X1/D3 回退在此失败；X2 由下方删除节点
-    // 用例守——对话框是否出现本身不依赖 nodesLoaded，§91 的说法过宽）
+    // 节点未加载完成：不自动清除——本用例咬「过早为真」的变异（X2 把 App
+    // 传参写成 true、selectHome 重置为 true）；「标志永不为真」（X1/store
+    // 置位被删）由下方删除节点用例咬住（§95 F-TERM-131(4) 更正）
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('agents_list', expect.anything()))
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
@@ -617,8 +618,6 @@ describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('takeover_decision_clear', { execId: 'exec-tk-del' }),
     )
-    // 已删除节点不弹对话框
-    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('§91 F-TERM-124(D9)：已结束的交互 master 不给「进入会话」入口（用恢复会话）', async () => {

@@ -304,12 +304,12 @@ impl Client {
         {
             let mut writer = &self.stream;
             writeln!(writer, "{line}")
-                .map_err(|err| Problem::new("IO", format!("request write: {err}")))?;
+                .map_err(|err| transport_problem("write", format!("request write: {err}")))?;
         }
         let reader = BufReader::new(
             self.stream
                 .try_clone()
-                .map_err(|err| Problem::new("IO", format!("stream clone: {err}")))?,
+                .map_err(|err| transport_problem("read", format!("stream clone: {err}")))?,
         );
         for line in reader.lines() {
             if self.canceled() {
@@ -322,7 +322,10 @@ impl Client {
                     if self.canceled() {
                         return Err(Problem::new("CANCELED", "canceled"));
                     }
-                    return Err(Problem::new("IO", format!("connection closed: {err}")));
+                    return Err(transport_problem(
+                        "read",
+                        format!("connection closed: {err}"),
+                    ));
                 }
             };
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -347,8 +350,29 @@ impl Client {
         if self.canceled() {
             return Err(Problem::new("CANCELED", "canceled"));
         }
-        Err(Problem::new("IO", "connection closed before response"))
+        Err(transport_problem(
+            "read",
+            "connection closed before response",
+        ))
     }
+}
+
+/// §95 F-TERM-132：传输层 IO 错误的统一构造——`code` 仍是 "IO"（调用方
+/// 现有断言不变），但 details 附 `transport: true` 与 `phase`：
+/// - `phase = "write"`：请求写入阶段就失败（EPIPE 等），**请求没有送达**，
+///   对端不可能执行过——重放安全；
+/// - `phase = "read"`：响应读取阶段失败（连接关闭 / EOF），请求**可能已被
+///   执行**——重放不安全（除非动作幂等）。
+///
+/// daemon 业务层的 IO 错误（omt-storage / known_homes 等）不带这些标记，
+/// 调用方据此区分「断线」与「业务 IO 失败」。
+fn transport_problem(phase: &str, message: impl Into<String>) -> Problem {
+    // 文案保持历史前缀（request write: / stream clone: / connection closed:）——
+    // 桌面 is_read_timeout 与 CLI 的 Canceled 判定按它们匹配；标记只加在 details。
+    Problem::with_details("IO", message, |d| {
+        d.insert("transport".into(), true.into());
+        d.insert("phase".into(), phase.into());
+    })
 }
 
 fn requested_scopes(options: &EnrollOptions) -> serde_json::Value {

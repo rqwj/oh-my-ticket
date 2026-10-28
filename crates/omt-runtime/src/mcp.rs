@@ -354,17 +354,22 @@ struct LocalCall {
     is_notification: bool,
 }
 
-/// KTD12：daemon 调用经此壳进行——传输层失败（Problem code IO）时有界重连
-/// （重读 descriptor + 重新握手，覆盖 daemon 重启 / 升级），随后只重放
-/// 只读动词；写操作返回原始错误，由调用方决定是否重发。
+/// KTD12：daemon 调用经此壳进行。传输层失败（omt_client 标记
+/// `details.transport` 的 IO——daemon 业务层的 IO 不算）按**失败阶段**
+/// 分流（§95 F-TERM-132）：
+/// - 写入阶段失败（请求未送达）：重放安全——立即重连一次，成功即重放；
+/// - 响应阶段失败 + 只读动词：请求可能已执行但读幂等——全退避重连 + 重试；
+/// - 响应阶段失败 + 写动词：请求可能已执行——只立即重连（修好通道供下次
+///   调用），不重放，原始错误交还调用方。
 struct DaemonLink {
     runtime_dir: std::path::PathBuf,
     options: omt_client::EnrollOptions,
     client: omt_client::Client,
 }
 
-/// 重连尝试的退避间隔（总计 ≤ ~3s；成功即返回）。
-const RECONNECT_BACKOFF_MS: &[u64] = &[200, 700, 2000];
+/// 重连尝试的退避间隔（总计 ≤ ~3s；成功即返回）。pub 供集成测试按总和
+/// 推导耗时阈值（§95 F-TERM-131(2)）。
+pub const RECONNECT_BACKOFF_MS: &[u64] = &[200, 700, 2000];
 
 /// 重连后可安全重放的只读动词（与 MCP_TOOLS 的读取子集保持一致；写动词
 /// 一律不自动重放）。
@@ -378,6 +383,16 @@ const READ_ONLY_ACTIONS: &[&str] = &[
     "events/resume",
 ];
 
+/// §95 F-TERM-132(1)：是否为 omt_client 标记的传输层失败且处于指定阶段
+///——daemon 业务层的 IO 错误（不带 transport 标记）不算断线。
+fn is_transport(problem: &Problem, phase: &str) -> bool {
+    problem.code == "IO"
+        && problem
+            .details
+            .as_ref()
+            .is_some_and(|d| d["transport"] == serde_json::json!(true) && d["phase"] == phase)
+}
+
 impl DaemonLink {
     fn call(
         &mut self,
@@ -385,17 +400,26 @@ impl DaemonLink {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Problem> {
         match self.client.call(action, params.clone()) {
-            Err(problem) if problem.code == "IO" => {
+            Err(problem) if is_transport(&problem, "write") => {
+                // §95 F-TERM-132(2)：写入阶段失败（EPIPE 等）——请求没有
+                // 送达，对端不可能执行过，**重放安全**：立即重连（daemon 不
+                // 在时不吃退避），连上就重放；连不上交还原始错误。
+                if self.reconnect_once().is_ok() {
+                    self.client.call(action, params)
+                } else {
+                    Err(problem)
+                }
+            }
+            Err(problem) if is_transport(&problem, "read") => {
                 if READ_ONLY_ACTIONS.contains(&action) {
-                    // 只读动词：全退避重连 + 重试一次（幂等，重放安全）
+                    // 响应阶段失败 + 只读：请求可能已执行，但读幂等——
+                    // 全退避重连 + 重试
                     self.reconnect_bounded()?;
                     self.client.call(action, params)
                 } else {
-                    // §93 F-TERM-128：写操作**不重放**（结果不可知），但要做
-                    // 一次立即重连——否则 daemon 重启后写通道的陈旧 socket
-                    // 一直 EPIPE，直到碰巧来一次读。失败点在 request write
-                    //（请求未送达），重连本身无副作用；本次仍交还原始错误。
-                    // daemon 不在时不吃退避（下一次调用会再试）。
+                    // §93 F-TERM-128：响应阶段失败 + 写——请求可能已执行，
+                    // 不重放；但立即重连一次，daemon 重启后写通道的陈旧
+                    // socket 不会一直 EPIPE。本次仍交还原始错误。
                     let _ = self.reconnect_once();
                     Err(problem)
                 }

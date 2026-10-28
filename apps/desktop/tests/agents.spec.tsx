@@ -1331,6 +1331,49 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     expect(document.querySelectorAll('.agent-row').length).toEqual(2)
   })
 
+  it('§95 F-TERM-131(3)：已结束主 agent 下运行中的子 agent 不留空的「运行中」标签（R30 形态）', async () => {
+    const master = makeAgent('a-r30', 'exec-r30m', {
+      harness: 'claude',
+      status: 'exited',
+      attachment: 'none',
+    })
+    const runningKid = makeAgent('a-r30k', 'exec-r30k', {
+      harness: 'pi',
+      status: 'running',
+      attachment: 'live',
+      parent: { homeId: 'h_home', agentId: 'a-r30' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [master, runningKid],
+      crossHomeChildren: [],
+    })
+    expect(screen.getByText('Agent a-r30k')).toBeTruthy()
+    expect(screen.queryByText('运行中')).toBeNull()
+    expect(screen.getByText('已结束')).toBeTruthy()
+  })
+
+  it('§95 F-TERM-131(3)：嵌套的孤儿子 agent 不留空的「不受控」标签', async () => {
+    const master = makeAgent('a-orp3', 'exec-orp3m', {
+      harness: 'claude',
+      status: 'running',
+      attachment: 'live',
+    })
+    const orphanKid = makeAgent('a-orp3k', 'exec-orp3k', {
+      harness: 'pi',
+      attachment: 'orphan',
+      parent: { homeId: 'h_home', agentId: 'a-orp3' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [master, orphanKid],
+      crossHomeChildren: [],
+    })
+    expect(screen.getByText('Agent a-orp3k')).toBeTruthy()
+    expect(screen.queryByText('不受控（执行进程已丢失）')).toBeNull()
+    expect(screen.getByText('运行中')).toBeTruthy()
+  })
+
   it('§93 F-TERM-130(3)/V2：子 agent 全嵌套时不留空的「已结束」标签', async () => {
     const master = makeAgent('a-v2m', 'exec-v2m', {
       harness: 'claude',

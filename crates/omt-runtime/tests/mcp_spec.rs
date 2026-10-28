@@ -1193,6 +1193,7 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         outcome["execId"].as_str().is_some_and(|v| !v.is_empty()),
         "派发成功返回 execId：{outcome}"
     );
+    let dispatched_exec = outcome["execId"].as_str().unwrap().to_string();
     // KTD6 / §89 F-TERM-108：master 派出的子 agent 不得继承 master 标记。
     // cwd = workspace_root_of(home)（执行器同款推导——测试 home 目录名不是
     // `.omt` 时根就是 home 本身）；OMT_EXEC_ID 是子 agent 自己的嵌套标记，
@@ -1232,6 +1233,34 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         "外部 MCP 客户端仍被 allowFromMcp 拦下：{text}"
     );
     outsider.shutdown();
+    // §95 F-TERM-131(5)：先停派发出的 exec 并等 shim 退出——此后它不会再
+    // discover-or-spawn 拉起新 daemon（此前每次单跑都留下一个 ppid=1、
+    // 无 --home 的孤儿 daemon）
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_omt"))
+        .args([
+            "--runtime-dir",
+            ctx.runtime_dir_str(),
+            "exec",
+            "stop",
+            &dispatched_exec,
+        ])
+        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+        .output();
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let alive = omt_exec::control::find_exec(&ctx.runtime_dir, &dispatched_exec)
+            .ok()
+            .flatten()
+            .is_some_and(|loc| omt_exec::control::shim_alive(&loc.exec));
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "派发的 exec 未在 20s 内停止"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
     mcp.shutdown();
     daemon.kill();
 }
@@ -1262,9 +1291,10 @@ fn daemon_restart_reconnects_on_next_call() {
         &ctx.runtime_dir,
         std::time::Duration::from_secs(20)
     ));
-    // §93 F-TERM-128/M7：断线后的**写**调用——不重放（本次报错）、但做一次
-    // 立即重连；合法 payload（顶层 type+title）下断言三件事：报错且未创建、
-    // daemon 回来后第 2 次写成功、且只创建了一个节点（重放变异会创建多个）
+    // §95 F-TERM-131(1)(2)：重启后**先读**——只读分支的「重连 + 重试」
+    //（R4：改成重连不重试在此失败）在此直接断言，且先于任何写（写重连不
+    // 再代劳）。耗时阈值按退避总和的一半推导（R3 变异 ≥ 总和，未变异 µs 级）。
+    let backoff_total: u64 = omt_runtime::mcp::RECONNECT_BACKOFF_MS.iter().sum();
     let write_started = std::time::Instant::now();
     let write_result = call_tool(
         &mut mcp,
@@ -1274,40 +1304,40 @@ fn daemon_restart_reconnects_on_next_call() {
     let write_elapsed = write_started.elapsed();
     assert_eq!(
         write_result["result"]["isError"], true,
-        "断线期间的写调用必须报错而非重放：{write_result}"
+        "断线期间的写调用必须报错：{write_result}"
     );
     assert!(
-        write_elapsed < std::time::Duration::from_millis(2500),
-        "daemon 不在时写不得吃全量重连退避（{write_elapsed:?}；退避共 ~2.9s）"
+        write_elapsed < std::time::Duration::from_millis(backoff_total / 2),
+        "daemon 不在时写不得吃退避（{write_elapsed:?}；退避总和 {backoff_total}ms 的一半为阈值）"
     );
     let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon 回来");
-    // 第一次写：陈旧 socket 的 EPIPE 原始错误照旧交还（不重放）——同时这次
-    // 失败已把连接换新
+    // 重启后的第一次调用是**读**：重连 + 重试后成功（R4 在此失败）
+    let read_result = call_tool(&mut mcp, "node__list", json!({}));
+    assert_eq!(
+        read_result["result"]["isError"], false,
+        "重启后先读应经重连+重试成功：{read_result}"
+    );
+    // §95 F-TERM-132(2)：陈旧 socket 的写此时是**写入阶段**失败（请求未
+    // 送达）——立即重连后重放是安全的，一次成功（去掉该重放的回归在此
+    // 失败为报错；不重连的回归在此失败为 Broken pipe）
     let write2 = call_tool(
         &mut mcp,
         "node__create",
         json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
     );
-    assert_eq!(write2["result"]["isError"], true, "不重放：{write2}");
-    // 下一次写成功——去掉写路径重连的回归（F-TERM-128）在此失败
-    let write3 = call_tool(
-        &mut mcp,
-        "node__create",
-        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
-    );
     assert_eq!(
-        write3["result"]["isError"], false,
-        "daemon 回来后的下一次写应成功（F-TERM-128）：{write3}"
+        write2["result"]["isError"], false,
+        "重启后未送达的写应立即重放成功：{write2}"
     );
-    // 恰好一个 replay-probe：断线期的写未落库，且成功的那次没有重复创建
+    // 恰好一个 replay-probe：断线期的写未落库，成功的写只落一次
     let list = call_tool(&mut mcp, "node__list", json!({}));
     let serialized = serde_json::to_string(&tool_payload(&list)).unwrap_or_default();
     assert_eq!(
         serialized.matches("replay-probe").count(),
         1,
-        "只应创建一个 replay-probe（断线写未落库、成功写只落一次）：{serialized}"
+        "只应创建一个 replay-probe：{serialized}"
     );
     mcp.shutdown();
 }
