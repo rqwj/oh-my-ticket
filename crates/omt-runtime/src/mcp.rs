@@ -355,12 +355,11 @@ struct LocalCall {
 }
 
 /// KTD12：daemon 调用经此壳进行。传输层失败（omt_client 标记
-/// `details.transport` 的 IO——daemon 业务层的 IO 不算）按**失败阶段**
-/// 分流（§95 F-TERM-132）：
-/// - 写入阶段失败（请求未送达）：重放安全——立即重连一次，成功即重放；
-/// - 响应阶段失败 + 只读动词：请求可能已执行但读幂等——全退避重连 + 重试；
-/// - 响应阶段失败 + 写动词：请求可能已执行——只立即重连（修好通道供下次
-///   调用），不重放，原始错误交还调用方。
+/// `details.transport` 的 IO——daemon 业务层的 IO 不算）的处置见
+/// [`TransportRoute`]（§97 F-TERM-133 决策：只读动词**不论失败阶段**都走
+/// 全退避重连 + 重试——读幂等，且要等出 daemon 的重启窗口；写动词按阶段
+/// 分流——写入阶段失败（请求未送达）立即重连一次并重放，响应阶段失败
+/// 只立即重连修通道、不重放，原始错误交还调用方）。
 struct DaemonLink {
     runtime_dir: std::path::PathBuf,
     options: omt_client::EnrollOptions,
@@ -383,14 +382,40 @@ const READ_ONLY_ACTIONS: &[&str] = &[
     "events/resume",
 ];
 
-/// §95 F-TERM-132(1)：是否为 omt_client 标记的传输层失败且处于指定阶段
-///——daemon 业务层的 IO 错误（不带 transport 标记）不算断线。
-fn is_transport(problem: &Problem, phase: &str) -> bool {
-    problem.code == "IO"
-        && problem
-            .details
-            .as_ref()
-            .is_some_and(|d| d["transport"] == serde_json::json!(true) && d["phase"] == phase)
+/// §97 F-TERM-133：传输层失败后的处置路由（纯函数——决策表由单测锁定，
+/// e2e 只守行为）。只读动词幂等：不论失败阶段都全退避重连后重试（等出
+/// daemon 重启窗口）；写动词按失败阶段分流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportRoute {
+    /// 全退避重连后重试一次（只读动词——写入或响应阶段失败都适用）
+    BoundedRetry,
+    /// 立即重连一次（daemon 不在时不吃退避），连上**即重放**——写入阶段
+    /// 失败意味着请求未送达，对端不可能执行过，重放安全
+    ImmediateReplay,
+    /// 立即重连一次修好通道，**不重放**（响应阶段失败 = 请求可能已执行），
+    /// 原始错误交还调用方
+    ReconnectOnly,
+    /// 非传输层失败（含 daemon 业务层 IO——不带 transport 标记）——原样交还
+    PassThrough,
+}
+
+fn route_transport(problem: &Problem, action: &str) -> TransportRoute {
+    if problem.code != "IO" {
+        return TransportRoute::PassThrough;
+    }
+    let Some(details) = problem.details.as_ref() else {
+        return TransportRoute::PassThrough;
+    };
+    if details["transport"] != serde_json::json!(true) {
+        return TransportRoute::PassThrough;
+    }
+    let read_only = READ_ONLY_ACTIONS.contains(&action);
+    match (details["phase"].as_str(), read_only) {
+        (Some("write"), true) | (Some("read"), true) => TransportRoute::BoundedRetry,
+        (Some("write"), false) => TransportRoute::ImmediateReplay,
+        (Some("read"), false) => TransportRoute::ReconnectOnly,
+        _ => TransportRoute::PassThrough,
+    }
 }
 
 impl DaemonLink {
@@ -400,30 +425,24 @@ impl DaemonLink {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Problem> {
         match self.client.call(action, params.clone()) {
-            Err(problem) if is_transport(&problem, "write") => {
-                // §95 F-TERM-132(2)：写入阶段失败（EPIPE 等）——请求没有
-                // 送达，对端不可能执行过，**重放安全**：立即重连（daemon 不
-                // 在时不吃退避），连上就重放；连不上交还原始错误。
-                if self.reconnect_once().is_ok() {
-                    self.client.call(action, params)
-                } else {
-                    Err(problem)
-                }
-            }
-            Err(problem) if is_transport(&problem, "read") => {
-                if READ_ONLY_ACTIONS.contains(&action) {
-                    // 响应阶段失败 + 只读：请求可能已执行，但读幂等——
-                    // 全退避重连 + 重试
+            Err(problem) => match route_transport(&problem, action) {
+                TransportRoute::BoundedRetry => {
                     self.reconnect_bounded()?;
                     self.client.call(action, params)
-                } else {
-                    // §93 F-TERM-128：响应阶段失败 + 写——请求可能已执行，
-                    // 不重放；但立即重连一次，daemon 重启后写通道的陈旧
-                    // socket 不会一直 EPIPE。本次仍交还原始错误。
+                }
+                TransportRoute::ImmediateReplay => {
+                    if self.reconnect_once().is_ok() {
+                        self.client.call(action, params)
+                    } else {
+                        Err(problem)
+                    }
+                }
+                TransportRoute::ReconnectOnly => {
                     let _ = self.reconnect_once();
                     Err(problem)
                 }
-            }
+                TransportRoute::PassThrough => Err(problem),
+            },
             other => other,
         }
     }
@@ -752,6 +771,53 @@ fn identity_downgraded(requested: &str, granted: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// §97 F-TERM-133：路由决策表——阶段 × 只读/写 全组合 + 非传输失败。
+    ///（e2e 守行为；「阶段标反」「业务 IO 算断线」这类分类变异在此失败。）
+    #[test]
+    fn transport_route_table() {
+        let problem = |phase: Option<&str>| {
+            let mut p = Problem::new("IO", "probe");
+            p.details = Some(serde_json::json!({
+                "transport": true,
+                "phase": phase,
+            }));
+            p
+        };
+        use TransportRoute::*;
+        // 只读动词：任一阶段都全退避重试（幂等，且等出重启窗口）
+        assert_eq!(
+            route_transport(&problem(Some("write")), "node/list"),
+            BoundedRetry
+        );
+        assert_eq!(
+            route_transport(&problem(Some("read")), "node/list"),
+            BoundedRetry
+        );
+        // 写动词：写入阶段（请求未送达）立即重连后重放；响应阶段只修通道
+        assert_eq!(
+            route_transport(&problem(Some("write")), "node/create"),
+            ImmediateReplay
+        );
+        assert_eq!(
+            route_transport(&problem(Some("read")), "node/create"),
+            ReconnectOnly
+        );
+        // 非传输失败：daemon 业务层 IO（无标记）、其他 code、未知 phase
+        let mut business = Problem::new("IO", "backup failed");
+        business.details = Some(serde_json::json!({}));
+        assert_eq!(route_transport(&business, "node/list"), PassThrough);
+        assert_eq!(
+            route_transport(&Problem::new("NOT_FOUND", "x"), "node/list"),
+            PassThrough
+        );
+        assert_eq!(
+            route_transport(&problem(Some("garbage")), "node/list"),
+            PassThrough
+        );
+        assert_eq!(route_transport(&problem(None), "node/list"), PassThrough);
+    }
+
     use super::*;
 
     fn globals(actor: Option<&str>) -> GlobalArgs {

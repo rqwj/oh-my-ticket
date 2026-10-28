@@ -963,6 +963,43 @@ fn mcp_ping_stays_responsive_while_a_local_tool_call_blocks() {
 
 // ── U11 / KTD6·KTD7·KTD12：终端主 agent 的独立派发身份 ───────────────────
 
+/// §97 F-TERM-133：把派发出的 exec 在测试结束时停掉并等 shim 收口——
+/// drop 守卫保证断言 panic 时也执行（否则 shim 会在测试杀 daemon 后
+/// discover-or-spawn 拉起无 --home 的孤儿 daemon）。
+struct StopExecOnDrop {
+    runtime_dir: std::path::PathBuf,
+    exec_id: String,
+}
+
+impl Drop for StopExecOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_omt"))
+            .args([
+                "--runtime-dir",
+                self.runtime_dir.to_str().unwrap_or_default(),
+                "exec",
+                "stop",
+                &self.exec_id,
+            ])
+            .env("OMT_RUNTIME_DIR", &self.runtime_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            let alive = omt_exec::control::find_exec(&self.runtime_dir, &self.exec_id)
+                .ok()
+                .flatten()
+                .is_some_and(|loc| omt_exec::control::shim_alive(&loc.exec));
+            if !alive {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        eprintln!("StopExecOnDrop: exec {} 未在 20s 内停止", self.exec_id);
+    }
+}
+
 /// KTD6：坐实一个 master exec 记录（interactive + master 角色），shim 身份
 /// 指向本测试进程（存活、起始身份可查）。`shim_pid` 传 `None` 时写一个不可
 /// 能存活的 pid——伪造 / 已死形态。返回 agentId。
@@ -1194,6 +1231,11 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         "派发成功返回 execId：{outcome}"
     );
     let dispatched_exec = outcome["execId"].as_str().unwrap().to_string();
+    // §97 F-TERM-133：drop 守卫——任何路径（含断言 panic）都会停掉它
+    let _stop_dispatched_on_drop = StopExecOnDrop {
+        runtime_dir: ctx.runtime_dir.clone(),
+        exec_id: dispatched_exec.clone(),
+    };
     // KTD6 / §89 F-TERM-108：master 派出的子 agent 不得继承 master 标记。
     // cwd = workspace_root_of(home)（执行器同款推导——测试 home 目录名不是
     // `.omt` 时根就是 home 本身）；OMT_EXEC_ID 是子 agent 自己的嵌套标记，
@@ -1233,36 +1275,76 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         "外部 MCP 客户端仍被 allowFromMcp 拦下：{text}"
     );
     outsider.shutdown();
-    // §95 F-TERM-131(5)：先停派发出的 exec 并等 shim 退出——此后它不会再
-    // discover-or-spawn 拉起新 daemon（此前每次单跑都留下一个 ppid=1、
-    // 无 --home 的孤儿 daemon）
-    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_omt"))
-        .args([
-            "--runtime-dir",
-            ctx.runtime_dir_str(),
-            "exec",
-            "stop",
-            &dispatched_exec,
-        ])
-        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
-        .output();
-    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let alive = omt_exec::control::find_exec(&ctx.runtime_dir, &dispatched_exec)
-            .ok()
-            .flatten()
-            .is_some_and(|loc| omt_exec::control::shim_alive(&loc.exec));
-        if !alive {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < stop_deadline,
-            "派发的 exec 未在 20s 内停止"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
+    // §97 F-TERM-133：正常路径在杀 daemon **之前**停等 shim——shim 的收尾
+    //（租约释放）会对死 daemon 做 discover-or-spawn 拉起无 --home 的孤儿
+    //（先杀 daemon 再等 shim 的时序留了 ~1-2s 的窗口）。守卫只兜断言
+    // panic 的早退（那时 daemon 还活着，finalize 不触发拉起）。
+    drop(_stop_dispatched_on_drop);
     mcp.shutdown();
     daemon.kill();
+}
+
+/// §97 F-TERM-133：只读分支的「全退避重连 + **重试**」行为守卫——用
+/// OMT_DELAY_BEFORE_METHOD 让 daemon 收到 node/list 后先睡：请求已送达、
+/// 响应未回时杀掉 daemon，制造**响应阶段**失败（陈旧 socket 重启场景只会
+/// 打到写入阶段分支，测不到这里）。重连的退避等出新 daemon，重试成功；
+/// 「重连但不重试」（R4）的变异在此返回错误。
+#[test]
+fn read_failure_waits_out_restart_window_and_retries() {
+    let ctx = TestCtx::spawn_named("mcp-read-phase-retry");
+    let mut daemon = common::DaemonProcess::spawn_with_env(
+        &ctx,
+        &["--home", ctx.home_str()],
+        &[("OMT_DELAY_BEFORE_METHOD", "node/list:8000".to_string())],
+    );
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    let mut mcp = McpProcess::spawn(&ctx);
+    initialize(&mut mcp);
+    // 发出 node/list（手工 id，不等应答）——daemon 已收到、睡在延迟钩子上
+    mcp.send_raw(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "tools/call",
+            "params": { "name": "node__list", "arguments": {} }
+        })
+        .to_string(),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    // 杀 daemon（请求已送达、响应未回 → 客户端读到 EOF = 响应阶段失败），
+    // 随后起一个无延迟的新 daemon——退避重连应等出它并重试
+    daemon.kill();
+    assert!(common::wait_descriptor_gone(
+        &ctx.runtime_dir,
+        std::time::Duration::from_secs(20)
+    ));
+    let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon 回来");
+    // 读行直到 id 9001 的应答（重连 + 重试后到达）；R4 变异会把原始 IO
+    // 错误写回（isError=true）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut reply = None;
+    while std::time::Instant::now() < deadline {
+        let mut line = String::new();
+        use std::io::BufRead as _;
+        let n = mcp.stdout.read_line(&mut line).expect("read line");
+        assert!(n > 0, "mcp stdout closed");
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if value["id"].as_u64() == Some(9001) {
+                reply = Some(value);
+                break;
+            }
+            mcp.skipped.push(line.trim().to_string());
+        }
+    }
+    let reply = reply.expect("20s 内应收到 id 9001 的应答（重连+重试）");
+    assert_eq!(
+        reply["result"]["isError"], false,
+        "响应阶段失败的只读调用应经全退避重连后重试成功：{reply}"
+    );
+    mcp.shutdown();
 }
 
 /// KTD12：daemon 重启掐断 socket 后，主 agent 桥的下一次调用自动重连
@@ -1291,9 +1373,10 @@ fn daemon_restart_reconnects_on_next_call() {
         &ctx.runtime_dir,
         std::time::Duration::from_secs(20)
     ));
-    // §95 F-TERM-131(1)(2)：重启后**先读**——只读分支的「重连 + 重试」
-    //（R4：改成重连不重试在此失败）在此直接断言，且先于任何写（写重连不
-    // 再代劳）。耗时阈值按退避总和的一半推导（R3 变异 ≥ 总和，未变异 µs 级）。
+    // §97 F-TERM-133：重启后的**首个调用是写**——陈旧 socket 的写入阶段
+    // 失败（请求未送达）经「立即重连 + 重放」应一次成功并恰好创建一个节点
+    //（「只重放只读动词」「不重连」的变异在此失败）。只读分支的行为由
+    // read_failure_waits_out_restart_window_and_retries 单独守。
     let backoff_total: u64 = omt_runtime::mcp::RECONNECT_BACKOFF_MS.iter().sum();
     let write_started = std::time::Instant::now();
     let write_result = call_tool(
@@ -1308,20 +1391,12 @@ fn daemon_restart_reconnects_on_next_call() {
     );
     assert!(
         write_elapsed < std::time::Duration::from_millis(backoff_total / 2),
-        "daemon 不在时写不得吃退避（{write_elapsed:?}；退避总和 {backoff_total}ms 的一半为阈值）"
+        "daemon 不在时写不得吃退避（{write_elapsed:?}；阈值 = 退避总和 {backoff_total}ms 的一半）"
     );
     let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon 回来");
-    // 重启后的第一次调用是**读**：重连 + 重试后成功（R4 在此失败）
-    let read_result = call_tool(&mut mcp, "node__list", json!({}));
-    assert_eq!(
-        read_result["result"]["isError"], false,
-        "重启后先读应经重连+重试成功：{read_result}"
-    );
-    // §95 F-TERM-132(2)：陈旧 socket 的写此时是**写入阶段**失败（请求未
-    // 送达）——立即重连后重放是安全的，一次成功（去掉该重放的回归在此
-    // 失败为报错；不重连的回归在此失败为 Broken pipe）
+    // 重启后第一个调用就是写：立即重连 + 重放，一次成功
     let write2 = call_tool(
         &mut mcp,
         "node__create",
@@ -1329,10 +1404,12 @@ fn daemon_restart_reconnects_on_next_call() {
     );
     assert_eq!(
         write2["result"]["isError"], false,
-        "重启后未送达的写应立即重放成功：{write2}"
+        "重启后未送达的写应立即重连并重放、一次成功：{write2}"
     );
-    // 恰好一个 replay-probe：断线期的写未落库，成功的写只落一次
+    // 后续读写照常（通道已修复）
     let list = call_tool(&mut mcp, "node__list", json!({}));
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    // 恰好一个 replay-probe：断线期的写未落库，成功的写只落一次
     let serialized = serde_json::to_string(&tool_payload(&list)).unwrap_or_default();
     assert_eq!(
         serialized.matches("replay-probe").count(),

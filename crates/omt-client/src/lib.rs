@@ -364,6 +364,10 @@ impl Client {
 /// - `phase = "read"`：响应读取阶段失败（连接关闭 / EOF），请求**可能已被
 ///   执行**——重放不安全（除非动作幂等）。
 ///
+/// 注意：设了写超时的客户端上「写入阶段失败」不完全等于「未送达」（写
+/// 超时时请求可能已部分送达）——§97 F-TERM-133 记录在案；当前使用方
+/// （mcp 桥的裸 socket）不设写超时，无实际后果。
+///
 /// daemon 业务层的 IO 错误（omt-storage / known_homes 等）不带这些标记，
 /// 调用方据此区分「断线」与「业务 IO 失败」。
 fn transport_problem(phase: &str, message: impl Into<String>) -> Problem {
