@@ -878,13 +878,25 @@ mod tests {
     fn validate_master_identity_binds_to_caller_ancestry() {
         let tmp = tempfile::tempdir().unwrap();
         let rt = tmp.path();
-        // 一个真实存活、但与测试进程无血缘的子进程
-        let mut stranger = std::process::Command::new("/usr/bin/yes")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn stranger");
-        let stranger_pid = stranger.id();
+        // 一个真实存活、但与测试进程无血缘的子进程（sleep——yes 会在断言
+        // panic 时被 launchd 收养并吃满核，§93 F-TERM-130(5)）；kill-on-drop
+        // 守卫保证任何路径都不泄漏
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let stranger = Reaped(
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn stranger"),
+        );
+        let stranger_pid = stranger.0.id();
         let agent_id = seed_master_exec(
             rt,
             "h_anc",
@@ -918,8 +930,7 @@ mod tests {
             Some("master:exec-self")
         )
         .is_ok());
-        let _ = stranger.kill();
-        let _ = stranger.wait();
+        drop(stranger);
     }
 
     /// KTD7：master 派发的授权开关——terminalMasterDispatch 关闭时拒绝并指

@@ -385,12 +385,20 @@ impl DaemonLink {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Problem> {
         match self.client.call(action, params.clone()) {
-            // §91 F-TERM-125(M7)：传输层失败的**写操作快败**——既不重放
-            //（半途失败的结果不可知），也不借机重连（下一次调用自会重连），
-            // 原始错误立即交还调用方。只读动词才走有界重连 + 重试。
-            Err(problem) if problem.code == "IO" && READ_ONLY_ACTIONS.contains(&action) => {
-                self.reconnect_bounded()?;
-                self.client.call(action, params)
+            Err(problem) if problem.code == "IO" => {
+                if READ_ONLY_ACTIONS.contains(&action) {
+                    // 只读动词：全退避重连 + 重试一次（幂等，重放安全）
+                    self.reconnect_bounded()?;
+                    self.client.call(action, params)
+                } else {
+                    // §93 F-TERM-128：写操作**不重放**（结果不可知），但要做
+                    // 一次立即重连——否则 daemon 重启后写通道的陈旧 socket
+                    // 一直 EPIPE，直到碰巧来一次读。失败点在 request write
+                    //（请求未送达），重连本身无副作用；本次仍交还原始错误。
+                    // daemon 不在时不吃退避（下一次调用会再试）。
+                    let _ = self.reconnect_once();
+                    Err(problem)
+                }
             }
             other => other,
         }
@@ -401,23 +409,8 @@ impl DaemonLink {
     fn reconnect_bounded(&mut self) -> Result<(), Problem> {
         for backoff in RECONNECT_BACKOFF_MS {
             std::thread::sleep(std::time::Duration::from_millis(*backoff));
-            let candidate = omt_client::read_descriptor(&self.runtime_dir).filter(|d| {
-                crate::descriptor::pid_live(d.pid) && omt_client::endpoint_live(&d.endpoint)
-            });
-            let Some(descriptor) = candidate else {
-                continue;
-            };
-            match omt_client::Client::connect_and_enroll_with_operations(
-                &descriptor,
-                &self.options,
-                &["node", "run", "events"],
-            ) {
-                Ok(enrollment) => {
-                    self.client = enrollment.client;
-                    log_line("daemon 连接已重连（KTD12）");
-                    return Ok(());
-                }
-                Err(_) => continue,
+            if self.reconnect_once().is_ok() {
+                return Ok(());
             }
         }
         Err(Problem::new(
@@ -427,6 +420,28 @@ impl DaemonLink {
                 RECONNECT_BACKOFF_MS.len()
             ),
         ))
+    }
+
+    /// 单次立即重连（不睡）：descriptor 存活 + enroll 成功即替换客户端。
+    fn reconnect_once(&mut self) -> Result<(), Problem> {
+        let candidate = omt_client::read_descriptor(&self.runtime_dir).filter(|d| {
+            crate::descriptor::pid_live(d.pid) && omt_client::endpoint_live(&d.endpoint)
+        });
+        let Some(descriptor) = candidate else {
+            return Err(Problem::new("IO", "daemon descriptor 不可用"));
+        };
+        match omt_client::Client::connect_and_enroll_with_operations(
+            &descriptor,
+            &self.options,
+            &["node", "run", "events"],
+        ) {
+            Ok(enrollment) => {
+                self.client = enrollment.client;
+                log_line("daemon 连接已重连（KTD12）");
+                Ok(())
+            }
+            Err(err) => Err(Problem::new("IO", format!("重连失败: {err}"))),
+        }
     }
 }
 

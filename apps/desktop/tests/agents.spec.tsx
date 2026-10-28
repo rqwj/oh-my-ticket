@@ -1331,6 +1331,28 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     expect(document.querySelectorAll('.agent-row').length).toEqual(2)
   })
 
+  it('§93 F-TERM-130(3)/V2：子 agent 全嵌套时不留空的「已结束」标签', async () => {
+    const master = makeAgent('a-v2m', 'exec-v2m', {
+      harness: 'claude',
+      status: 'running',
+      attachment: 'live',
+    })
+    const finishedKid = makeAgent('a-v2k', 'exec-v2k', {
+      harness: 'pi',
+      status: 'exited',
+      parent: { homeId: 'h_home', agentId: 'a-v2m' },
+    })
+    await renderPanel({
+      homeId: 'h_home',
+      agents: [master, finishedKid],
+      crossHomeChildren: [],
+    })
+    // 嵌套行存在；「已结束」分组为空——标签不得渲染（回退到 groups.X.length
+    // 的变异在此失败）
+    expect(screen.getByText('Agent a-v2k')).toBeTruthy()
+    expect(screen.queryByText('已结束')).toBeNull()
+  })
+
   it('§91 F-TERM-126：跨 home 子 agent 与本地父级 agentId 撞车不崩（visited 守卫）', async () => {
     const local = makeAgent('a-collide', 'exec-local', { harness: 'claude' })
     // 跨 home 子 agent 的 id 与本地 agent 相同（拷贝/复制 agent 目录的形态）

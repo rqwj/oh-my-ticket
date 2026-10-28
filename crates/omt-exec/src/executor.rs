@@ -2310,15 +2310,24 @@ mod tests {
         // 自己：argv[0] 是当前测试二进制路径
         let self_argv = process_argv(std::process::id()).expect("read own argv");
         assert!(!self_argv.is_empty(), "{self_argv:?}");
-        // 子进程：sleep 的 argv 必须含 "sleep"
-        let mut child = std::process::Command::new("/usr/bin/env")
-            .args(["sleep", "30"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn env sleep");
-        let argv = process_argv(child.id()).expect("read child argv");
-        let _ = child.kill();
-        let _ = child.wait();
+        // 子进程：sleep 的 argv 必须含 "sleep"——kill-on-drop 守卫保证断言
+        // panic 时（变异运行）不泄漏进程（§93 F-TERM-130(5)）
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = Reaped(
+            std::process::Command::new("/usr/bin/env")
+                .args(["sleep", "30"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn env sleep"),
+        );
+        let argv = process_argv(child.0.id()).expect("read child argv");
+        drop(child);
         assert!(argv.iter().any(|a| a == "sleep"), "{argv:?}");
         // 不存在的 pid → None
         assert!(process_argv(999_999).is_none());

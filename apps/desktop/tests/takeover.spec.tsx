@@ -544,7 +544,8 @@ describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
     const { App } = await import('../src/App')
     render(<App />)
     fireEvent.click(await screen.findByText('Agents'))
-    // 节点未加载完成：不弹对话框，也不自动清除（X1/X2/D3 回退在此失败）
+    // 节点未加载完成：不自动清除（X1/D3 回退在此失败；X2 由下方删除节点
+    // 用例守——对话框是否出现本身不依赖 nodesLoaded，§91 的说法过宽）
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('agents_list', expect.anything()))
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(invokeMock).not.toHaveBeenCalledWith('takeover_decision_clear', expect.anything())
@@ -574,6 +575,50 @@ describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('takeover_decision_clear', { execId: 'exec-tk-app' }),
     )
+  })
+
+  it('§93 F-TERM-130(2)/X2：节点已删除且树已加载 → 自动清除（App 传参回退在此失败）', async () => {
+    invokeMock.mockReset()
+    window.localStorage.clear()
+    // 最后一个 headless exec 指向的节点不在树上（已删除）
+    const pendingDeleted: AgentRecord = makeAgent('a-del', 'exec-tk-del', {
+      status: 'exited',
+      lastSessionId: 's-del',
+      execs: [
+        makeExec('exec-h-del', { nodeId: 'TICKET-GONE' }),
+        makeExec('exec-tk-del', {
+          nodeId: null,
+          mode: 'interactive',
+          role: 'takeover',
+          pendingStatusDecision: true,
+        }),
+      ],
+    })
+    invokeMock.mockImplementation((cmd: string, args?: { method?: string }) => {
+      if (cmd === 'daemon_homes') {
+        return Promise.resolve({ homes: [{ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' }] })
+      }
+      if (cmd === 'omt_call' && args?.method === 'home/list-known') {
+        return Promise.resolve({ homes: [] })
+      }
+      if (cmd === 'omt_call' && args?.method === 'node/tree') {
+        // 树已加载完成（不含 TICKET-GONE）——此时才允许「已删除」判定
+        return Promise.resolve({ trees: [{ nodeId: 'EPIC-9', type: 'epic', title: '别的', status: 'open', priority: 'normal' }] })
+      }
+      if (cmd === 'agents_list') {
+        return Promise.resolve({ agents: [pendingDeleted], agentSeq: 1, parseFailed: false, crossHomeChildren: [] })
+      }
+      if (cmd === 'bindings_get') return Promise.resolve({ bindings: {}, parseFailed: false })
+      return Promise.resolve({})
+    })
+    const { App } = await import('../src/App')
+    render(<App />)
+    fireEvent.click(await screen.findByText('Agents'))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('takeover_decision_clear', { execId: 'exec-tk-del' }),
+    )
+    // 已删除节点不弹对话框
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('§91 F-TERM-124(D9)：已结束的交互 master 不给「进入会话」入口（用恢复会话）', async () => {

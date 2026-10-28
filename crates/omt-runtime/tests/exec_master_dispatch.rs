@@ -623,7 +623,8 @@ fn takeover_guards_reject_busy_and_sessionless_agents() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("裁决"), "{err}");
+    // §89 T2：takeover_agent 预检的独有文案（append_exec 锁内拒绝的措辞不同）
+    assert!(err.contains("才能再次进入会话"), "{err}");
 }
 
 /// U13/R22/R23：接管全链路——headless 子 agent 归档会话后 takeover_agent
@@ -1307,7 +1308,10 @@ fn resume_of_takeover_keeps_role_and_respects_pending_decision() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("裁决"), "{err}");
+    // §93 F-TERM-130(4)：resume_terminal 预检的独有文案——append_exec 锁内
+    // 拒绝的错误也含「裁决」但路径不同（删掉预检的变异会先走进 start/
+    // 停旧 exec 的流程再被锁内拒绝）
+    assert!(err.contains("后再恢复"), "{err}");
 
     // 裁决清除后：恢复成功，但新 exec 仍是 takeover——不是 master
     omt_exec::agents::clear_pending_status_decision(

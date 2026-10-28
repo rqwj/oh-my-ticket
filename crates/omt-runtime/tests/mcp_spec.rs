@@ -1262,14 +1262,14 @@ fn daemon_restart_reconnects_on_next_call() {
         &ctx.runtime_dir,
         std::time::Duration::from_secs(20)
     ));
-    // §91 F-TERM-125(M7)：断线后的**写**调用快败——不重放、也不借机重连
-    //（变异「写也重放/写也重连」会先走 ~2.9s 的退避再谈成败；这里同时
-    // 断言报错、真实 homeId、以及耗时远小于重连退避总和）
+    // §93 F-TERM-128/M7：断线后的**写**调用——不重放（本次报错）、但做一次
+    // 立即重连；合法 payload（顶层 type+title）下断言三件事：报错且未创建、
+    // daemon 回来后第 2 次写成功、且只创建了一个节点（重放变异会创建多个）
     let write_started = std::time::Instant::now();
     let write_result = call_tool(
         &mut mcp,
         "node__create",
-        json!({"homeId": home_id, "changes": {"type": "ticket", "title": "replay-probe"}}),
+        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
     );
     let write_elapsed = write_started.elapsed();
     assert_eq!(
@@ -1278,24 +1278,36 @@ fn daemon_restart_reconnects_on_next_call() {
     );
     assert!(
         write_elapsed < std::time::Duration::from_millis(2500),
-        "写快败不得等重连退避（{write_elapsed:?}；重连退避共 ~2.9s）"
+        "daemon 不在时写不得吃全量重连退避（{write_elapsed:?}；退避共 ~2.9s）"
     );
     let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon 回来");
-    // 下一次（读）调用自动重连并成功——不需要重启 mcp
-    let result = call_tool(&mut mcp, "node__list", json!({}));
-    assert_eq!(
-        result["result"]["isError"], false,
-        "daemon 重启后的下一次调用应经重连成功：{result}"
+    // 第一次写：陈旧 socket 的 EPIPE 原始错误照旧交还（不重放）——同时这次
+    // 失败已把连接换新
+    let write2 = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
     );
-    // 快败的写没有落库：daemon 回来后重放一次写，确认此前未创建过节点
+    assert_eq!(write2["result"]["isError"], true, "不重放：{write2}");
+    // 下一次写成功——去掉写路径重连的回归（F-TERM-128）在此失败
+    let write3 = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
+    );
+    assert_eq!(
+        write3["result"]["isError"], false,
+        "daemon 回来后的下一次写应成功（F-TERM-128）：{write3}"
+    );
+    // 恰好一个 replay-probe：断线期的写未落库，且成功的那次没有重复创建
     let list = call_tool(&mut mcp, "node__list", json!({}));
-    let payload = tool_payload(&list);
-    let serialized = serde_json::to_string(&payload).unwrap_or_default();
-    assert!(
-        !serialized.contains("replay-probe"),
-        "断线期间的写不得已生效：{serialized}"
+    let serialized = serde_json::to_string(&tool_payload(&list)).unwrap_or_default();
+    assert_eq!(
+        serialized.matches("replay-probe").count(),
+        1,
+        "只应创建一个 replay-probe（断线写未落库、成功写只落一次）：{serialized}"
     );
     mcp.shutdown();
 }
