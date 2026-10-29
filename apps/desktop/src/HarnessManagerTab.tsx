@@ -245,19 +245,8 @@ export function HarnessManagerTab({ homes }: Props) {
               <h4>{entry.label}</h4>
               <span className={`hm-state-badge ${entry.state}`}>{STATE_TEXT[entry.state]}</span>
               {!entry.installed && <span className="hm-muted-chip">未安装</span>}
-            </div>
-            {/* 禁用语义呈现：仅挡新派发，存活 Agent 不受影响（U7） */}
-            {!entry.enabled && liveCount > 0 && (
-              <div className="info-banner" role="status">
-                {liveCount} 个运行中 Agent，仅阻止新派发；终止请前往 Agents 面板
-              </div>
-            )}
-            {saveError && <div className="error-banner" role="alert">{saveError}</div>}
-            {savedNote && <p className="info-banner">{savedNote}</p>}
-
-            <div className="hm-field">
-              <span className="hm-label">启用</span>
               <div className="hm-switch-row">
+                <span className="hm-switch-text">{draft.enabled ? '已启用' : '未启用'}</span>
                 <button
                   type="button"
                   role="switch"
@@ -269,38 +258,48 @@ export function HarnessManagerTab({ homes }: Props) {
                 >
                   <span className="hm-switch-knob" />
                 </button>
-                <span className="hm-hint">
-                  {draft.enabled ? '已启用——可被派发' : '未启用——仅阻止新派发，不影响已运行的 Agent'}
-                </span>
               </div>
             </div>
+            <p className="settings-hint">
+              {draft.enabled ? '已启用——可被派发；开关即时保存。' : '未启用——仅阻止新派发，不影响已运行的 Agent；开关即时保存。'}
+            </p>
+            {/* 禁用语义呈现：仅挡新派发，存活 Agent 不受影响（U7） */}
+            {!entry.enabled && liveCount > 0 && (
+              <div className="info-banner" role="status">
+                {liveCount} 个运行中 Agent，仅阻止新派发；终止请前往 Agents 面板
+              </div>
+            )}
+            {saveError && <div className="error-banner" role="alert">{saveError}</div>}
+            {savedNote && <p className="info-banner">{savedNote}</p>}
 
-            <div className="hm-field">
-              <span className="hm-label">CLI &amp; Args</span>
-              <div className="chip-row">
-                <button
-                  className={`chip${draft.binaryKind === 'detected' ? ' active' : ''}`}
-                  onClick={() => setDraft({ ...draft, binaryKind: 'detected' })}
-                >
-                  自动检测
-                </button>
-                <button
-                  className={`chip${draft.binaryKind === 'manual' ? ' active' : ''}`}
-                  onClick={() => setDraft({ ...draft, binaryKind: 'manual' })}
-                >
-                  手动指定
-                </button>
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h4>可执行文件</h4>
+                <div className="chip-row">
+                  <button
+                    className={`chip${draft.binaryKind === 'detected' ? ' active' : ''}`}
+                    onClick={() => setDraft({ ...draft, binaryKind: 'detected' })}
+                  >
+                    自动检测
+                  </button>
+                  <button
+                    className={`chip${draft.binaryKind === 'manual' ? ' active' : ''}`}
+                    onClick={() => setDraft({ ...draft, binaryKind: 'manual' })}
+                  >
+                    手动指定
+                  </button>
+                </div>
               </div>
               {draft.binaryKind === 'detected' ? (
-                <p className="hm-hint">
-                  每次派发现场重探 PATH，不落死路径（brew 升级换位置不失效）。
-                  {entry.detectedPath && (
-                    <>当前：<span className="mono">{entry.detectedPath}</span></>
-                  )}
-                  {entry.detectedVersion && (
-                    <>版本 <span className="mono">{entry.detectedVersion}</span></>
-                  )}
-                </p>
+                <>
+                  <dl className="settings-kv">
+                    <dt>路径</dt>
+                    <dd>{entry.detectedPath ? <span className="mono">{entry.detectedPath}</span> : <span className="settings-hint">未检测到</span>}</dd>
+                    <dt>版本</dt>
+                    <dd>{entry.detectedVersion ? <span className="mono">{entry.detectedVersion}</span> : '—'}</dd>
+                  </dl>
+                  <p className="settings-hint">每次派发现场重探 PATH，不落死路径（brew 升级换位置不失效）。</p>
+                </>
               ) : (
                 <>
                   <div className="hm-manual-row">
@@ -314,17 +313,21 @@ export function HarnessManagerTab({ homes }: Props) {
                     <button className="chip" onClick={() => void pickBinary()}>选择文件…</button>
                   </div>
                   {entry.state === 'notDetected' && (
-                    <p className="hm-hint hm-warn">
+                    <p className="settings-hint hm-warn">
                       未在 PATH 检测到 {entry.label}，必须手动指定可执行文件路径。
                     </p>
                   )}
                   {entry.detectedVersion && (
-                    <p className="hm-hint">
+                    <p className="settings-hint">
                       探测：<span className="mono">{entry.detectedVersion}</span>
                     </p>
                   )}
                 </>
               )}
+            </section>
+
+            <section className="settings-card">
+              <h4>附加参数</h4>
               <textarea
                 className="hm-textarea mono"
                 rows={3}
@@ -333,11 +336,11 @@ export function HarnessManagerTab({ homes }: Props) {
                 value={draft.extraArgsText}
                 onChange={e => setDraft({ ...draft, extraArgsText: e.target.value })}
               />
-              <span className="hm-hint">附加 CLI 参数，一行一个；保存时探测并回显版本，探测失败可保存但标「待验证」。</span>
-            </div>
+              <p className="settings-hint">一行一个参数；保存时探测并回显版本，探测失败可保存但标「待验证」。</p>
+            </section>
 
-            <div className="hm-field">
-              <span className="hm-label">Env（启动环境变量，值可为空）</span>
+            <section className="settings-card">
+              <h4>环境变量</h4>
               {draft.envRows.map((row, i) => (
                 <div className="env-row" key={i}>
                   <input
@@ -378,8 +381,8 @@ export function HarnessManagerTab({ homes }: Props) {
                   ＋ 添加变量
                 </button>
               </div>
-              <span className="hm-hint">保留键 PATH / OMT_HOME / OMT_RUNTIME_DIR 由 desktop 注入，拒绝保存。</span>
-            </div>
+              <p className="settings-hint">值可为空。保留键 PATH / OMT_HOME / OMT_RUNTIME_DIR 由 desktop 注入，拒绝保存。</p>
+            </section>
 
             <div className="hm-actions">
               <button className="chip primary" disabled={saving} onClick={() => void saveDraft()}>
@@ -393,10 +396,10 @@ export function HarnessManagerTab({ homes }: Props) {
               >
                 {loginBusy ? '打开中…' : '终端登录'}
               </button>
-              <span className="hm-hint">
-                订阅 / OAuth 认证需在终端交互完成（API key 类可直接加到上方 Env，无需登录）。
-              </span>
             </div>
+            <p className="settings-hint">
+              订阅 / OAuth 认证需在终端交互完成（API key 类可直接加到上方环境变量，无需登录）。
+            </p>
           </div>
         ) : (
           <div className="hm-detail">

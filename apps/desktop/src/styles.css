@@ -371,7 +371,7 @@ body {
 .row-spacer { flex: 1; }
 
 /* ── U7：设置页 Harnesses 管理面（R-A：左类型列表右详情）──────────────── */
-.harness-manager { margin-bottom: 24px; }
+.harness-manager { margin-bottom: 24px; max-width: 1040px; }
 .hm-layout { display: flex; gap: 16px; align-items: flex-start; }
 .hm-nav {
   width: 220px; flex-shrink: 0;
@@ -392,15 +392,17 @@ body {
 }
 .hm-state-badge.ready { color: #3fb950; border-color: #3fb950; }
 .hm-state-badge.pendingVerification { color: #d29922; border-color: #d29922; }
-.hm-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.hm-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .hm-detail-header { display: flex; gap: 8px; align-items: center; }
 .hm-detail-header h4 { margin: 0; font-size: 15px; }
+.hm-detail-header .hm-switch-row { margin-left: auto; }
+.hm-switch-text { font-size: 12px; color: var(--muted); }
+.hm-detail .settings-card .hm-textarea { background: var(--bg); }
+.hm-detail .settings-card .hm-input { background: var(--bg); }
 .hm-muted-chip {
   font-size: 11px; padding: 1px 8px; border-radius: 999px; flex-shrink: 0;
   border: 1px solid var(--border); color: var(--muted);
 }
-.hm-field { display: flex; flex-direction: column; gap: 6px; }
-.hm-label { color: var(--muted); font-size: 12px; font-weight: 600; }
 .hm-hint { color: var(--muted); font-size: 12px; margin: 0; }
 .hm-hint .mono { margin: 0 4px; word-break: break-all; }
 .hm-warn { color: #d29922; }
@@ -440,8 +442,6 @@ body {
 .error-cell { color: var(--danger); font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .modal-header-actions { display: flex; gap: 8px; align-items: center; }
-.section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-.section-header h3 { margin: 0; }
 
 /* ── U5：Tickets 视图内层 tab（详情 | Agents）────────────────────────── */
 .inner-tabs { display: flex; gap: 14px; margin-bottom: 12px; }
@@ -681,17 +681,50 @@ body {
 .lease-notices .lease-notice + .lease-notice {
   margin-top: 8px;
 }
-/* U3（KTD5）：时长上限条目——数值输入与「不限时」勾选同行 */
-.duration-limit {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+/* 设置页三个分段（通用 / Harnesses / 派发策略）共用：分组卡片 + 小号说明 */
+.settings-page { max-width: 860px; display: flex; flex-direction: column; gap: 14px; }
+.settings-hint { color: var(--muted); font-size: 12px; line-height: 1.6; margin: 0; }
+.settings-hint .mono { word-break: break-all; }
+.settings-card {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
 }
-.duration-limit .unlimited {
-  margin: 0;
-  font-weight: 400;
+.settings-card h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+.settings-card-head { display: flex; align-items: center; gap: 12px; }
+.settings-card-head h4 { flex: 1; }
+.settings-panel .settings-page > section { margin-bottom: 0; }
+.settings-kv { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 13px; }
+.settings-kv dt { color: var(--muted); }
+.settings-kv dd { margin: 0; min-width: 0; word-break: break-all; }
+.status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: middle; }
+.status-dot.on { background: #3fb950; }
+.status-dot.off { background: var(--danger); }
+
+/* A8 / U3：设置页「派发策略」——开关说明紧跟开关，数值项三列对齐 */
+.ep-header .settings-hint + .settings-hint { margin-top: 2px; }
+.ep-option { display: flex; flex-direction: column; gap: 4px; }
+.ep-option-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.ep-option .settings-hint { padding-left: 24px; }
+.ep-divider { height: 1px; background: var(--border); }
+.ep-callout { margin: 0; padding: 8px 12px; border-radius: 6px; font-size: 12px; line-height: 1.6; border: 1px solid; }
+.ep-callout.warn { color: #d29922; border-color: rgba(210, 153, 34, 0.4); background: rgba(210, 153, 34, 0.08); }
+.ep-callout.danger { color: var(--danger); border-color: rgba(248, 81, 73, 0.4); background: rgba(248, 81, 73, 0.08); }
+.ep-callout code { color: inherit; }
+.ep-grid { display: grid; grid-template-columns: 120px minmax(0, max-content) auto; gap: 10px 16px; align-items: center; justify-content: start; }
+.ep-row-label { font-size: 13px; }
+.ep-harnesses { display: inline-flex; gap: 16px; flex-wrap: wrap; }
+.ep-inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.ep-duration-input { display: inline-flex; align-items: center; gap: 6px; }
+.ep-input {
+  width: 96px; padding: 5px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
 }
+.ep-input:disabled { opacity: 0.45; }
+.ep-input[aria-invalid="true"] { border-color: var(--danger); }
+.ep-unit { color: var(--muted); font-size: 12px; }
+.ep-human { color: var(--muted); font-size: 12px; min-width: 90px; }
+.ep-actions { display: flex; gap: 8px; align-items: center; }
+.ep-saved { color: #3fb950; font-size: 12px; }
 /* U8（KTD15）：内嵌终端 */
 .terminal-pane {
   display: flex;
