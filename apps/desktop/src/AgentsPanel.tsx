@@ -350,6 +350,8 @@ export function AgentsPanel({
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null)
   /** U10：一键续跑失败的就地报错（成功无需提示——事件流自己会出现） */
   const [resumeError, setResumeError] = useState<string | null>(null)
+  /** F-TERM-152：停止主 agent 的询问框失败时的明细（不得静默吞掉） */
+  const [stopError, setStopError] = useState<string | null>(null)
   /** U14：信任门弹窗动作报错 */
   const [gateError, setGateError] = useState<string | null>(null)
   /** F-DEL：待确认删除的 agent（弹窗）；删除中/失败就地呈现 */
@@ -706,10 +708,19 @@ export function AgentsPanel({
       onStopAgent(execId)
       return
     }
-    const yes = await ask(
-      `该主 agent 有 ${runningKids.length} 个运行中的子 agent。是否一并停止？`,
-      { title: '停止主 agent', kind: 'warning' },
-    )
+    setStopError(null)
+    let yes: boolean
+    try {
+      yes = await ask(
+        `该主 agent 有 ${runningKids.length} 个运行中的子 agent。是否一并停止？`,
+        { title: '停止主 agent', kind: 'warning' },
+      )
+    } catch (err) {
+      // F-TERM-152：询问框打不开（如缺 dialog 权限）时不猜用户意图——
+      // 主 agent 与子 agent 都不停，明细上屏
+      setStopError(`无法询问是否一并停止子 agent，未执行停止：${String(err)}`)
+      return
+    }
     onStopAgent(execId)
     if (yes) {
       for (const kid of runningKids) {
@@ -1048,6 +1059,7 @@ export function AgentsPanel({
       </div>
       <div className="agents-transcript">
         {resumeError && <p className="error-banner">{resumeError}</p>}
+        {stopError && <p className="error-banner">{stopError}</p>}
         {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
         {selected && selectedExec && <OriginChip origin={selectedExec.launchedBy} />}
         {selected && selectedExec && selectedExec.mode === 'interactive'

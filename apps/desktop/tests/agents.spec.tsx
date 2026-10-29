@@ -1487,6 +1487,27 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     expect(onStopAgent).toHaveBeenCalledWith('exec-k3')
   })
 
+  it('F-TERM-152：询问框打不开时不停任何 agent，错误上屏', async () => {
+    askMock.mockRejectedValue('dialog.message not allowed')
+    const onStopAgent = vi.fn()
+    const master = makeAgent('a-master4', 'exec-m4', { harness: 'claude' })
+    master.execs[0].mode = 'interactive'
+    const kid = makeAgent('a-k4', 'exec-k4', {
+      harness: 'pi',
+      parent: { homeId: 'h_here', agentId: 'a-master4' },
+    })
+    await renderPanel({
+      homeId: 'h_here',
+      agents: [master, kid],
+      onStopAgent,
+      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: '终止' })[0])
+    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
+    expect(await screen.findByText(/无法询问是否一并停止子 agent.*dialog\.message not allowed/)).toBeTruthy()
+    expect(onStopAgent).not.toHaveBeenCalled()
+  })
+
   it('没有运行中子 agent 的主 agent 停止时不询问', async () => {
     const onStopAgent = vi.fn()
     const master = makeAgent('a-solo', 'exec-s1', { harness: 'claude' })
