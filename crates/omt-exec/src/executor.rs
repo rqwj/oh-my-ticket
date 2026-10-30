@@ -116,6 +116,11 @@ pub type RpcFn =
 /// F-EXEC-13：Ok = 租约已释放（finish_terminal 清 `lease_release_pending`），
 /// Err = 释放失败（保留 pending，留给 U10 对账重试）。
 pub type LeaseRelease = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+/// F-TERM-146：未认领判定的 run 快照探针（home_id, run_id, exec_id）→
+/// run/get 响应。shim 注入（复用租约释放的连接与有界等待）；缺席或失败
+/// 时收尾保持 Exited——不得因查询失败把正常退出误判成失败。
+pub type UnclaimedProbe =
+    Arc<dyn Fn(&str, &str, &str) -> Result<serde_json::Value, String> + Send + Sync>;
 
 /// 单个 exec 的注册表条目（Arc 共享给读线程/等待线程）。
 /// F-BENCH-14：exec 用量合计（message 求和 + cumulative 末值二择）。
@@ -212,6 +217,9 @@ pub struct ExecSession {
     /// 据此把「正常退出」纠正为 Failed。成功的 agent_end 清除它（重试后
     /// 成功）。detail 为原始 errorMessage（classify 出口统一脱敏限长）。
     agent_failure: Mutex<Option<String>>,
+    /// F-TERM-146：未认领判定的 run 快照探针（shim 注入；None = 不判定，
+    /// 测试注入的 manager 走此默认）。
+    unclaimed_probe: Option<UnclaimedProbe>,
 }
 
 impl ExecSession {
@@ -296,6 +304,8 @@ pub fn workspace_root_of(home_path: &Path) -> PathBuf {
 pub struct ExecutionManager {
     sessions: Mutex<HashMap<String, Arc<ExecSession>>>,
     lease_release: Mutex<Option<LeaseRelease>>,
+    /// F-TERM-146：worker 未认领判定的 run 快照探针（shim 注入）。
+    unclaimed_probe: Mutex<Option<UnclaimedProbe>>,
     startup_window: Option<Duration>,
     /// KTD5：上限以 `Option<Duration>` 传递——`None` 是**不限时**（交互式
     /// 终端默认），watchdog 不启动。禁止用 `Duration::MAX` 当哨兵：waiter
@@ -331,6 +341,15 @@ impl ExecutionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(release);
     }
 
+    /// F-TERM-146：注入未认领判定的 run 快照探针（shim 用，复用租约释放
+    /// 的连接机制与 lease_timeout 有界等待）。
+    pub fn set_unclaimed_probe(&self, probe: UnclaimedProbe) {
+        *self
+            .unclaimed_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe);
+    }
+
     /// 构造（不碰磁盘）。测试注入更短的起动窗/最大时长。
     fn with_limits(startup_window: Duration, max_duration: Duration) -> Self {
         Self::with_optional_limits(startup_window, Some(max_duration))
@@ -340,6 +359,7 @@ impl ExecutionManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             lease_release: Mutex::new(None),
+            unclaimed_probe: Mutex::new(None),
             startup_window: Some(startup_window),
             max_duration,
         }
@@ -511,6 +531,11 @@ impl ExecutionManager {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            unclaimed_probe: self
+                .unclaimed_probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         });
         self.sessions
             .lock()
@@ -855,6 +880,90 @@ fn classify(
     Terminal::Exited(code)
 }
 
+/// F-TERM-146：worker 未认领任何项即退出——run 悬空（仍是 running、item
+/// 停在 pending）且无任何提示，用户与主 agent 都只能靠再派一次碰巧复用该
+/// run。不改 run 状态、不自动取消（保留 run，重新派发可复用），只把 exec
+/// 收口成 Failed 并写明原因。全部条件满足才转换：
+/// - 终态是 `Exited`（未被停止、未失败——失败已带原因；F-TERM-145 的模型
+///   错误结论也已在 classify 阶段先行转换）；
+/// - 本 exec 是 headless worker 且带 runId（interactive 走 shim 自己的
+///   分类，不经这里）；
+/// - 没有其他活跃 exec 属于该 run（agents.json 本地判定——并发 worker
+///   还在跑时不抢先下结论，悬空判词留给最后退出者）；
+/// - run/get 探针证实：run 仍是 running、还有 pending item、且本 exec 从未
+///   认领过任何 item（无 executorActor 以 `/exec:<execId>` 结尾——认领后
+///   完成的 item 也带该后缀，据此排除「认领后才退出」）。
+///
+/// 探针缺席或失败 → 保持 Exited：不得因查询失败把正常退出误判成失败。
+fn flag_unclaimed_worker(session: &ExecSession, terminal: Terminal) -> Terminal {
+    if !matches!(terminal, Terminal::Exited(_)) {
+        return terminal;
+    }
+    let Some(run_id) = &session.run_id else {
+        return terminal;
+    };
+    let Some(probe) = &session.unclaimed_probe else {
+        return terminal;
+    };
+    // 角色取自 agent 记录（SpawnRequest 不携带 role/mode）
+    let Ok(Some(record)) =
+        agents::get_agent(&session.runtime_dir, &session.home_id, &session.agent_id)
+    else {
+        return terminal;
+    };
+    let is_headless_worker = record
+        .execs
+        .iter()
+        .find(|e| e.exec_id == session.exec_id)
+        .is_some_and(|e| {
+            e.mode == crate::agents::ExecMode::Headless && e.role == crate::agents::ExecRole::Worker
+        });
+    if !is_headless_worker {
+        return terminal;
+    }
+    // 该 run 的其他活跃 exec（本 exec 之外的 Running/Starting agent——
+    // 含本 agent 名下挂在同一 run 的其他 exec，如续跑）
+    if let Ok((records, _)) = agents::list_agents(&session.runtime_dir, &session.home_id) {
+        let has_other_active = records.iter().any(|other| {
+            if other.status != AgentRecordStatus::Running
+                && other.status != AgentRecordStatus::Starting
+            {
+                return false;
+            }
+            other.execs.iter().any(|e| {
+                e.run_id.as_deref() == Some(run_id.as_str())
+                    && !(other.id == session.agent_id && e.exec_id == session.exec_id)
+            })
+        });
+        if has_other_active {
+            return terminal;
+        }
+    }
+    // run 快照（shim 注入的有界探针；失败保持 Exited）
+    let Ok(resp) = probe(&session.home_id, run_id, &session.exec_id) else {
+        return terminal;
+    };
+    if resp["run"]["status"].as_str() != Some("running") {
+        return terminal; // run 已完成 / 已取消：没有悬空可言
+    }
+    let empty_items: Vec<serde_json::Value> = Vec::new();
+    let items = resp["items"].as_array().unwrap_or(&empty_items);
+    let has_pending = items
+        .iter()
+        .any(|item| item["state"].as_str() == Some("pending"));
+    let suffix = format!("/exec:{}", session.exec_id);
+    let claimed_by_me = items.iter().any(|item| {
+        item["executorActor"]
+            .as_str()
+            .is_some_and(|actor| actor.ends_with(&suffix))
+    });
+    if has_pending && !claimed_by_me {
+        Terminal::Failed("worker 未认领任何项即退出，run 仍有待处理项；可重新派发复用该 run".into())
+    } else {
+        terminal
+    }
+}
+
 /// 终态收口：写 agents.json（仅状态变化时落盘）+ 终态事件。
 /// F-EXEC-11：agent 状态/attachment 与 exec 终态字段（exit_code/kill_reason/
 /// failure_detail/usage+caliber/session id + last_session_id 镜像）在**同一笔
@@ -872,8 +981,12 @@ fn finish_terminal(session: &ExecSession, terminal: &Terminal) {
     {
         return; // 已收口（幂等 guard 兜底，防双写）
     }
+    // F-TERM-146：worker 未认领任何项即退出——在落终态**之前**判定，转换出
+    // 的 Failed 与其余终态字段走同一笔 finalize 事务（F-EXEC-11 的单事务
+    // 约束不破）。
+    let terminal = flag_unclaimed_worker(session, terminal.clone());
     let runtime_dir = &session.runtime_dir;
-    let (status, _detail) = match terminal {
+    let (status, _detail) = match &terminal {
         Terminal::Exited(_) => (AgentRecordStatus::Exited, None),
         Terminal::Failed(detail) => (AgentRecordStatus::Failed, Some(detail.clone())),
         Terminal::Killed(_) => (AgentRecordStatus::Killed, None),
@@ -916,7 +1029,7 @@ fn finish_terminal(session: &ExecSession, terminal: &Terminal) {
             else {
                 return;
             };
-            match terminal {
+            match &terminal {
                 Terminal::Exited(code) => exec.exit_code = Some(*code),
                 Terminal::Failed(detail) => exec.failure_detail = Some(detail.clone()),
                 Terminal::Killed(reason) => exec.kill_reason = Some(reason.key()),
@@ -966,11 +1079,11 @@ fn finish_terminal(session: &ExecSession, terminal: &Terminal) {
             AgentRecordStatus::Killed => "killed",
             _ => "exited",
         },
-        "code": match terminal {
+        "code": match &terminal {
             Terminal::Exited(code) => Some(*code),
             _ => None,
         },
-        "killReason": match terminal {
+        "killReason": match &terminal {
             Terminal::Killed(reason) => Some(reason.key()),
             _ => None,
         },
@@ -2720,6 +2833,7 @@ mod tests {
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            unclaimed_probe: None,
         };
         let terminal = classify(
             &session,
@@ -2798,6 +2912,7 @@ mod tests {
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            unclaimed_probe: None,
         };
         let terminal = classify(
             &session,
@@ -2809,6 +2924,126 @@ mod tests {
             STARTUP_WINDOW,
         );
         assert_eq!(terminal, Terminal::Killed(KillReason::External(9)));
+    }
+
+    /// F-TERM-146：worker 未认领判定的分支覆盖。run 悬空（running、
+    /// pending、本 exec 无认领）→ Failed；run 非 running、认领过、探针
+    /// 失败都保持 Exited。e2e（exec_master_dispatch.rs）覆盖真 daemon 与
+    /// MCP 认领路径，这里只测判定函数本身的分支。
+    #[test]
+    fn flag_unclaimed_worker_branches() {
+        /// F-TERM-146 测试缝：探针闭包须 'static——run 快照经 Mutex 喂值
+        static DANGLING_RUN: std::sync::Mutex<serde_json::Value> =
+            std::sync::Mutex::new(serde_json::Value::Null);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let agent = agents::register_agent(
+            &runtime,
+            "h_test",
+            "pi",
+            NewExec {
+                exec_id: "exec-unclaimed".into(),
+                node_id: None,
+                run_id: Some("RUN-1".into()),
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let session = ExecSession {
+            exec_id: "exec-unclaimed".into(),
+            agent_id: agent.id.clone(),
+            home_id: "h_test".into(),
+            harness: "pi".into(),
+            node_id: None,
+            run_id: Some("RUN-1".into()),
+            pid: u32::MAX,
+            pgid: i32::MAX - 1,
+            program: PathBuf::from("/bin/echo"),
+            args: vec![],
+            cwd: PathBuf::from("/"),
+            started_at_epoch_ms: agents::now_epoch_ms(),
+            raw_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-unclaimed",
+                crate::layout::ExecFile::RawLog,
+            ),
+            runtime_dir: runtime.clone(),
+            mcp: McpInjection::None,
+            lease_release: None,
+            started: Instant::now(),
+            usage_totals: std::sync::Mutex::new(UsageTotals::default()),
+            harness_session_id: std::sync::Mutex::new(None),
+            events_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-unclaimed",
+                crate::layout::ExecFile::Jsonl,
+            ),
+            sink: Arc::new(|_| {}),
+            seq: AtomicU64::new(0),
+            events_write: Mutex::new(()),
+            first_event_seen: AtomicBool::new(true),
+            finishing: AtomicBool::new(false),
+            stop_reason: Mutex::new(None),
+            terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
+            unclaimed_probe: None,
+        };
+        // 探针缺席（测试注入的 manager 默认）→ Exited
+        assert!(matches!(
+            flag_unclaimed_worker(&session, Terminal::Exited(0)),
+            Terminal::Exited(0)
+        ));
+        // 悬空形状 → Failed（闭包须 'static——用 Mutex 静态快照喂值）
+        *DANGLING_RUN.lock().unwrap() = serde_json::json!({
+            "run": { "status": "running" },
+            "items": [{ "nodeId": "T-1", "state": "pending" }],
+        });
+        let mut probing = session;
+        // 探针闭包各自 'static（leak 一份 JSON——测试进程一次性）
+        let ok_probe: UnclaimedProbe =
+            Arc::new(|_, _, _| Ok(std::mem::take(&mut *DANGLING_RUN.lock().unwrap())));
+        let err_probe: UnclaimedProbe = Arc::new(|_, _, _| Err("daemon down".to_string()));
+        probing.unclaimed_probe = Some(ok_probe.clone());
+        match flag_unclaimed_worker(&probing, Terminal::Exited(0)) {
+            Terminal::Failed(detail) => assert!(detail.contains("未认领任何项即退出"), "{detail}"),
+            other => panic!("悬空应转 Failed：{other:?}"),
+        }
+        // 探针失败 → Exited
+        probing.unclaimed_probe = Some(err_probe);
+        assert!(matches!(
+            flag_unclaimed_worker(&probing, Terminal::Exited(0)),
+            Terminal::Exited(0)
+        ));
+        // run 已完成 → Exited
+        let done_probe: UnclaimedProbe = Arc::new(|_, _, _| {
+            Ok(serde_json::json!({
+                "run": { "status": "completed" },
+                "items": [{ "nodeId": "T-1", "state": "pending" }],
+            }))
+        });
+        probing.unclaimed_probe = Some(done_probe);
+        assert!(matches!(
+            flag_unclaimed_worker(&probing, Terminal::Exited(0)),
+            Terminal::Exited(0)
+        ));
+        // 非 Exited 终态不转换（探针不会被调用）
+        *DANGLING_RUN.lock().unwrap() = serde_json::json!({
+            "run": { "status": "running" },
+            "items": [{ "nodeId": "T-1", "state": "pending" }],
+        });
+        probing.unclaimed_probe = Some(ok_probe);
+        assert!(matches!(
+            flag_unclaimed_worker(&probing, Terminal::Killed(KillReason::User)),
+            Terminal::Killed(KillReason::User)
+        ));
     }
 
     /// F-TERM-145：pi/omp 模型报错（agent_end 失败结论）但 harness exit 0 →
@@ -2874,6 +3109,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            unclaimed_probe: None,
         };
         // 无结论：exit 0 仍正常退出
         assert_eq!(
@@ -3429,6 +3665,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            unclaimed_probe: None,
         };
         const THREADS: usize = 6;
         const PER_THREAD: usize = 150;

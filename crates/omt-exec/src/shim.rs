@@ -376,6 +376,14 @@ fn run_inner(
     manager.set_lease_release(lease_releaser(
         runtime_dir.to_path_buf(),
         spec.home_path.clone(),
+        lease.clone(),
+        opts.lease_timeout,
+    ));
+    // F-TERM-146：worker 未认领判定的 run 快照探针——与租约释放同一连接
+    // 机制（TempGrant + run_bounded）、同一 lease_timeout 有界等待
+    manager.set_unclaimed_probe(unclaimed_probe(
+        runtime_dir.to_path_buf(),
+        spec.home_path.clone(),
         lease,
         opts.lease_timeout,
     ));
@@ -810,6 +818,43 @@ fn lease_releaser(
             eprintln!("exec-shim {exec_id}: 租约释放失败（{err}），留待对账");
         }
         outcome
+    })
+}
+
+/// F-TERM-146：worker 未认领判定的 run 快照探针——与 [`lease_releaser`]
+/// 同一结构（确定性 principal 的 TempGrant 先建、connect 与 run/get 在
+/// run_bounded 内、三条路径统一 drop(grant)），受**同一个 lease_timeout**
+/// 约束（F-EXEC-10/F-EXEC-15 的有界等待不因新增查询被破坏）。失败返回
+/// Err——executor 侧据此保持 Exited，不因查询失败误判。
+fn unclaimed_probe(
+    runtime_dir: PathBuf,
+    home_path: PathBuf,
+    leaser: Leaser,
+    timeout: Duration,
+) -> crate::executor::UnclaimedProbe {
+    Arc::new(move |home_id: &str, run_id: &str, _exec_id: &str| {
+        let principal = format!("cli:{}", std::process::id());
+        match TempGrant::add(&runtime_dir, &principal) {
+            Err(err) => Err(err),
+            Ok(grant) => {
+                let bounded = {
+                    let leaser = leaser.clone();
+                    let home_path = home_path.clone();
+                    let home_id = home_id.to_string();
+                    let run_id = run_id.to_string();
+                    move || {
+                        let rpc = leaser(&home_path, &home_id)?;
+                        rpc(
+                            "run/get",
+                            serde_json::json!({"homeId": home_id, "runId": run_id}),
+                        )
+                    }
+                };
+                let result = run_bounded(bounded, timeout);
+                drop(grant);
+                result
+            }
+        }
     })
 }
 

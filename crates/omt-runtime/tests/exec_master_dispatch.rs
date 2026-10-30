@@ -596,6 +596,374 @@ fn pi_model_error_exit_zero_records_failed_with_detail() {
     );
 }
 
+/// F-TERM-146：worker 未认领任何项即退出——此前 run 悬空（仍是 running、
+/// item 停在 pending）且无提示。现在 exec 收口为 Failed 并写明原因；run
+/// 不动（不自动取消——重新派发可复用该 run）。
+#[test]
+fn worker_exit_without_claim_flags_dangling_run() {
+    let ctx = TestCtx::spawn_named("f146-unclaimed");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi(&ctx); // sleep 1; exit 0——不认领
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "不认领退出必须写明原因，不得记成正常退出"
+    );
+    let detail = settled
+        .execs
+        .iter()
+        .rev()
+        .find_map(|e| e.failure_detail.clone())
+        .unwrap_or_default();
+    assert!(
+        detail.contains("未认领任何项即退出"),
+        "failureDetail 应写明悬空原因：{detail}"
+    );
+    assert!(detail.contains("重新派发"), "应指明可复用 run：{detail}");
+    // run 保持原状：仍是 running、item 仍 pending（不自动取消）
+    let run_id = child
+        .execs
+        .last()
+        .and_then(|e| e.run_id.clone())
+        .expect("worker exec 带 runId");
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let (mut client, cred) =
+        common::connected_client(&descriptor.endpoint, "cli").expect("helper client");
+    let view = client
+        .call(
+            "run/get",
+            common::authed(
+                serde_json::json!({ "homeId": home, "runId": run_id }),
+                &cred,
+            ),
+        )
+        .expect("run/get");
+    assert_eq!(view["run"]["status"].as_str(), Some("running"));
+    assert!(
+        view["items"].as_array().is_some_and(|items| items
+            .iter()
+            .any(|item| item["state"].as_str() == Some("pending"))),
+        "item 应保持 pending：{view}"
+    );
+    daemon.kill();
+}
+
+/// F-TERM-146 不误伤（1/3）：run 已完成（item 被别的执行者完成、run 收口
+/// completed）后 worker 才退出——保持 Exited，没有悬空可言。
+#[test]
+fn worker_exit_after_run_completes_stays_exited() {
+    let ctx = TestCtx::spawn_named("f146-run-done");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(&ctx, "sleep 20\nexit 0"); // 等 run 先完成
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let run_id = child
+        .execs
+        .last()
+        .and_then(|e| e.run_id.clone())
+        .expect("worker exec 带 runId");
+    // 以 cli 凭据认领并完成唯一 item → run 收口 completed
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let (mut client, cred) =
+        common::connected_client(&descriptor.endpoint, "cli").expect("helper client");
+    let claim = client
+        .call(
+            "run/claim",
+            common::authed(serde_json::json!({ "runId": run_id }), &cred),
+        )
+        .expect("claim");
+    let node_id = claim["item"]["nodeId"]
+        .as_str()
+        .expect("nodeId")
+        .to_string();
+    let token = claim["lease"]["token"]
+        .as_str()
+        .expect("lease token")
+        .to_string();
+    client
+        .call(
+            "run/report",
+            common::authed(
+                serde_json::json!({
+                    "runId": run_id, "nodeId": node_id,
+                    "outcome": "done", "note": "f146 helper", "leaseToken": token,
+                }),
+                &cred,
+            ),
+        )
+        .expect("report done");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let view = client
+            .call(
+                "run/get",
+                common::authed(
+                    serde_json::json!({ "homeId": home, "runId": run_id }),
+                    &cred,
+                ),
+            )
+            .expect("run/get");
+        if view["run"]["status"].as_str() == Some("completed") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run 未在 10s 内完成：{view}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    // worker 20s 后自行退出——run 已完成，保持 Exited
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "run 已完成时不得误判（failureDetail={:?}）",
+        settled
+            .execs
+            .iter()
+            .rev()
+            .find_map(|e| e.failure_detail.clone())
+    );
+    daemon.kill();
+}
+
+/// F-TERM-146 不误伤（2/3）：并发执行者已把 item 全部认领（无 pending、
+/// run 仍 running）——worker 退出时没有可认领的悬空项，保持 Exited。
+#[test]
+fn worker_exit_with_items_claimed_by_others_stays_exited() {
+    let ctx = TestCtx::spawn_named("f146-claimed-other");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(&ctx, "sleep 8\nexit 0");
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let run_id = child
+        .execs
+        .last()
+        .and_then(|e| e.run_id.clone())
+        .expect("worker exec 带 runId");
+    // helper 认领唯一 item 并持有租约（不 report）——run 仍 running、
+    // 无 pending、executorActor 不是本 worker
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let (mut client, cred) =
+        common::connected_client(&descriptor.endpoint, "cli").expect("helper client");
+    let claim = client
+        .call(
+            "run/claim",
+            common::authed(serde_json::json!({ "runId": run_id }), &cred),
+        )
+        .expect("claim");
+    assert_eq!(claim["claimed"].as_bool(), Some(true), "{claim}");
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "item 已被并发执行者认领时不得误判（failureDetail={:?}）",
+        settled
+            .execs
+            .iter()
+            .rev()
+            .find_map(|e| e.failure_detail.clone())
+    );
+    daemon.kill();
+}
+
+/// F-TERM-146 不误伤（3/3）：本 exec 认领过 item 后才退出——保持 Exited
+/// （哪怕 item 仍 running、之后被释放回 pending）。认领经真 `omt mcp` 桥
+/// 以该 exec 的 actor（`--actor exec:<execId>`）驱动——与注入给 harness 的
+/// 桥同一身份路径（参考 worker_dispatched_through_mcp_stops_on_request）。
+#[test]
+fn worker_that_claimed_via_mcp_stays_exited() {
+    use std::io::{BufRead, Write};
+
+    let ctx = TestCtx::spawn_named("f146-claimed-self");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(&ctx, "sleep 6\nexit 0");
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let exec_id = child.last_exec_id.clone().expect("child exec id");
+    let run_id = child
+        .execs
+        .last()
+        .and_then(|e| e.run_id.clone())
+        .expect("worker exec 带 runId");
+
+    // 以该 exec 的 actor 起 MCP 桥并认领（harness 注入的桥即此身份）
+    let actor = format!("exec:{exec_id}");
+    let mut bridge = std::process::Command::new(omt_path())
+        .args([
+            "--runtime-dir",
+            ctx.runtime_dir_str(),
+            "--actor",
+            &actor,
+            "mcp",
+        ])
+        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn omt mcp");
+    let mut stdin = bridge.stdin.take().expect("mcp stdin");
+    let mut stdout = std::io::BufReader::new(bridge.stdout.take().expect("mcp stdout"));
+    let mut call = |id: u64, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let body =
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{body}").expect("write line");
+        stdin.flush().expect("flush line");
+        loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).expect("read line") > 0,
+                "mcp stdout closed"
+            );
+            let value: serde_json::Value = serde_json::from_str(line.trim()).expect("json line");
+            if value["id"].as_u64() == Some(id) {
+                return value;
+            }
+        }
+    };
+    call(
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "f146-claim", "version": "0" },
+        }),
+    );
+    let claimed = call(
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "run__claim",
+            "arguments": { "homeId": home, "runId": run_id },
+        }),
+    );
+    assert_ne!(claimed["result"]["isError"], true, "{claimed}");
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+
+    // worker 随后退出：item 的 executorActor 以 /exec:<execId> 结尾——
+    // 「认领过」胜过「退出时 item 已释放回 pending」，保持 Exited
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "认领过的 worker 退出不得误判（failureDetail={:?}）",
+        settled
+            .execs
+            .iter()
+            .rev()
+            .find_map(|e| e.failure_detail.clone())
+    );
+    daemon.kill();
+}
+
 /// U13/R22：接管守卫——运行中 / 无会话引用的 agent 不能进入会话（服务端
 /// 硬校验，前端置灰只是提示面）。takeover_agent 在 start 之前拒绝，不发
 /// 任何 daemon RPC。
