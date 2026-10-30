@@ -471,6 +471,81 @@ fn cross_home_dispatch_beyond_quota_names_the_workspace() {
     daemon.kill();
 }
 
+/// F-TERM-146 不误伤（4/4，§102 测试缺口补齐）：用户主动停止的 worker
+/// 走 Killed(user)，不带「未认领即退出」的失败判词——classify 的停止
+/// 优先级在悬空判定之前，这里用真 daemon + 真 shim 全链路锁住。
+#[test]
+fn worker_stopped_by_user_is_killed_not_flagged_unclaimed() {
+    let ctx = TestCtx::spawn_named("f146-user-stop");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(&ctx, "sleep 30"); // 不认领，等停止
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let exec_id = child.last_exec_id.clone().expect("child exec id");
+    // 等 shim 身份落档再停止（stop 需要解析持久化的执行身份）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let agent = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &child.id)
+            .unwrap()
+            .expect("child agent");
+        if agent.execs.last().and_then(|e| e.shim_pid).is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "shim 身份未落档");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    omt_exec::control::stop_exec(&ctx.runtime_dir, &exec_id).expect("stop_exec");
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Killed,
+        "用户停止必须是 Killed：{:?}",
+        settled
+            .execs
+            .iter()
+            .rev()
+            .find_map(|e| e.failure_detail.clone())
+    );
+    assert_eq!(
+        settled.execs.last().and_then(|e| e.kill_reason.as_deref()),
+        Some("user")
+    );
+    assert!(
+        settled
+            .execs
+            .last()
+            .and_then(|e| e.failure_detail.as_deref())
+            .is_none_or(|d| !d.contains("未认领")),
+        "停止的 worker 不得带悬空判词：{:?}",
+        settled.execs.last().and_then(|e| e.failure_detail.clone())
+    );
+    daemon.kill();
+}
+
 /// F-TERM-113（用户决定 2026-10-30）：工作区从桌面端图标栏列表移除后，
 /// master 不得再往里派发——rail.json 镜像按路径判定，被拒时不产生新 run /
 /// 新 agent。已开（served）与未开（KTD13 known-homes）两条解析路径都覆盖，
@@ -531,6 +606,16 @@ fn master_dispatch_rejected_when_workspace_off_the_rail() {
             .contains("不在桌面端列表中"),
         "文案点名工作区：{problem}"
     );
+    // §102 测试缺口：拒绝发生在 home 解析阶段——不产生新 run / 新 agent
+    //（shim 从未拉起；home A 里除手工 seed 的 master 外无 pi 子 agent）
+    {
+        let (agents, _) = omt_exec::agents::list_agents(&ctx.runtime_dir, &home_a).unwrap();
+        assert!(
+            agents.iter().all(|a| a.harness != "pi"),
+            "被拒的派发不得产生子 agent：{:?}",
+            agents.iter().map(|a| a.harness.clone()).collect::<Vec<_>>()
+        );
+    }
 
     // 未开 home（B，KTD13 解析路径）被移出列表 → 拒绝，且 daemon 没声明它
     seed_rail(&ctx, &[homes[0].clone()]); // 图标栏只剩 A
@@ -580,6 +665,35 @@ fn master_dispatch_rejected_when_workspace_off_the_rail() {
         })
         .unwrap_or(false);
     assert!(!served_b, "被拒的派发不得触发声明：{}", handshake["homes"]);
+
+    // 另一个**已开**工作区不在列表（served 分支、目标不是主 agent 自己
+    // 的 home）：daemon 声明 B 后 rail 仍只含 A → 拒绝
+    omt_exec::daemon_link::DaemonLink::connect(&ctx.runtime_dir, "cli", None, &homes[1], None)
+        .expect("declare B as served");
+    seed_rail(&ctx, &[homes[0].clone()]);
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &b_home_id,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket_b,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "已开的其他工作区不在列表同样必须拒绝"
+    );
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "railWorkspace", "{problem}");
 
     // 加回列表后派发成功（同一主 agent、同一目标 home；子 agent 落在 B）
     seed_rail(&ctx, &[homes[0].clone(), homes[1].clone()]);
