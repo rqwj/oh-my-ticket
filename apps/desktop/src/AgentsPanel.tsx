@@ -593,8 +593,12 @@ export function AgentsPanel({
           setStats(statsRef.current)
         })
         .catch(() => {
-          /* 统计是展示增强——失败留白（F-TERM-151：跨工作区 home 未打开/
-           * 不在凭据范围内也走这里，行上保持空白、不报错） */
+          // F-TERM-158：签名在发起前已写入——失败时不清掉，「签名未变」
+          // 会让之后的轮次永不重试，行上停留在旧统计（如「未认领任何项」）。
+          // 删掉该键的签名，下一轮 effect 重拉。统计仍是展示增强：失败
+          // 留白/保留旧值（F-TERM-151：跨工作区 home 未打开、不在凭据范围
+          // 内也走这里，行上保持空白、不报错）。
+          delete statSigsRef.current[statKey(homeOfRun, runId)]
         })
     // 签名表：run 键 → 该 run 下各 agent 最新 exec 的 `execId:status` 拼接
     const sigs = new Map<string, string>()
@@ -617,11 +621,12 @@ export function AgentsPanel({
       void pull(homeOfRun, runId)
     }
     // U14 兜底扫描（F-U14-5）：信任门可由外部执行者（CLI/其他 MCP 客户端）
-    // 触发，agents 列表无对应记录——对 home 的 running run 再拉一遍详情
-    //（信任门 item 只出现在 running run；失败静默）。
-    // F-TERM-147：running run 也按签名规则刷新——挂有 agent 的用上面的
-    // agent 签名；无 agent 记录（外部执行者）用 run 状态本身，状态翻转
-    // （running → completed）也能触发重拉，不再被缓存挡住。
+    // 触发，agents 列表无对应记录——对 home 的 run 扫一遍详情（失败静默）。
+    // F-TERM-157：挂有 agent 的 running run 按上面的 agent 签名刷新；**无
+    // agent 记录**的 running run 不进签名缓存——每轮 effect 都重拉（外部
+    // 执行者的待确认项可能在首拉之后才出现），扫描里看到它结束（不再是
+    // running，或缓存里还挂着待确认项）时再拉一次让弹窗收口，`list:<status>`
+    // 落定后不再重拉。
     void omtCall<{ runs?: Array<{ runId?: string; status: string }> }>('run/list', { homeId })
       .then(list => {
         if (cancelled) return
@@ -629,12 +634,27 @@ export function AgentsPanel({
         // 首版读 `run.id` 恒 undefined，测试 mock 同错自洽绿、真实数据静默失败
         for (const run of list.runs ?? []) {
           const runId = run.runId
-          if (run.status !== 'running' || !runId) continue
+          if (!runId) continue
           const key = statKey(homeId, runId)
-          const sig = sigs.get(key) ?? `list:${run.status}`
-          if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
-          statSigsRef.current[key] = sig
-          void pull(homeId, runId)
+          if (run.status === 'running') {
+            const agentSig = sigs.get(key)
+            if (agentSig) {
+              if (statsRef.current[key] && statSigsRef.current[key] === agentSig) continue
+              statSigsRef.current[key] = agentSig
+            } else {
+              // F-TERM-157：无 agent 的 running run 每轮重拉（不设缓存门槛）
+              statSigsRef.current[key] = 'list:running'
+            }
+            void pull(homeId, runId)
+          } else {
+            const settled = statSigsRef.current[key] === `list:${run.status}`
+            const hasAwaiting =
+              statsRef.current[key]?.items.some(i => i.state === 'awaiting_confirmation') ?? false
+            if (!settled && (statSigsRef.current[key] === 'list:running' || hasAwaiting)) {
+              statSigsRef.current[key] = `list:${run.status}`
+              void pull(homeId, runId)
+            }
+          }
         }
       })
       .catch(() => {})
