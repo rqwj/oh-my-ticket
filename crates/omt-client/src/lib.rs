@@ -427,3 +427,107 @@ pub fn wait_for_descriptor(runtime_dir: &Path, timeout: Duration) -> Option<Desc
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+/// F-TERM-153：存活 descriptor 判定——pid 存活且 endpoint 可连。重启 /
+/// 崩溃残留的旧 descriptor（pid 已死）不算。
+pub fn live_descriptor(runtime_dir: &Path) -> Option<Descriptor> {
+    let descriptor = read_descriptor(runtime_dir)?;
+    (pid_live(descriptor.pid) && endpoint_live(&descriptor.endpoint)).then_some(descriptor)
+}
+
+/// F-TERM-153：轮询等待**存活**的 descriptor（判据同 [`live_descriptor`]）。
+/// `wait_for_descriptor` 只看文件存在，会立刻接受重启 / 崩溃残留的旧
+/// descriptor，spawn 之后的第一次 connect 因此必然 `Connection refused`
+/// （桌面端 discover-or-spawn 的 enroll 路径；§39 已在 shim 侧修过同一问题，
+/// 本函数把判据下沉共用）。
+pub fn wait_for_live_descriptor(runtime_dir: &Path, timeout: Duration) -> Option<Descriptor> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(descriptor) = live_descriptor(runtime_dir) {
+            return Some(descriptor);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_descriptor(runtime_dir: &Path, endpoint: &Path, pid: u32) {
+        std::fs::create_dir_all(runtime_dir).unwrap();
+        std::fs::write(
+            descriptor_path(runtime_dir),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "endpoint": endpoint.display().to_string(),
+                "generation": 1,
+                "pid": pid,
+                "bootToken": "test",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// F-TERM-153：重启残留的旧 descriptor（pid 已死、socket 不可连）不算
+    /// 就绪——等待必须超时返回 None；pid 存活且 socket 可连才返回。
+    #[test]
+    fn wait_for_live_descriptor_ignores_stale_descriptors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = gone.id();
+        gone.wait().unwrap();
+        write_descriptor(&runtime, &tmp.path().join("missing.sock"), dead_pid);
+        assert!(
+            wait_for_live_descriptor(&runtime, Duration::from_millis(300)).is_none(),
+            "陈旧 descriptor 不得被当成就绪"
+        );
+        let socket = tmp.path().join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        write_descriptor(&runtime, &socket, std::process::id());
+        assert!(wait_for_live_descriptor(&runtime, Duration::from_millis(300)).is_some());
+    }
+
+    /// F-TERM-153（桌面端 enroll 路径的失败形状）：目录里预置一份指向已死
+    /// pid 的 descriptor，存活 descriptor 稍后才写入。等待函数不得立刻返回
+    /// 旧值——只看文件存在的 `wait_for_descriptor` 正是这样吃进旧 descriptor
+    /// 并把第一次 connect 变成 `Connection refused` 的（对照组断言）。
+    #[test]
+    fn wait_for_live_descriptor_skips_stale_and_returns_the_late_live_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = gone.id();
+        gone.wait().unwrap();
+        write_descriptor(&runtime, &tmp.path().join("missing.sock"), dead_pid);
+
+        // 对照：wait_for_descriptor 只看文件存在，立刻接受旧值（bug 形状）
+        let stale = wait_for_descriptor(&runtime, Duration::from_millis(50)).unwrap();
+        assert_eq!(stale.pid, i64::from(dead_pid), "对照组：旧实现立刻吃进旧值");
+
+        let socket = tmp.path().join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let writer = {
+            let runtime = runtime.clone();
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                write_descriptor(&runtime, &socket, std::process::id());
+            })
+        };
+        let descriptor = wait_for_live_descriptor(&runtime, Duration::from_secs(5))
+            .expect("应等到存活 descriptor");
+        writer.join().unwrap();
+        assert_eq!(
+            descriptor.pid,
+            i64::from(std::process::id()),
+            "不得返回旧 descriptor（已死 pid）"
+        );
+        assert_eq!(descriptor.endpoint, socket.display().to_string());
+    }
+}

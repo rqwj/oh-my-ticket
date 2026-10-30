@@ -63,13 +63,10 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 /// Live descriptor = pid alive AND endpoint connectable.
+/// F-TERM-153：判据下沉到 `omt_client::live_descriptor`，与 shim 侧
+/// （daemon_link.rs）共用同一实现。
 pub fn live_descriptor(dir: &Path) -> Option<Descriptor> {
-    let descriptor = omt_client::read_descriptor(dir)?;
-    if omt_client::pid_live(descriptor.pid) && omt_client::endpoint_live(&descriptor.endpoint) {
-        Some(descriptor)
-    } else {
-        None
-    }
+    omt_client::live_descriptor(dir)
 }
 
 /// Spawn the sidecar daemon detached (own process group) and wait for its
@@ -100,8 +97,11 @@ pub fn spawn_sidecar(dir: &Path) -> Result<Descriptor, String> {
     command
         .spawn()
         .map_err(|err| format!("spawn sidecar: {err}"))?;
-    omt_client::wait_for_descriptor(dir, Duration::from_secs(10))
-        .ok_or_else(|| "sidecar produced no descriptor within 10s".to_string())
+    // F-TERM-153：只等**存活**的 descriptor——`wait_for_descriptor` 只看文件
+    // 存在，重启残留的旧 descriptor（pid 已死）会被立刻接受，随后 enroll 连
+    // 旧 socket 必然 `Connection refused`（§39 已在 shim 侧修过同一问题）。
+    omt_client::wait_for_live_descriptor(dir, Duration::from_secs(10))
+        .ok_or_else(|| "sidecar produced no live descriptor within 10s".to_string())
 }
 
 /// §49 desktop-dispatch-rpc-bound：desktop 会话 socket 的读写超时。桌面端
