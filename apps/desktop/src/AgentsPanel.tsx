@@ -39,6 +39,10 @@ import { ask } from '@tauri-apps/plugin-dialog'
 
 // §41：无降级时的稳定空表（默认参数；避免每渲染新建数组击穿下游 memo）
 const EMPTY_CORRUPT: CorruptAgent[] = []
+// F-TERM-147/151：同上——run 统计 effect 依赖 crossHomeChildren，默认参数
+// 每渲染新建数组会让 effect 反复 teardown，在途 pull 的结果被 cancelled
+// 挡在 state 门外（统计永不显示）
+const EMPTY_CROSS_CHILDREN: CrossHomeChild[] = []
 
 /** 最新 exec：lastExecId 指针优先，缺失时回退 execs[] 末位。 */
 function latestExecOf(agent: AgentRecord): ExecRecord | null {
@@ -145,6 +149,14 @@ function statsOf(detail: RunDetail): RunStat {
     failed: items.filter(i => i.state === 'failed').length,
     items,
   }
+}
+
+/** F-TERM-151：run 统计的缓存键——run 编号与工单编号都是每个 home 各自
+ * 计数，键必须带 homeId，跨工作区的同号 run 才不会串到一起。 */
+const statKey = (homeId: string, runId: string) => `${homeId}/${runId}`
+const splitStatKey = (key: string): { homeId: string; runId: string } => {
+  const slash = key.indexOf('/')
+  return { homeId: key.slice(0, slash), runId: key.slice(slash + 1) }
 }
 
 /**
@@ -263,7 +275,10 @@ interface Props {
   /** U9：显式绑定表 + 降级标志——悬空绑定计数与清理按钮的数据源 */
   bindings?: Record<string, string>
   bindingsDegraded?: boolean
-  fetchRun: (runId: string) => Promise<RunDetail>
+  /** F-TERM-151：可选 homeId 指明 run 所属的工作区（缺省 = 当前 home，
+   * RunsPanel 不受影响）——run 编号每个 home 各自计数，跨工作区子 agent
+   * 的统计必须发往它自己的 home。 */
+  fetchRun: (runId: string, homeId?: string) => Promise<RunDetail>
   eventsOf: (execId: string) => TranscriptEvent[]
   homeId: string
   /** F-PI-3：历史尾部回载（窗口空且非 live 时从 raw.log 拉取） */
@@ -338,7 +353,7 @@ export function AgentsPanel({
   onOpenTerminal,
   onTerminalConn,
   onResumeTerminalSession,
-  crossHomeChildren = [],
+  crossHomeChildren = EMPTY_CROSS_CHILDREN,
   knownHomeIds = [],
   onTakeoverAgent,
   onUpdateNodeStatus,
@@ -473,45 +488,49 @@ export function AgentsPanel({
   homeIdRef.current = homeId
   // U14：全面板待裁决项（底部弹窗）——跨所有已拉取的 run 聚合。普通计算
   //（不得用 useMemo——须位于提前 return 之前且避免 hooks 位点抖动；stats 规模小）
-  const awaitingItems: Array<{ runId: string; nodeId: string; title?: string }> = []
-  for (const [runId, stat] of Object.entries(stats)) {
+  // F-TERM-151：键带 homeId 后每项保留所属 home——裁决必须发往那个 home。
+  const awaitingItems: Array<{ homeId: string; runId: string; nodeId: string; title?: string }> = []
+  for (const [key, stat] of Object.entries(stats)) {
     for (const item of stat.items) {
       if (item.state === 'awaiting_confirmation') {
-        awaitingItems.push({ runId, nodeId: item.nodeId, title: item.title })
+        const { homeId: homeOfRun, runId } = splitStatKey(key)
+        awaitingItems.push({ homeId: homeOfRun, runId, nodeId: item.nodeId, title: item.title })
       }
     }
   }
 
-  /** U14 弹窗动作后重拉对应 run（statsRef 缓存会使旧值滞留） */
-  const refreshStat = async (runId: string) => {
+  /** U14 弹窗动作后重拉对应 run（statsRef 缓存会使旧值滞留）。F-TERM-151：
+   * 键带 homeId——重拉也发往 item 所属的 home。 */
+  const refreshStat = async (homeOfRun: string, runId: string) => {
     try {
-      const detail = await fetchRun(runId)
-      statsRef.current[runId] = statsOf(detail)
-      setStats(s => ({ ...s, [runId]: statsOf(detail) }))
+      const detail = await fetchRun(runId, homeOfRun)
+      const key = statKey(homeOfRun, runId)
+      statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
+      setStats(s => ({ ...s, [key]: statsOf(detail) }))
     } catch {
       // 刷新失败保留旧态——下次挂载/焦点重拉
     }
   }
 
   /** U14 信任门裁决（底部弹窗）：确认 = admin report done */
-  const confirmGateItem = async (runId: string, nodeId: string) => {
+  const confirmGateItem = async (homeOfRun: string, runId: string, nodeId: string) => {
     setGateError(null)
     try {
       await omtCall('run/report', {
-        homeId, runId, nodeId, outcome: 'done', note: '人工确认（信任门弹窗）',
+        homeId: homeOfRun, runId, nodeId, outcome: 'done', note: '人工确认（信任门弹窗）',
       })
-      await refreshStat(runId)
+      await refreshStat(homeOfRun, runId)
     } catch (err) {
       setGateError(String(err))
     }
   }
 
   /** U14 信任门裁决（底部弹窗）：打回 = ticket 重开（daemon 联动 interrupted） */
-  const rejectGateItem = async (runId: string, nodeId: string) => {
+  const rejectGateItem = async (homeOfRun: string, runId: string, nodeId: string) => {
     setGateError(null)
     try {
-      await omtCall('node/update', { homeId, nodeId, changes: { status: 'open' } })
-      await refreshStat(runId)
+      await omtCall('node/update', { homeId: homeOfRun, nodeId, changes: { status: 'open' } })
+      await refreshStat(homeOfRun, runId)
     } catch (err) {
       setGateError(String(err))
     }
@@ -525,20 +544,20 @@ export function AgentsPanel({
       </p>
       {gateError && <p className="error-banner">{gateError}</p>}
       {awaitingItems.map(item => (
-        <div className="trust-gate-popup-row" key={`${item.runId}:${item.nodeId}`}>
+        <div className="trust-gate-popup-row" key={`${item.homeId}:${item.runId}:${item.nodeId}`}>
           <span className="mono">{item.nodeId}</span>
           <span className="trust-gate-popup-title-text">{item.title ?? ''}</span>
           <button
             className="chip active"
             title="认可完成：item → done，ticket 保持 done"
-            onClick={() => void confirmGateItem(item.runId, item.nodeId)}
+            onClick={() => void confirmGateItem(item.homeId, item.runId, item.nodeId)}
           >
             确认
           </button>
           <button
             className="chip"
             title="打回：ticket 重开 → item 转 interrupted，可重新派发"
-            onClick={() => void rejectGateItem(item.runId, item.nodeId)}
+            onClick={() => void rejectGateItem(item.homeId, item.runId, item.nodeId)}
           >
             打回
           </button>
@@ -547,34 +566,62 @@ export function AgentsPanel({
     </div>
   )
   const statsRef = useRef<Record<string, RunStat>>({})
+  // F-TERM-147：每个 run 上次拉取时的签名——该 run 下各 agent 最新 exec 的
+  // `execId:status` 拼接。签名变化（worker 退出等）时重拉，runId 缓存不再
+  // 把首拉的 pending 统计永远钉死在行上。
+  const statSigsRef = useRef<Record<string, string>>({})
   // 当前节点标题一次建表（行渲染 O(1) 查询；免每行全树 DFS）
   const titleById = useMemo(() => nodeTitlesById(nodes), [nodes])
 
-  // run item 统计：对列表内出现的 runId 做 run/get 单拉；runId 缓存跨
-  // 重渲染复用（agents 重拉不重取）。
+  // run item 统计：对列表内出现的 run 做 run/get 单拉。F-TERM-151：键 =
+  // `${homeId}/${runId}`（run 编号每个 home 各自计数，跨工作区子 agent 用
+  // 它自己的 homeId 拉）。F-TERM-147：按签名重拉——不加重试轮询，agents
+  // 刷新（含 5s 静默轮询）驱动。
   useEffect(() => {
     let cancelled = false
-    const pull = (runId: string) =>
-      fetchRun(runId)
+    const pull = (homeOfRun: string, runId: string) =>
+      fetchRun(runId, homeOfRun)
         .then(detail => {
-          // 缓存写入不受 cancelled 限制：ref 跨 effect 轮次存续，同 runId
-          // 的已完成请求结果永远有效（仅渲染 setState 受过期保护）
-          statsRef.current = { ...statsRef.current, [runId]: statsOf(detail) }
-          if (cancelled) return
+          // 缓存写入不受 cancelled 限制：ref 跨 effect 轮次存续，同键的
+          // 已完成请求结果永远有效。F-TERM-147：setStats 也不受 cancelled
+          // 限制——轮次 teardown（agents/crossHomeChildren 变化）时，跳过
+          // setState 会让已入 ref 的结果被「键已缓存 + 签名未变」的下一轮
+          // 跳过，统计永远进不了 state；statsRef.current 始终是最新快照，
+          // 迟到轮次套用它没有害处（卸载后为 no-op）。
+          const key = statKey(homeOfRun, runId)
+          statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
           setStats(statsRef.current)
         })
         .catch(() => {
-          /* 统计是展示增强——失败留白 */
+          /* 统计是展示增强——失败留白（F-TERM-151：跨工作区 home 未打开/
+           * 不在凭据范围内也走这里，行上保持空白、不报错） */
         })
+    // 签名表：run 键 → 该 run 下各 agent 最新 exec 的 `execId:status` 拼接
+    const sigs = new Map<string, string>()
+    const note = (homeOfAgent: string, runId: string, execId: string, status: string) => {
+      const key = statKey(homeOfAgent, runId)
+      sigs.set(key, `${sigs.get(key) ?? ''}|${execId}:${status}`)
+    }
     for (const agent of agents) {
       const exec = latestExecOf(agent)
-      const runId = exec?.runId
-      if (!runId || statsRef.current[runId]) continue
-      void pull(runId)
+      if (exec?.runId) note(homeId, exec.runId, exec.execId, agent.status)
+    }
+    for (const entry of crossHomeChildren) {
+      const exec = latestExecOf(entry.agent)
+      if (exec?.runId) note(entry.homeId, exec.runId, exec.execId, entry.agent.status)
+    }
+    for (const [key, sig] of sigs) {
+      if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
+      const { homeId: homeOfRun, runId } = splitStatKey(key)
+      statSigsRef.current[key] = sig
+      void pull(homeOfRun, runId)
     }
     // U14 兜底扫描（F-U14-5）：信任门可由外部执行者（CLI/其他 MCP 客户端）
     // 触发，agents 列表无对应记录——对 home 的 running run 再拉一遍详情
     //（信任门 item 只出现在 running run；失败静默）。
+    // F-TERM-147：running run 也按签名规则刷新——挂有 agent 的用上面的
+    // agent 签名；无 agent 记录（外部执行者）用 run 状态本身，状态翻转
+    // （running → completed）也能触发重拉，不再被缓存挡住。
     void omtCall<{ runs?: Array<{ runId?: string; status: string }> }>('run/list', { homeId })
       .then(list => {
         if (cancelled) return
@@ -582,15 +629,19 @@ export function AgentsPanel({
         // 首版读 `run.id` 恒 undefined，测试 mock 同错自洽绿、真实数据静默失败
         for (const run of list.runs ?? []) {
           const runId = run.runId
-          if (run.status !== 'running' || !runId || statsRef.current[runId]) continue
-          void pull(runId)
+          if (run.status !== 'running' || !runId) continue
+          const key = statKey(homeId, runId)
+          const sig = sigs.get(key) ?? `list:${run.status}`
+          if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
+          statSigsRef.current[key] = sig
+          void pull(homeId, runId)
         }
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [agents, fetchRun, homeId])
+  }, [agents, crossHomeChildren, fetchRun, homeId])
 
   // §41：降级横幅（空列表分支与列表分支共用）。条件包含 corruptAgents——单个
   // agent 损坏时 parseFailed 也为真，但横幅不依赖这一点
@@ -734,7 +785,7 @@ export function AgentsPanel({
   // review F7（P-10）：确认框里显示的已认领项总数（拉不到 run 详情的 agent 不计入）
   const activeClaimed = groups.active.reduce<number | null>((sum, a) => {
     const exec = latestExecOf(a)
-    const stat = exec?.runId ? stats[exec.runId] : undefined
+    const stat = exec?.runId ? stats[statKey(homeId, exec.runId)] : undefined
     if (!exec || !stat) return sum
     return (sum ?? 0) + claimedCountForExec(stat.items, exec.execId)
   }, null)
@@ -785,7 +836,7 @@ export function AgentsPanel({
     && selectedExec.role === 'takeover'
     && selected.status !== 'running'
     && selected.status !== 'starting'
-  const selectedStat = selectedExec?.runId ? stats[selectedExec.runId] : undefined
+  const selectedStat = selectedExec?.runId ? stats[statKey(homeId, selectedExec.runId)] : undefined
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
   // U14：选中 agent 的 run 中待信任门裁决的 item 数（流尾提示条）
@@ -837,9 +888,18 @@ export function AgentsPanel({
   ) => {
     const { nestedFrom = null, foreignHome = null, parentDeleted = false } = opts
     const exec = latestExecOf(agent)
-    const stat = exec?.runId ? stats[exec.runId] : undefined
+    // F-TERM-151：跨工作区行的统计键用子 agent 自己的 homeId（run 编号各
+    // home 独立计数，本地同号 run 的统计不能串过来）
+    const statHome = foreignHome ?? homeId
+    const stat = exec?.runId ? stats[statKey(statHome, exec.runId)] : undefined
     const claimed = exec && stat ? claimedCountForExec(stat.items, exec.execId) : null
-    const nodeTitle = exec?.nodeId ? titleById.get(exec.nodeId) ?? null : null
+    // F-TERM-151：跨工作区行不用本地 nodes 的 titleById——工单编号也各自
+    // 计数，同号工单会串标题；改用该 run 自己的 items 标题，取不到不显示
+    const nodeTitle = exec?.nodeId
+      ? (foreignHome !== null
+        ? stat?.items.find(i => i.nodeId === exec.nodeId)?.title ?? null
+        : titleById.get(exec.nodeId) ?? null)
+      : null
     const stoppable =
       agent.attachment === 'live' && (agent.status === 'running' || agent.status === 'starting')
     const selectedClass = agent.id === selectedAgentId ? ' selected' : ''

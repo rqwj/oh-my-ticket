@@ -157,7 +157,7 @@ interface PanelProps {
   parseFailed: boolean
   selectedAgentId: string | null
   nodes: Array<{ id: string; type: string; title: string; status: string; priority: number; children?: Array<{ id: string; type: string; title: string; status: string; priority: number }> }>
-  fetchRun: (runId: string) => Promise<RunDetail>
+  fetchRun: (runId: string, homeId?: string) => Promise<RunDetail>
   eventsOf: (execId: string) => TranscriptEvent[]
   onSelectAgent: (id: string) => void
   onStopAgent: (execId: string) => void
@@ -1136,6 +1136,195 @@ async function basePanelProps(): Promise<Parameters<typeof import('../src/Agents
     onOpenHarnessSettings: noop,
   } as unknown as Parameters<typeof import('../src/AgentsPanel').AgentsPanel>[0]
 }
+
+
+// ── F-TERM-147/151：run 统计刷新与跨工作区键控 ────────────────────────────
+
+describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+    invokeMock.mockResolvedValue({})
+  })
+
+  /** 行内断言辅助：按 agent 展示名找到该行的 DOM 容器 */
+  async function rowOf(name: string): Promise<HTMLElement> {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    void AgentsPanel
+    const row = screen.getByText(name).closest('.agent-row')
+    if (!row) throw new Error(`row of ${name} not found`)
+    return row as HTMLElement
+  }
+
+  it('F-TERM-147：worker 退出后统计重拉——「完成 1」且无「未认领任何项」', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 第一次拉取（子 agent 一出现就拉）：run 尚未推进，item 全 pending
+    let detail: RunDetail = runDetail([{ state: 'pending' }])
+    const fetchRun = vi.fn(async () => detail as never)
+    const running = makeAgent('a-w', 'exec-w', {
+      status: 'running',
+      execs: [makeExec('exec-w', 'RUN-1')],
+    })
+    const base = await basePanelProps()
+    const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[running]} />)
+    await waitFor(() => expect(fetchRun).toHaveBeenCalledTimes(1))
+    // worker 退出 + run 推进（executorActor 指向该 exec）
+    detail = runDetail([{ state: 'done', executorActor: 'mcp:9/exec:exec-w' }])
+    const exited = makeAgent('a-w', 'exec-w', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-w', 'RUN-1')],
+    })
+    rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={[exited]} />)
+    // 修复前：runId 缓存挡住重拉，行上永远显示首拉的「未认领任何项」
+    await waitFor(() => expect(fetchRun).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByText(/完成 1 \/ 失败 0/)).toBeTruthy())
+    expect(screen.queryByText('未认领任何项')).toBeNull()
+  })
+
+  it('F-TERM-151：跨工作区子 agent 与本地 run 同号——fetchRun 以子 agent 的 homeId 调用，行上是它自己的统计', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 本地也有一个 RUN-1（挂在与跨工作区子 agent 相同编号的本地 run 上）
+    const master = makeAgent('a-m', 'exec-m', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-m', 'RUN-1')],
+    })
+    const cross = makeAgent('a-x', 'exec-x', {
+      status: 'exited',
+      attachment: 'none',
+      parent: { homeId: 'h_here', agentId: 'a-m' },
+      execs: [makeExec('exec-x', 'RUN-1')],
+    })
+    // 两个 home 各有一个 RUN-1：h_far 的完成 1/失败 1，h_here 的完成 1/失败 0
+    const details: Record<string, RunDetail> = {
+      h_here: runDetail([{ state: 'done', executorActor: 'mcp:1/exec:exec-m' }]),
+      h_far: runDetail([
+        { state: 'done', executorActor: 'mcp:2/exec:exec-x' },
+        { state: 'failed', executorActor: 'mcp:2/exec:exec-x' },
+      ]),
+    }
+    const fetchRun = vi.fn(async (runId: string, homeId?: string) =>
+      details[homeId ?? 'h_here'] as never)
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        homeId="h_here"
+        fetchRun={fetchRun}
+        agents={[master]}
+        crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+      />,
+    )
+    // 修复前：缓存键只有 runId，跨工作区行显示的是本地同号 run 的统计
+    await waitFor(() => expect(fetchRun).toHaveBeenCalledWith('RUN-1', 'h_far'))
+    const crossRow = await rowOf('Agent a-x')
+    expect(within(crossRow).getByText(/完成 1 \/ 失败 1/)).toBeTruthy()
+    expect(within(crossRow).queryByText(/完成 1 \/ 失败 0/)).toBeNull()
+    const masterRow = await rowOf('Agent a-m')
+    expect(within(masterRow).getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
+  })
+
+  it('F-TERM-151：跨工作区子 agent 的 nodeId 与本地工单同号——不显示本地标题，显示远端标题', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-m2', 'exec-m2')
+    const cross = makeAgent('a-x2', 'exec-x2', {
+      status: 'exited',
+      attachment: 'none',
+      parent: { homeId: 'h_here', agentId: 'a-m2' },
+      execs: [{ ...makeExec('exec-x2', 'RUN-2'), nodeId: 'TICKET-6' }],
+    })
+    const farDetail: RunDetail = {
+      run: { id: 'RUN-2', status: 'completed' },
+      items: [{ nodeId: 'TICKET-6', state: 'done', attempts: 1, title: '远端工单标题', executorActor: 'mcp:2/exec:exec-x2' }],
+    }
+    const fetchRun = vi.fn(async (_runId: string, homeId?: string) =>
+      (homeId === 'h_far' ? farDetail : runDetail([])) as never)
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        homeId="h_here"
+        fetchRun={fetchRun}
+        agents={[master]}
+        crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+        nodes={[{ id: 'TICKET-6', type: 'ticket', title: '本地工单标题', status: 'open', priority: 0 }]}
+      />,
+    )
+    // 修复前：跨工作区行用本地 titleById 查 nodeId，显示本地 TICKET-6 的标题
+    await waitFor(() => expect(screen.getByText('远端工单标题')).toBeTruthy())
+    expect(screen.queryByText('本地工单标题')).toBeNull()
+  })
+
+  it('F-TERM-151：fetchRun 对跨工作区 home 拒绝时行上留白、不报错', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-m3', 'exec-m3')
+    const cross = makeAgent('a-x3', 'exec-x3', {
+      status: 'exited',
+      attachment: 'none',
+      parent: { homeId: 'h_here', agentId: 'a-m3' },
+      execs: [makeExec('exec-x3', 'RUN-3')],
+    })
+    const fetchRun = vi.fn(async (runId: string, homeId?: string) => {
+      if (homeId === 'h_far') throw new Error('FORBIDDEN: home not in credential scope')
+      return runDetail([]) as never
+    })
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        homeId="h_here"
+        fetchRun={fetchRun}
+        agents={[master]}
+        crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+      />,
+    )
+    // 行照常渲染、统计留白（无 完成/失败、无 未认领），不出现错误横幅
+    await waitFor(() => expect(fetchRun).toHaveBeenCalledWith('RUN-3', 'h_far'))
+    const crossRow = await rowOf('Agent a-x3')
+    expect(within(crossRow).queryByText(/完成 \d/)).toBeNull()
+    expect(within(crossRow).queryByText('未认领任何项')).toBeNull()
+    expect(screen.queryByText(/FORBIDDEN/)).toBeNull()
+    expect(document.querySelector('.error-banner')).toBeNull()
+  })
+
+  it('F-TERM-151：跨工作区 run 的信任门裁决发往 item 所属的 home', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-m4', 'exec-m4')
+    const cross = makeAgent('a-x4', 'exec-x4', {
+      status: 'exited',
+      attachment: 'none',
+      parent: { homeId: 'h_here', agentId: 'a-m4' },
+      execs: [makeExec('exec-x4', 'RUN-G')],
+    })
+    let farDetail: RunDetail = {
+      run: { id: 'RUN-G', status: 'running' },
+      items: [{ nodeId: 'T-G', state: 'awaiting_confirmation', attempts: 1, title: '远端待确认' }],
+    }
+    const fetchRun = vi.fn(async (_runId: string, homeId?: string) =>
+      (homeId === 'h_far' ? farDetail : runDetail([])) as never)
+    const calls: Array<Record<string, unknown>> = []
+    invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string; params?: Record<string, unknown> }) => {
+      if (args?.method === 'run/report') {
+        calls.push(args.params ?? {})
+        farDetail = { run: { id: 'RUN-G', status: 'running' }, items: [{ nodeId: 'T-G', state: 'done', attempts: 1 }] }
+        return {}
+      }
+      return {}
+    })
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        homeId="h_here"
+        fetchRun={fetchRun}
+        agents={[master]}
+        crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+      />,
+    )
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    expect(dialog.textContent).toContain('远端待确认')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认' }))
+    // 修复前：裁决用面板当前的 homeId，会发往错误的 home
+    await waitFor(() => expect(calls.length).toBeGreaterThan(0))
+    expect(calls[0]).toMatchObject({ homeId: 'h_far', runId: 'RUN-G', nodeId: 'T-G', outcome: 'done' })
+  })
+})
 
 
 // ── U10：store 的终端会话生命周期（R13/F2）───────────────────────────────

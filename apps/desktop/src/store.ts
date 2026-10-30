@@ -2081,11 +2081,14 @@ export function useTreeStore() {
 
   // 稳定标识（[] deps，只读 activeHomeRef）：消费方把 fetchRun 放进 effect
   // 依赖时，raw flush 引起的重渲染不得反复 teardown 请求（U7 评审修复）。
-  const fetchRun = useCallback(async (runId: string) => {
-    const home = activeHomeRef.current
-    if (!home) throw new Error('no active home')
+  // F-TERM-151：可选 homeId 指明 run 所属的工作区（缺省 = 当前 home）——
+  // run 编号每个 home 各自计数，跨工作区子 agent 的统计必须查它自己的
+  // home（RunsPanel 单参调用不受影响）。
+  const fetchRun = useCallback(async (runId: string, homeId?: string) => {
+    const homeIdOfRun = homeId ?? activeHomeRef.current?.homeId
+    if (!homeIdOfRun) throw new Error('no active home')
     const detail = await omtCall<RunDetail & { run: RunSummary & { runId?: string } }>('run/get', {
-      homeId: home.homeId,
+      homeId: homeIdOfRun,
       runId,
     })
     return { ...detail, run: { ...detail.run, id: detail.run.runId ?? detail.run.id } }
