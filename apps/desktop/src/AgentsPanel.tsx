@@ -858,24 +858,16 @@ export function AgentsPanel({
       >
         <div className="agent-row-main">
           <span className="agent-name">{agentDisplayName(agent)}</span>
-          {/* U12/R29：跨 home 子 agent 的标注（不在图标栏时点名） */}
-          {foreignHome !== null && (
-            <span className="chip child-scope-chip">
-              跨工作区{knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome) ? '·工作区不在列表中' : ''}
-            </span>
-          )}
-          {/* U12：父级已删除的子 agent 升顶层时的标注 */}
-          {parentDeleted && <span className="chip child-scope-chip">父级已删除</span>}
           {/* U13/R22：接管中——只在接管 exec 存活期间标注（§89 F-TERM-115：
               已结束的接管不再挂「接管中」，入口也随之回来） */}
           {exec?.mode === 'interactive' && exec?.role === 'takeover'
             && (agent.status === 'running' || agent.status === 'starting') && (
             <span className="chip child-scope-chip">接管中</span>
           )}
-          {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
-          <OriginChip origin={exec?.launchedBy} />
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
-          {exec?.mode === 'interactive' && (
+          {/* F-TERM-143(1)：结束态的「正常退出」与 killed 并列读起来矛盾，且不
+              比状态本身多说什么——只保留有信息量的连接状态 */}
+          {exec?.mode === 'interactive' && derivedTerminalConn(agent, terminalSessions).conn !== 'exited' && (
             <span className={`chip terminal-status ts-${derivedTerminalConn(agent, terminalSessions).conn}`}>
               {TERMINAL_CONN_LABEL[derivedTerminalConn(agent, terminalSessions).conn]}
             </span>
@@ -950,19 +942,33 @@ export function AgentsPanel({
         </div>
         <div className="agent-row-sub">
           <span className="mono">{agent.harness}</span>
-          {nodeTitle && <span className="node-title">· {nodeTitle}</span>}
+          {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
+          <OriginChip origin={exec?.launchedBy} />
+          {nodeTitle && <span className="node-title">{nodeTitle}</span>}
           {stat && <span className="run-progress">完成 {stat.done} / 失败 {stat.failed}</span>}
-          {agent.status === 'failed' && exec?.failureDetail && (
-            <span className="agent-failure" title={exec.failureDetail}>
-              {/* F-EXEC-5 residue：orphan（不受控、pid 存活）不可续跑——失败
-                  说明不得承诺「可续跑」，改指路强制终止（agentUi 按此分流） */}
-              {describeFailure(exec.failureDetail, agent.attachment !== 'orphan')}
-            </span>
-          )}
           {agent.status === 'exited' && stat && claimed === 0 && (
             <span className="agent-unclaimed">未认领任何项</span>
           )}
         </div>
+        {(foreignHome !== null || parentDeleted) && (
+          <div className="agent-row-flags">
+            {/* U12/R29：跨 home 子 agent 的标注（不在图标栏时点名） */}
+            {foreignHome !== null && (
+              <span className="chip child-scope-chip">
+                跨工作区{knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome) ? '·工作区不在列表中' : ''}
+              </span>
+            )}
+            {/* U12：父级已删除的子 agent 升顶层时的标注 */}
+            {parentDeleted && <span className="chip child-scope-chip">父级已删除</span>}
+          </div>
+        )}
+        {agent.status === 'failed' && exec?.failureDetail && (
+          <div className="agent-failure" title={exec.failureDetail}>
+            {/* F-EXEC-5 residue：orphan（不受控、pid 存活）不可续跑——失败
+                说明不得承诺「可续跑」，改指路强制终止（agentUi 按此分流） */}
+            {describeFailure(exec.failureDetail, agent.attachment !== 'orphan')}
+          </div>
+        )}
       </div>
     )
   }
