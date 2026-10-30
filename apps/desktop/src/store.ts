@@ -1717,12 +1717,59 @@ export function useTreeStore() {
   }, [])
 
   // F-TERM-113：图标栏列表变化 → rail.json 镜像（master 派发闸门的数据
-  // 源；文件由 Rust 侧原子整写）。失败静默——闸门按文件现状 fail closed，
-  // 下一次列表变化会重写。
+  // 源；文件由 Rust 侧原子整写）。
+  // F-TERM-160：写入经串行链——两次快速变更的 rail_sync 在线程池里可能
+  // 乱序（旧列表覆盖新列表），链式排队保证末次落盘即最新列表。失败不再
+  // 静默：全局错误横幅说明后果（桌面端开着、主 agent 却被闸门按
+  // 「请先打开桌面端」拒绝时，用户要能看到原因），并每 5s 重试直到收敛。
+  const railSyncChainRef = useRef<Promise<void>>(Promise.resolve())
+  /** F-TERM-160：hook 存活标志——链上迟来 settle 的回调不得在卸载后 setState */
+  const railSyncAliveRef = useRef(true)
+  useEffect(() => () => { railSyncAliveRef.current = false }, [])
+  /** F-TERM-160：失败提示是否在屏（镜像）——只在翻转时 setState */
+  const railSyncNoticeShownRef = useRef(false)
+  /** F-TERM-160：上次失败的 paths——定时重试的输入；成功即清 */
+  const railSyncFailedRef = useRef<string[] | null>(null)
+  const railSyncNoticeOf = (err: unknown): string =>
+    `图标栏列表同步失败（${String(err)}）：主 agent 的跨工作区派发可能被误拒——将自动重试，也可重启桌面端`
+  const railSyncEnqueue = useCallback((paths: string[]) => {
+    railSyncChainRef.current = railSyncChainRef.current
+      .then(() =>
+        invoke('rail_sync', { paths })
+          .then(() => {
+            // 收敛：清失败标记；提示只在屏上有（本功能写下的）时才翻转——
+            // 无事可变更就不 setState（每次成功都发空更新会驱动渲染循环，
+            // F-TERM-160 调试中实测），且卸载后不再碰 state
+            railSyncFailedRef.current = null
+            if (!railSyncNoticeShownRef.current || !railSyncAliveRef.current) return
+            railSyncNoticeShownRef.current = false
+            setState(s =>
+              s.error !== null && s.error.startsWith('图标栏列表同步失败')
+                ? { ...s, error: null }
+                : s)
+          })
+          .catch(err => {
+            railSyncFailedRef.current = paths
+            if (!railSyncAliveRef.current) return
+            if (railSyncNoticeShownRef.current) return
+            railSyncNoticeShownRef.current = true
+            setState(s => ({ ...s, error: railSyncNoticeOf(err) }))
+          }))
+      .catch(() => {/* 链不因失败断裂 */})
+  }, [])
   useEffect(() => {
     if (!railSyncableRef.current) return
-    invoke('rail_sync', { paths: state.workspaces.map(w => w.path) }).catch(() => {})
-  }, [state.workspaces])
+    railSyncEnqueue(state.workspaces.map(w => w.path))
+  }, [state.workspaces, railSyncEnqueue])
+  // F-TERM-160：失败后的定时重试（列表不再变化时镜像也要能收敛——否则
+  // 用户移除工作区那一刻同步失败，闸门永远停在旧列表上）
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const paths = railSyncFailedRef.current
+      if (paths !== null) railSyncEnqueue(paths)
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [railSyncEnqueue])
 
   /** 列表变更统一落点：更新 state 同时落盘（localStorage 抛错 → 降级为不持久化）。
    * F-TERM-10：未初始化时的首个变更先补初始化（迁移）——首次成功刷新前

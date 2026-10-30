@@ -628,6 +628,88 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
     })
   })
 
+  it('F-TERM-160：快速变更串行落盘——前一次写未完成时不并发，末次写入即最新列表', async () => {
+    mockDaemon([homeA, homeB], [])
+    const railCalls = () =>
+      invokeMock.mock.calls.filter(c => c[0] === 'rail_sync') as Array<[string, { paths: string[] }]>
+    // 第一次（初始化）的 rail_sync 挂起不回——后续变更不得并发写入
+    //（门控用捕获标志：vi.fn 的实现运行时本次调用已入 mock.calls）
+    let releaseFirst!: () => void
+    let firstPending = true
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'rail_sync' && firstPending) {
+        firstPending = false
+        return new Promise<void>(resolve => { releaseFirst = resolve })
+      }
+      if (cmd === 'daemon_homes') return Promise.resolve({ homes: [homeA, homeB], homeDir: '/Users/test' })
+      if (cmd === 'daemon_reconnect') return Promise.resolve({})
+      return Promise.resolve({})
+    })
+    const { useTreeStore } = await import('../src/store')
+    const { renderHook } = await import('@testing-library/react')
+    const { result } = renderHook(() => useTreeStore())
+    await waitFor(() => expect(railCalls().length).toBe(1))
+    // 变更列表（移除一个）——挂起的首次写未完成，第二次必须排队
+    await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[1]) })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(railCalls().length, '串行：首次写未完成时不得并发发出第二次').toBe(1)
+    releaseFirst()
+    await waitFor(() => {
+      expect(railCalls().length).toBe(2)
+      expect(railCalls()[1][1].paths).toEqual(['/tmp/ws1/.omt'], '末次写入是最新列表')
+    })
+  })
+
+  it('F-TERM-160：同步失败上屏提示并定时重试，收敛后清除提示', async () => {
+    vi.useFakeTimers()
+    try {
+      mockDaemon([homeA], [])
+      const railCalls = () =>
+        invokeMock.mock.calls.filter(c => c[0] === 'rail_sync') as Array<[string, { paths: string[] }]>
+      // 序列：初始化成功 → 变更失败 → 定时重试失败 → 定时重试成功
+      const outcomes = [null, 'disk full', 'still full', null]
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'rail_sync') {
+          // vi.fn 的实现运行时本次调用已入 mock.calls——序号减一
+          const nth = railCalls().length - 1
+          const outcome = outcomes[Math.min(nth, outcomes.length - 1)]
+          return outcome === null ? Promise.resolve({}) : Promise.reject(new Error(outcome))
+        }
+        if (cmd === 'daemon_homes') return Promise.resolve({ homes: [homeA], homeDir: '/Users/test' })
+        if (cmd === 'daemon_reconnect') return Promise.resolve({})
+        return Promise.resolve({})
+      })
+      const { useTreeStore } = await import('../src/store')
+      const { renderHook } = await import('@testing-library/react')
+      const { result } = renderHook(() => useTreeStore())
+      // fake timers 下不用 waitFor（轮询定时器也被冻结）——确定性推进微任务
+      const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        }
+      }
+      await settle()
+      expect(railCalls().length, '初始化同步一次').toBe(1)
+      // 列表变更 → 同步失败：全局错误横幅点名后果与去向
+      //（列表变更 + 对齐 effect 的引用重写各触发一次 enqueue，都失败）
+      await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
+      await settle()
+      expect(result.current.state.error).toContain('图标栏列表同步失败')
+      expect(result.current.state.error).toContain('自动重试')
+      // 每 5s 定时重试；失败期间提示保留，收敛后清除（初始化那次已成功，
+      // 此处共 3 次失败：变更两次 + 重试一次）
+      for (let round = 0; result.current.state.error !== null && round < 5; round++) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+        await settle()
+      }
+      expect(result.current.state.error, '收敛后清除提示').toBeNull()
+      const lastCall = railCalls()[railCalls().length - 1]
+      expect(lastCall[1].paths, '收敛那次写的是最新（移除后）列表').toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-3：daemon_homes 拉取失败时不初始化 → 不写 rail_sync（不把空列表写给闸门）', async () => {
     invokeMock.mockReset()
     invokeMock.mockImplementation((cmd: string) => {
