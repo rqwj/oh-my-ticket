@@ -203,6 +203,11 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-153 | P2 | correctness | 桌面/启动 | `apps/desktop/src-tauri/src/daemon.rs:103`（`spawn_sidecar`）；`crates/omt-client/src/lib.rs:418`（`wait_for_descriptor`）；对照 `crates/omt-exec/src/daemon_link.rs:55-73` | 人工验收：电脑重启后首次启动桌面端，顶部报 `endpoint connect: Connection refused (os error 61)`，左侧「还没有打开的工作区」，而 daemon 其实几百毫秒后就起来了（generation 2，pid 3655）。原因：重启残留旧 descriptor，`live_descriptor` 判死后 `spawn_sidecar` 拉起 daemon，但 `wait_for_descriptor` 只看文件存在，立刻返回旧 descriptor，enroll 连旧 socket 必然被拒。§39 已在 `daemon_link` 修过同一问题（`wait_for_live_descriptor`），桌面端这条路径漏了。同一轮启动里日志还有 6 个 daemon 同时拉起（pid 3645–3649、3655，5 个败在 `DAEMON_OWNS_HOME` / `DAEMON_PRESENT`），败者自行退出，无害但说明并发调用各自 spawn。窗口重新获得焦点时 `refreshHomes` 可恢复。建议：桌面端改用「等存活 descriptor」（判据与 `live_descriptor` 相同），`establish` 的失败也应在 daemon 就绪后自动重试，不依赖用户切焦点 | fixed | `b970191`：判据下沉 `omt_client::{live_descriptor, wait_for_live_descriptor}`（pid 存活 + endpoint 可连），`daemon.rs::spawn_sidecar` 与 shim 的 `daemon_link.rs` 共用、删其私有副本；`wait_for_descriptor`（只看文件存在）保留给测试助手，生产调用方仅 spawn_sidecar 且已换用存活版。omt-client 新增用例：预置指向已死 pid 的 descriptor、延迟写入存活 descriptor，断言不返回旧值（对照组展示旧实现立即吃进旧值）。顺带确认：同轮 6 个 daemon 并发拉起的来源未查明，败者自行退出无害，见 §101 备注 |
 | F-TERM-154 | P1 | correctness | 执行面/U11 / U12 / R30 | `crates/omt-exec/src/shim.rs`（`install_stop_handler`）；`crates/omt-runtime/src/cli/mod.rs:112-128`（`mcp` 装 sigwait）；`crates/omt-runtime/src/signal.rs:51-60` | 人工验收第 15 项「是」：点 Yes 后主 agent 停止，子 agent 不停（两次复现：Agent 13、TICKET-0007 的子 agent），一直跑到自然结束。临时日志确认前端全链路正确：`ask=true`，`execStop` 对主 agent 和子 agent 都调用且都返回 ok。原因：`omt mcp` 不是本地动词，会 `signal::install`（全线程屏蔽 SIGTERM/SIGINT），`exec__start` 在该进程里拉起 shim，屏蔽字跨 fork/exec 继承；shim 的处理函数永远收不到信号，`exec_stop` 的 `kill` 成功返回但什么也没发生。即**所有经主 agent 派发的 exec 都无法优雅停止**（行内终止、停止全部、R30 都受影响；harness 本身也继承屏蔽）。桌面端和 CLI `exec start` 直接拉起的不受影响，所以既有 e2e 全绿。用户要求直接修 | fixed | 70c1f3d：shim 启动时 `pthread_sigmask(SIG_UNBLOCK)` 解除 SIGTERM/SIGINT；新增真 `omt mcp` 桥的回归 `worker_dispatched_through_mcp_stops_on_request`（修复前 12s 超时失败，修复后通过）；真实应用复测：shim `ps -o sigmask` 为 0，点 Yes 后子 agent 约 1s 内 killed（killReason user） |
 | F-TERM-155 | P3 | ux | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx`（transcript 选最新 exec） | 人工验收第 18 项截图：退出接管后面板切回 transcript，但只显示接管 exec 的两行（argv + `exited · code 0 · 434.8s`）——接管期间的对话不在 transcript 里（shim 落了 `.screen`，未展示），原 worker 那次 exec 的 transcript 也不再可见（面板只看最新 exec），用户看不到完整过程。建议：切回后按 exec 分段展示（worker transcript + 接管最后一屏），或提供 exec 切换 | open | — |
+| F-TERM-156 | P3 | correctness | 执行面/run | `crates/omt-exec/src/executor.rs`（`flag_unclaimed_worker` 的 `has_other_active`） | §102：「其他活跃 exec」判定把已结束的 exec 也算进去：只看 agent 状态为 Running/Starting，再看它名下**任一历史** exec 的 runId。收尾时本 agent 自己还是 Running，所以同一 agent 重新派发到同一 run 后再次未认领退出，上一次 exec 会被当成活跃，结果保持 Exited，不提示（临时用例复现：断言 Failed 失败）。另一个 agent 正在跑别的 run、但历史 exec 碰过本 run 时同样被挡。修法：只看未结束的 exec | fixed | `9261dea`：`has_other_active` 只看 Running/Starting agent 的**当前 exec**（`last_exec_id` 指向者，缺省取末位）——已结束的历史 exec 不再挡判定。单测复现（E1 已 exit 0、E2 重新派发同 run 再未认领 → 现 Failed），F-TERM-146 既有 e2e 全过 |
+| F-TERM-157 | P3 | correctness | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（`run/list` 兜底扫描） | §102：修复文档 F-TERM-147 第 6 步未达成。无 agent 记录的 run 签名恒为 `list:running`，缓存后不再重拉；循环先跳过非 running，所以注释和台账说的「running → completed 触发重拉」走不到。外部执行者的 run 在首拉后才进入 `awaiting_confirmation` 时，信任门弹窗不出现；已弹出的项在 run 结束后也不更新。与修复前行为相同，不是回归。修法：无 agent 的 running run 每轮 effect 都重拉，弹窗中的 run 结束时再拉一次 | fixed | `ae6bc8c`：无 agent 记录的 running run 不进签名缓存、每轮兜底扫描都重拉；扫描发现上一轮拉过的 run 不再 running（或缓存里仍挂待确认项）时再拉一次收口，`list:<status>` 落定后不再重拉。两个新用例（首拉后出现待确认 → 弹窗出现；run 结束 → 弹窗收口）均在旧代码上失败核实 |
+| F-TERM-158 | P3 | correctness | 桌面/U5 | `apps/desktop/src/AgentsPanel.tsx`（`pull` 与 `statSigsRef`） | §102：签名在 `pull` 发出前写入。已有缓存的 run 在 worker 退出那一刻 `run/get` 失败时，新签名已记下，之后不再重试，行上停留在旧统计（如「未认领任何项」），直到签名再变。代码阅读得出，未复现。修法：`catch` 里删掉该键的签名 | fixed | `ae6bc8c`：`pull` 的 `catch` 删掉该键的签名——失败不落定，下一轮 effect 重拉（顺带让 F-TERM-157 的收口拉在失败后也能重试）。用例：worker 退出瞬间 run/get 失败 → 恢复后重试并更新统计（旧代码上失败核实） |
+| F-TERM-159 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`fetchRun`）；`crates/omt-runtime/src/dispatch.rs`（home scope）；`apps/desktop/src-tauri/src/state.rs`（`call`） | §102：待复测确认。桌面端凭据的 home 范围在 enroll 时确定，`call` 不处理 `requiresRehandshake`。目标工作区由 master 走 KTD13 声明、桌面端本轮没打开过时，`run/get` 预计返回 `FORBIDDEN home-not-scoped`，行上统计和标题空白（不串号），且每次 agents 刷新都重试失败。F-TERM-151 的测试 mock 了 `fetchRun`，没有覆盖这条路径。修法方向：遇到 `requiresRehandshake` 时重握手一次 | fixed | `c295df9`：`DaemonSession::call` 新增手臂——FORBIDDEN/NOT_FOUND 带 `requiresRehandshake:true`（判据与 CLI 的 `home_scope_rehandshake_hint` 同源，`daemon.rs` 持有并单测）时丢弃缓存会话、重握手、重试一次；鉴权拒绝发生在执行前，重放安全；不带提示的拒绝原样上抛、不重握手。接线级测试用假 daemon（首条业务调用回带提示的 FORBIDDEN → 重握手后重试成功；不带提示 → 上抛且只握手一次），禁用手臂后失败核实 |
+| F-TERM-160 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（rail 同步 effect） | §102：`rail_sync` 失败被静默吞掉，下次列表变化才重写。桌面端开着时，master 仍被拒并提示「请先打开桌面端」，用户看不到原因。另外两次快速变更的 `rail_sync` 在线程池里可能乱序，旧列表可能覆盖新列表。代码阅读得出，未复现。修法：失败时提示并重试，写入按顺序串行 | fixed | `091884c`：rail_sync 写入经 promise 链串行（末次写入即最新列表）；失败不再静默——全局错误横幅说明后果与去向，5s 定时经同一链重试上次失败的 paths 直到收敛；成功路径只在提示确实在屏时才 setState（无条件空 setState 会驱动渲染循环，调试中实测并修复）。两个新用例（挂起的首次写不并发、失败序列提示+重试+收敛清提示，fake timers）。§102 测试缺口另由 `1865a53` 补齐（F-113 的无新 run/agent 断言、已开他区用例、F-146 用户停止 e2e） |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3342,3 +3347,37 @@ F-TERM-103 是一行修复（resume 同样调用 denial），建议合并前顺�
 - F-TERM-145 只覆盖 pi/omp（omp 同 schema 一起覆盖）；opencode 不在本项范围。
 - F-TERM-113 的镜像文件由桌面端写入：非桌面场景（只跑 CLI/DSH、从未开过桌面端）下 rail.json 缺失，master 派发会按 fail closed 拒绝——主 agent 本就只由桌面端拉起，正常使用不受影响（计划文档已记录）。
 - GUI 内的复测（计划文档「修完后交给用户复测」一节 6 项）由用户在 `~/omt-accept-bc/` 环境执行。
+
+### §102. §101 修复的 review（2026-10-30）
+
+范围：`1a63ef3..272bbfb`，实现方 GLM-5.3。全部代码已通读，并重跑了全量检查。
+
+**结果：** `cargo test --workspace` 655 通过、0 失败；clippy、fmt 通过；desktop vitest 398/398，`pnpm build` 通过。§101 里「见提交后全量验证」一句以此为准。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-153 | 通过。`wait_for_descriptor` 已无生产调用方。并发拉起 daemon 的来源仍未查明，待复测看日志 |
+| F-TERM-147 + 151 | 主体通过。跨工作区行不可选中，`selectedStat` 按本地 home 取键是对的。遗留 F-TERM-157、158、159 |
+| F-TERM-145 | 通过。`drain_readers` 在 `classify` 之前，读线程不会漏掉 `agent_end`；`describeFailure` 原样显示 detail |
+| F-TERM-146 | 主体通过，四种不误伤场景成立。遗留 F-TERM-156 |
+| F-TERM-113 | 通过。`exec_start` 只有 `resolve_home` 一条解析路径，三个分支都在声明前判定；真实应用已写出 `rail.json`，内容是 home 路径，`rail_sync` 无权限问题。遗留 F-TERM-160 |
+
+**测试缺口：** F-TERM-113 的 e2e 注释写「不产生新 run / 新 agent」，但没有断言；另一个已开工作区不在列表的情况没有单独用例，它和主 agent 自己的工作区走同一分支。F-TERM-146 没有用户停止的 e2e，靠 `classify` 优先级和单测覆盖。
+
+F-TERM-156 由临时用例复现，用例在临时工作树里运行，已删除。其余新发现来自代码阅读。五项都是 P3，不挡用户复测；GUI 复测尚未进行。
+
+### §103. §102 五项 P3 的修复（2026-10-31）
+
+按 §102 逐项修复，每项一个提交：
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-156 | `9261dea` | 悬空判定的「其他活跃 exec」只看 Running/Starting agent 的当前 exec（last_exec_id 指向者） |
+| F-TERM-157 / 158 | `ae6bc8c` | 兜底扫描对无 agent 的 running run 每轮重拉、run 结束再拉一次收口；pull 失败删签名以便重试 |
+| F-TERM-159 | `c295df9` | 桌面 `call` 对带 `requiresRehandshake` 的 home 范围拒绝重握手一次并重试（与 CLI 同判据） |
+| F-TERM-160 | `091884c` | rail_sync 串行写入 + 失败上屏提示 + 5s 定时重试收敛 |
+| （测试缺口） | `1865a53` | F-113 e2e 补「无新 run/新 agent」断言与已开他区用例；F-146 补用户停止 e2e |
+
+**每项先写失败用例并核实**：156（单测，§102 的临时用例复现）、157/158（vitest，旧代码上失败）、159（假 daemon 接线级测试，禁用手臂后失败）、160（vitest；调试中还发现并修复了「成功路径无条件空 setState 驱动渲染循环」的自身缺陷——组合运行 vitest 挂死即其表现）。
+
+**没做的**：F-TERM-159 的真实场景（master 经 KTD13 声明、桌面本轮未打开该工作区）仍待 GUI 复测确认——修复按代码阅读的预判实现并做了接线级验证；F-TERM-160 的乱序保护在 JS 侧串行（invoke 顺序排队），Rust 侧 rail::save 仍有文件锁兜底。
