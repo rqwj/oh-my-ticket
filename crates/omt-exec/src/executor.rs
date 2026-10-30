@@ -207,6 +207,11 @@ pub struct ExecSession {
     /// 终止方设置的原因：exec_stop=User、watchdog=MaxDuration
     stop_reason: Mutex<Option<KillReason>>,
     terminal: Mutex<Option<Terminal>>,
+    /// F-TERM-145：pi/omp 的 agent_end 失败结论（最后一条 assistant 消息
+    /// stopReason=error 且不重试）——harness 进程仍可能 exit 0，classify
+    /// 据此把「正常退出」纠正为 Failed。成功的 agent_end 清除它（重试后
+    /// 成功）。detail 为原始 errorMessage（classify 出口统一脱敏限长）。
+    agent_failure: Mutex<Option<String>>,
 }
 
 impl ExecSession {
@@ -251,6 +256,21 @@ impl ExecSession {
             .stop_reason
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// F-TERM-145：记录/清除 agent_end 失败结论（spawn_reader 调用）
+    fn set_agent_failure(&self, detail: Option<String>) {
+        *self
+            .agent_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = detail;
+    }
+
+    fn agent_failure_detail(&self) -> Option<String> {
+        self.agent_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn kill_tree(&self, sig: i32) {
@@ -490,6 +510,7 @@ impl ExecutionManager {
             finishing: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
         });
         self.sessions
             .lock()
@@ -727,6 +748,17 @@ fn spawn_reader(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
             }
+            // F-TERM-145：pi/omp 的 agent_end 结论——模型报错时进程往往仍
+            // exit 0，失败结论在这里记下（成功收尾清除；重试/aborted 不变）
+            match omt_harness::adapters::extract_agent_outcome(&harness, &line) {
+                Some(omt_harness::adapters::AgentEndOutcome::Failed { detail }) => {
+                    session.set_agent_failure(Some(detail));
+                }
+                Some(omt_harness::adapters::AgentEndOutcome::Succeeded) => {
+                    session.set_agent_failure(None);
+                }
+                None => {}
+            }
             // U12：JSON 事件流 → 统一事件（adapters.rs；解析失败/未知
             // harness 一律回落 raw——契约是降级保证可用）
             let mut parts = omt_harness::adapters::parse_line(&harness, &line);
@@ -766,6 +798,8 @@ fn spawn_reader(
 /// F-U2-13：signal 分支优先采用已请求的 stop_reason——exec_stop 的
 /// request_stop 与 SIGTERM 之间的采样/收割窗口不得把本侧发起的终止记成
 /// external。
+/// F-TERM-145：exit 0 但 pi/omp 的 agent_end 带失败结论（模型报错、
+/// errorMessage）→ Failed(detail)——优先级仍在停止/信号之后。
 #[allow(clippy::too_many_arguments)]
 fn classify(
     session: &ExecSession,
@@ -791,6 +825,17 @@ fn classify(
         return Terminal::Killed(reason);
     }
     let code = code.unwrap_or(-1);
+    // F-TERM-145：模型报错但 harness exit 0——agent_end 的失败结论
+    //（spawn_reader 记录）优先于退出码。detail 走 sanitize_stderr_tail 的
+    // 同一脱敏并限长（errorMessage 可能带请求内容）。
+    if code == 0 {
+        if let Some(detail) = session.agent_failure_detail() {
+            let sanitized = sanitize_stderr_tail(&detail);
+            if !sanitized.is_empty() {
+                return Terminal::Failed(sanitized);
+            }
+        }
+    }
     let produced_output = session.first_event_seen.load(Ordering::Relaxed);
     if !produced_output && code != 0 && started.elapsed() < startup_window {
         let tail = std::fs::read_to_string(&session.raw_log)
@@ -2674,6 +2719,7 @@ mod tests {
             finishing: AtomicBool::new(false),
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
         };
         let terminal = classify(
             &session,
@@ -2751,6 +2797,7 @@ mod tests {
             finishing: AtomicBool::new(false),
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
         };
         let terminal = classify(
             &session,
@@ -2762,6 +2809,115 @@ mod tests {
             STARTUP_WINDOW,
         );
         assert_eq!(terminal, Terminal::Killed(KillReason::External(9)));
+    }
+
+    /// F-TERM-145：pi/omp 模型报错（agent_end 失败结论）但 harness exit 0 →
+    /// Failed(detail)；既有优先级不变——killed_by_us 仍是 Killed(User)。
+    #[test]
+    fn classify_agent_failure_overrides_exit_zero_but_not_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let agent = agents::register_agent(
+            &runtime,
+            "h_test",
+            "pi",
+            NewExec {
+                exec_id: "exec-mdfail".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let session = ExecSession {
+            exec_id: "exec-mdfail".into(),
+            agent_id: agent.id.clone(),
+            home_id: "h_test".into(),
+            harness: "pi".into(),
+            node_id: None,
+            run_id: None,
+            pid: u32::MAX,
+            pgid: i32::MAX - 1,
+            program: PathBuf::from("/bin/echo"),
+            args: vec![],
+            cwd: PathBuf::from("/"),
+            started_at_epoch_ms: agents::now_epoch_ms(),
+            raw_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-mdfail",
+                crate::layout::ExecFile::RawLog,
+            ),
+            runtime_dir: runtime.clone(),
+            mcp: McpInjection::None,
+            lease_release: None,
+            started: Instant::now(),
+            usage_totals: std::sync::Mutex::new(UsageTotals::default()),
+            harness_session_id: std::sync::Mutex::new(None),
+            events_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-mdfail",
+                crate::layout::ExecFile::Jsonl,
+            ),
+            sink: Arc::new(|_| {}),
+            seq: AtomicU64::new(0),
+            events_write: Mutex::new(()),
+            first_event_seen: AtomicBool::new(true),
+            finishing: AtomicBool::new(false),
+            stop_reason: Mutex::new(None),
+            terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
+        };
+        // 无结论：exit 0 仍正常退出
+        assert_eq!(
+            classify(
+                &session,
+                Some(0),
+                None,
+                false,
+                None,
+                session.started,
+                STARTUP_WINDOW
+            ),
+            Terminal::Exited(0)
+        );
+        // 记录失败结论（spawn_reader 的语义）→ exit 0 变 Failed，detail 原样带出
+        session.set_agent_failure(Some(
+            "OpenAI API error (400): The model `nope` does not exist".into(),
+        ));
+        let terminal = classify(
+            &session,
+            Some(0),
+            None,
+            false,
+            None,
+            session.started,
+            STARTUP_WINDOW,
+        );
+        match &terminal {
+            Terminal::Failed(detail) => assert!(detail.contains("model"), "detail: {detail}"),
+            other => panic!("exit 0 + 失败结论应为 Failed：{other:?}"),
+        }
+        // 优先级：本侧停止仍赢过失败结论
+        assert_eq!(
+            classify(
+                &session,
+                Some(0),
+                None,
+                true,
+                Some(KillReason::User),
+                session.started,
+                STARTUP_WINDOW
+            ),
+            Terminal::Killed(KillReason::User)
+        );
     }
 
     #[test]
@@ -3272,6 +3428,7 @@ mod tests {
             finishing: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
         };
         const THREADS: usize = 6;
         const PER_THREAD: usize = 150;

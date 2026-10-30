@@ -536,6 +536,66 @@ fn wait_agent_settled(ctx: &TestCtx, home: &str, agent_id: &str) -> omt_exec::ag
     }
 }
 
+/// F-TERM-145：pi 模型报错但 harness exit 0（exec-37533-1 的真实形状——
+/// 最后一条 assistant 消息 stopReason=error + errorMessage，随后
+/// agent_settled、进程正常退出）——agent 必须收口为 Failed 且 failureDetail
+/// 带模型错误，不得显示「正常退出」。
+#[test]
+fn pi_model_error_exit_zero_records_failed_with_detail() {
+    let ctx = TestCtx::spawn_named("pi-model-error");
+    let _daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(
+        &ctx,
+        concat!(
+            "echo '{\"type\":\"agent_end\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"OpenAI API error (400): The model `pi/nope` does not exist or you do not have access\"}],\"willRetry\":false}'\n",
+            "echo '{\"type\":\"agent_settled\",\"aborted\":false}'\n",
+            "exit 0",
+        ),
+    );
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child = wait_for_child(&ctx, &home, &since);
+    let settled = wait_agent_settled(&ctx, &home, &child.id);
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "模型报错 + exit 0 不得记成正常退出"
+    );
+    let detail = settled
+        .execs
+        .iter()
+        .rev()
+        .find_map(|e| e.failure_detail.clone())
+        .unwrap_or_default();
+    assert!(
+        detail.contains("does not exist"),
+        "failureDetail 应带模型错误：{detail}"
+    );
+}
+
 /// U13/R22：接管守卫——运行中 / 无会话引用的 agent 不能进入会话（服务端
 /// 硬校验，前端置灰只是提示面）。takeover_agent 在 start 之前拒绝，不发
 /// 任何 daemon RPC。

@@ -67,6 +67,60 @@ fn raw_event(text: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "raw", "stream": "stdout", "text": text })
 }
 
+/// F-TERM-145：pi/omp `agent_end` 的会话结论——最后一条 assistant 消息
+/// `stopReason == "error"` 且 `willRetry` 不为 true 时，进程随后往往仍
+/// exit 0，会话实际失败（exec-37533-1 实测：errorMessage 为
+/// `OpenAI API error (400): ... model_not_found`，exitCode 0 被记成正常
+/// 退出）。executor 据此把 classify 的 `Exited(0)` 纠正为 `Failed`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEndOutcome {
+    /// 失败结论：detail = errorMessage（可空——errorMessage 可能带请求
+    /// 内容，调用方负责脱敏与限长）。
+    Failed { detail: String },
+    /// 成功收尾（stopReason 非 error/aborted）——清除既有失败结论
+    ///（同一进程可能重试后成功）。
+    Succeeded,
+}
+
+/// 从一行事件流提取 `agent_end` 的结论（仅 pi/omp）。None = 本行不携带
+/// agent_end，或形状不足以改变既有结论（`willRetry: true` 的错误、
+/// `stopReason: "aborted"`、messages 里没有 assistant 消息）。
+pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutcome> {
+    if !matches!(provider, "pi" | "omp") {
+        return None;
+    }
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let ev = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    if ev["type"] != "agent_end" {
+        return None;
+    }
+    let last_assistant = ev["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")?;
+    match last_assistant["stopReason"].as_str() {
+        // F-TERM-145：模型报错且不重试 → 失败结论
+        Some("error") => {
+            if ev["willRetry"].as_bool().unwrap_or(false) {
+                return None; // 会重试：既不算失败，也不清除既有结论
+            }
+            let detail = last_assistant["errorMessage"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "agent 以 stopReason=error 结束（无 errorMessage）".to_string());
+            Some(AgentEndOutcome::Failed { detail })
+        }
+        // aborted 不算失败；stopReason 缺失不足以判定成功
+        Some("aborted") | None => None,
+        Some(_) => Some(AgentEndOutcome::Succeeded),
+    }
+}
+
 /// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
 /// （其事件形状 part.type 携带真实类型）；带 pi 族专有 type → pi/omp；
 /// 其余 JSON 落 raw。嗅探只认专有键，跨家同名键不误判。
@@ -474,5 +528,69 @@ mod tests {
             parse_line("omp", line),
             vec![serde_json::json!({ "kind": "error", "message": "boom" })]
         );
+    }
+
+    /// F-TERM-145：agent_end 结论提取——真实事件形状（exec-37533-1，
+    /// pi 默认模型不可用：最后一条 assistant stopReason=error、进程 exit 0）。
+    #[test]
+    fn agent_end_outcome_error_without_retry_fails() {
+        let line = r#"{"type":"agent_end","messages":[{"role":"user","content":"do it"},{"role":"assistant","stopReason":"error","errorMessage":"OpenAI API error (400): The model `nope` does not exist"}],"willRetry":false}"#;
+        assert_eq!(
+            extract_agent_outcome("pi", line),
+            Some(AgentEndOutcome::Failed {
+                detail: "OpenAI API error (400): The model `nope` does not exist".into()
+            })
+        );
+        // omp 同 schema
+        assert_eq!(
+            extract_agent_outcome("omp", line),
+            Some(AgentEndOutcome::Failed {
+                detail: "OpenAI API error (400): The model `nope` does not exist".into()
+            })
+        );
+        // errorMessage 缺失：仍是失败，占位摘要
+        let no_msg = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error"}],"willRetry":false}"#;
+        assert!(matches!(
+            extract_agent_outcome("pi", no_msg),
+            Some(AgentEndOutcome::Failed { .. })
+        ));
+    }
+
+    /// F-TERM-145：willRetry 的错误不算失败（会重试）；成功与 aborted 的
+    /// agent_end 分别清除/不改变既有结论；非 agent_end 行与 opencode 不参与。
+    #[test]
+    fn agent_end_outcome_retry_success_aborted_shapes() {
+        // willRetry: true——错误但会重试
+        let retry = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error","errorMessage":"rate limited"}],"willRetry":true}"#;
+        assert_eq!(extract_agent_outcome("pi", retry), None);
+        // 成功收尾（stopReason 非 error/aborted）→ 清除既有失败
+        let ok = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}"#;
+        assert_eq!(
+            extract_agent_outcome("pi", ok),
+            Some(AgentEndOutcome::Succeeded)
+        );
+        // aborted 不算失败，也不清除
+        let aborted = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"aborted"}],"willRetry":false}"#;
+        assert_eq!(extract_agent_outcome("pi", aborted), None);
+        // 无 assistant 消息 / 非 agent_end / opencode / 非 JSON → None
+        assert_eq!(
+            extract_agent_outcome("pi", r#"{"type":"agent_end","messages":[]}"#),
+            None
+        );
+        assert_eq!(
+            extract_agent_outcome(
+                "pi",
+                r#"{"type":"turn_end","message":{"role":"assistant","stopReason":"stop"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_agent_outcome(
+                "opencode",
+                r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error"}]}"#
+            ),
+            None
+        );
+        assert_eq!(extract_agent_outcome("pi", "plain"), None);
     }
 }
