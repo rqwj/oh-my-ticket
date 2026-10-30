@@ -203,6 +203,22 @@ pub const DAEMON_TIMEOUT_MESSAGE: &str =
     "[daemon-timeout] daemon 无响应（30s）：请求结果未知、可能已生效——\
      为避免重复提交未自动重试；请刷新确认结果后再决定是否重试（连接已丢弃，下次调用将重建）";
 
+/// F-TERM-159（KTD3 客户端半边，桌面版）：home 族调用被拒且带服务端的
+/// `requiresRehandshake: true` 提示（只有 FORBIDDEN home-not-scoped 与
+/// NOT_FOUND kind:home 带；操作族 FORBIDDEN 故意不带——重握手扩不了操作
+/// 族，带提示只会招来无限重试）。桌面凭据的 home 范围在 enroll 那一刻
+/// 固定，声明后的新 home 要重握手才能进范围。判据与 CLI 的
+/// `home_scope_rehandshake_hint`（cli/mod.rs）一致。
+pub fn home_scope_rehandshake_hint(problem: &omt_domain::error::Problem) -> bool {
+    let hint = problem
+        .details
+        .as_ref()
+        .and_then(|d| d.get("requiresRehandshake"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    hint && (problem.code == "FORBIDDEN" || problem.code == "NOT_FOUND")
+}
+
 /// Whether an IO-shaped failure means "the daemon is gone — rediscover"
 /// (legal idle exit, crash, generation rotation): connection closed /
 /// refused / broken pipe all qualify; protocol problems do not.
@@ -315,6 +331,43 @@ mod tests {
             "still one entry after second launch: {ids:?}"
         );
         assert_eq!(*desktop_entries[0], "desktop:1000");
+    }
+
+    /// F-TERM-159：requiresRehandshake 提示只认 FORBIDDEN / NOT_FOUND +
+    /// details.requiresRehandshake==true——操作族 FORBIDDEN 与不带提示的
+    /// 拒绝不得触发重握手。
+    #[test]
+    fn home_scope_rehandshake_hint_classification() {
+        use omt_domain::error::Problem;
+        let hint_problem =
+            Problem::with_details("FORBIDDEN", "home not in credential scope", |d| {
+                d.insert("requiresRehandshake".into(), true.into());
+            });
+        assert!(home_scope_rehandshake_hint(&hint_problem));
+        let not_found_hint = Problem::with_details("NOT_FOUND", "home h_x unknown", |d| {
+            d.insert("requiresRehandshake".into(), true.into());
+        });
+        assert!(home_scope_rehandshake_hint(&not_found_hint));
+        // 不带提示的 FORBIDDEN（如操作族 operation-not-granted）与其他
+        // code 带提示：都不触发。服务端不会对操作族 FORBIDDEN 带
+        // requiresRehandshake（dispatch.rs：带了只会招来无限重试），判据
+        // 不必按消息再细分。
+        let plain_forbidden = Problem::with_details("FORBIDDEN", "operation-not-granted", |d| {
+            d.insert("operations".into(), vec!["node"].into());
+        });
+        assert!(!home_scope_rehandshake_hint(&plain_forbidden));
+        let io_hinted = Problem::with_details("IO", "boom", |d| {
+            d.insert("requiresRehandshake".into(), true.into());
+        });
+        assert!(!home_scope_rehandshake_hint(&io_hinted));
+        assert!(!home_scope_rehandshake_hint(&Problem::new(
+            "FORBIDDEN",
+            "no details"
+        )));
+        assert!(!home_scope_rehandshake_hint(&Problem::new(
+            "FORBIDDEN",
+            "home not in credential scope"
+        )));
     }
 
     #[test]

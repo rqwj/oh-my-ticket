@@ -136,6 +136,34 @@ impl DaemonSession {
                     Ok(value) => Ok(value),
                 }
             }
+            Err(problem) if daemon::home_scope_rehandshake_hint(&problem) => {
+                // F-TERM-159（KTD3 客户端半边）：home 族调用被 FORBIDDEN
+                // home-not-scoped / NOT_FOUND kind:home 拒且带
+                // `requiresRehandshake: true`——桌面凭据的 home 范围在 enroll
+                // 那一刻固定，目标工作区由 master 经 KTD13 声明、桌面端本轮
+                // 没打开过时即此形态（跨工作区子 agent 行的 run/get 一直
+                // FORBIDDEN，统计空白且每轮重试失败）。鉴权拒绝发生在执行
+                // 之前，重放安全：重握手（新凭据覆盖新声明的 home）后重试
+                // 一次；重试仍拒则原样上抛（不带提示的 FORBIDDEN 走兜底，
+                // 不重握手——重握手扩不了操作族之外的范围）。
+                let (enrollment, _spawned) =
+                    daemon::discover_or_spawn_and_enroll(&self.runtime_dir)
+                        .map_err(|err| format!("re-handshake after home-scope denial: {err}"))?;
+                self.enrollment = Some(enrollment);
+                let retry = self
+                    .enrollment_mut()
+                    .expect("enrollment just established")
+                    .client
+                    .call(method, params);
+                match retry {
+                    Err(problem) if daemon::is_read_timeout(&problem.message, problem.code) => {
+                        self.enrollment = None;
+                        Err(daemon::DAEMON_TIMEOUT_MESSAGE.to_string())
+                    }
+                    Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
+                    Ok(value) => Ok(value),
+                }
+            }
             Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
         }
     }
@@ -345,6 +373,138 @@ mod tests {
             runtime_dir: dir.to_path_buf(),
         });
         shared
+    }
+
+    /// F-TERM-159：requiresRehandshake 的接线级测试。假 daemon 的第一条
+    /// 业务调用回 FORBIDDEN home-not-scoped（带/不带 requiresRehandshake
+    /// 提示）：带提示 → 丢弃旧会话、重握手、重试一次成功；不带提示 →
+    /// 原样上抛、不重握手（桌面凭据的 home 范围在 enroll 那一刻固定，
+    /// master 经 KTD13 声明的工作区正是靠这条路径进范围）。
+    #[test]
+    fn home_scope_denial_rehandshakes_once_and_retries() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("fake-f159.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake daemon");
+        std::fs::write(
+            omt_client::descriptor_path(tmp.path()),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "endpoint": socket.display().to_string(),
+                "generation": 1,
+                "pid": std::process::id(),
+                "bootToken": "f159",
+            })
+            .to_string(),
+        )
+        .expect("descriptor");
+
+        fn handle_conn(
+            stream: std::os::unix::net::UnixStream,
+            handshakes: std::sync::Arc<AtomicUsize>,
+            run_gets: std::sync::Arc<AtomicUsize>,
+            hint: std::sync::Arc<AtomicBool>,
+        ) {
+            use std::io::{BufRead, BufReader, Write};
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let Ok(clone) = stream.try_clone() else {
+                return;
+            };
+            let reader = BufReader::new(clone);
+            let mut writer = stream;
+            for line in reader.lines() {
+                // 探活连接（endpoint_live）：连上即关，读到 EOF 结束
+                let Ok(line) = line else { return };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let id = value["id"].clone();
+                let method = value["method"].as_str().unwrap_or_default().to_string();
+                let reply = if method == "handshake/request" {
+                    handshakes.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "result": {
+                            "protocolVersion": "1.0",
+                            "homes": [{ "homeId": "h_ws", "kind": "workspace", "path": "/tmp/ws/.omt" }],
+                            "credential": { "token": "t-f159", "principalId": "desktop:1" },
+                        }
+                    })
+                } else if method == "run/get" {
+                    let nth = run_gets.fetch_add(1, Ordering::SeqCst) + 1;
+                    if nth == 1 {
+                        let mut details = serde_json::json!({ "homeId": "h_far" });
+                        if hint.load(Ordering::SeqCst) {
+                            details["requiresRehandshake"] = serde_json::json!(true);
+                        }
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id, "error": {
+                                "code": -32000,
+                                "message": "home not in credential scope",
+                                "data": {
+                                    "code": "FORBIDDEN",
+                                    "message": "home not in credential scope",
+                                    "details": details,
+                                },
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "run": { "runId": "RUN-1" }, "items": [] },
+                        })
+                    }
+                } else {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                };
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+
+        let handshakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let run_gets = std::sync::Arc::new(AtomicUsize::new(0));
+        let hint = std::sync::Arc::new(AtomicBool::new(true));
+        {
+            let (handshakes, run_gets, hint) = (handshakes.clone(), run_gets.clone(), hint.clone());
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(stream) = conn else { break };
+                    let (h, r, i) = (handshakes.clone(), run_gets.clone(), hint.clone());
+                    std::thread::spawn(move || handle_conn(stream, h, r, i));
+                }
+            });
+        }
+
+        let (enrollment, _) =
+            daemon::discover_or_spawn_and_enroll(tmp.path()).expect("first enroll");
+        let mut session = DaemonSession {
+            enrollment: Some(enrollment),
+            runtime_dir: tmp.path().to_path_buf(),
+        };
+        // 带提示的 home 范围拒绝 → 重握手 + 重试一次成功
+        let value = session
+            .call(
+                "run/get",
+                serde_json::json!({ "homeId": "h_far", "runId": "RUN-1" }),
+            )
+            .expect("重握手后的重试应成功");
+        assert_eq!(value["run"]["runId"], serde_json::json!("RUN-1"), "{value}");
+        assert_eq!(run_gets.load(Ordering::SeqCst), 2, "拒绝一次 + 重试一次");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 2, "首握手 + 重握手");
+
+        // 不带提示的 FORBIDDEN：原样上抛、不重握手
+        hint.store(false, Ordering::SeqCst);
+        run_gets.store(0, Ordering::SeqCst);
+        handshakes.store(0, Ordering::SeqCst);
+        let err = session
+            .call(
+                "run/get",
+                serde_json::json!({ "homeId": "h_far", "runId": "RUN-1" }),
+            )
+            .expect_err("不带提示的拒绝必须原样上抛");
+        assert!(err.contains("home not in credential scope"), "{err}");
+        assert_eq!(run_gets.load(Ordering::SeqCst), 1, "只调用一次");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 0, "不带提示不得重握手");
     }
 
     /// §53 F-SP2-7：`handshake_homes` 的惰性重建失败必须上抛——此前 Err
