@@ -7,7 +7,8 @@
 //! **约束（review F1）**：shim 绝不能运行在 `omt` CLI 的信号屏蔽之下——CLI 的
 //! `signal::install` 会在所有线程屏蔽 SIGTERM/SIGINT 并由 sigwait 线程消费，
 //! 本模块的处理函数将永远收不到信号。CLI 必须在安装信号处理**之前**分派
-//! `exec-shim`（见 Task 8 Step 6）。
+//! `exec-shim`（见 Task 8 Step 6）；屏蔽字还会从发起方继承（`omt mcp` 派发），
+//! 所以 `install_stop_handler` 必须自行解除（F-TERM-154）。
 //!
 //! home 保活（review F5）：desktop 关闭后没有别的面访问 workspace home，静默
 //! idleQuietMs 后会被 daemon 关闭，harness 经 `omt mcp` 的认领 / 汇报随之失败
@@ -108,6 +109,14 @@ fn install_stop_handler() {
             libc::SIGINT,
             on_stop_signal as *const () as libc::sighandler_t,
         );
+        // F-TERM-154：屏蔽字跨 fork/exec 继承——经 `omt mcp`（装了 sigwait）
+        // 派发的 shim 生来屏蔽 SIGTERM/SIGINT，处理函数永远收不到信号。这里
+        // 自行解除；harness 从 shim 继承，同样恢复默认。
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
     }
 }
 

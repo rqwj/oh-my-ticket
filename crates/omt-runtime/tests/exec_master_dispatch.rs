@@ -1240,6 +1240,127 @@ fn master_stop_is_scoped_to_own_children() {
     );
 }
 
+/// F-TERM-154：经真 `omt mcp` 派发的 worker 必须能被停止。`omt mcp` 装了
+/// sigwait（全线程屏蔽 SIGTERM/SIGINT），屏蔽字跨 fork/exec 继承——shim 若不
+/// 自行解除，处理函数永远收不到停止信号。CLI `exec start` 不装 sigwait，所以
+/// 走 CLI 的用例覆盖不到这条路径，这里必须用真的 MCP 桥。
+#[test]
+fn worker_dispatched_through_mcp_stops_on_request() {
+    use std::io::{BufRead, Write};
+
+    let ctx = TestCtx::spawn_named("mcp-dispatch-stop");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    install_fake_pi_with_body(&ctx, "exec sleep 60");
+    let ticket = create_ticket_chain(&ctx, ctx.home_str());
+    let home = served_home_id(&ctx);
+    let master = seed_master_exec(&ctx, &home, "exec-sig", true);
+    let marker = format!("{home}/{master}/exec-sig");
+
+    let mut bridge = std::process::Command::new(omt_path())
+        .args([
+            "--runtime-dir",
+            ctx.runtime_dir_str(),
+            "--actor",
+            "master:exec-sig",
+            "mcp",
+        ])
+        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+        .env("OMT_MASTER_EXEC", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn omt mcp");
+    let mut stdin = bridge.stdin.take().expect("mcp stdin");
+    let mut stdout = std::io::BufReader::new(bridge.stdout.take().expect("mcp stdout"));
+    let mut call = |id: u64, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let body =
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{body}").expect("write line");
+        stdin.flush().expect("flush line");
+        loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).expect("read line") > 0,
+                "mcp stdout closed"
+            );
+            let value: serde_json::Value = serde_json::from_str(line.trim()).expect("json line");
+            if value["id"].as_u64() == Some(id) {
+                return value;
+            }
+        }
+    };
+    call(
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-dispatch-stop", "version": "0" },
+        }),
+    );
+    let since = now_ms();
+    let started = call(
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "exec__start",
+            "arguments": { "homeId": home, "harness": "pi", "nodeId": ticket },
+        }),
+    );
+    assert_ne!(started["result"]["isError"], true, "{started}");
+
+    let child = wait_for_child(&ctx, &home, &since);
+    let exec_id = child.last_exec_id.clone().expect("child exec id");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let shim_pid = loop {
+        let agent = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &child.id)
+            .unwrap()
+            .expect("child agent");
+        if let Some(pid) = agent.execs.last().and_then(|e| e.shim_pid) {
+            if matches!(agent.status, omt_exec::agents::AgentRecordStatus::Running) {
+                break pid;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "shim 身份未落档");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    omt_exec::control::stop_exec(&ctx.runtime_dir, &exec_id).expect("stop_exec");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let settled = loop {
+        let agent = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &child.id)
+            .unwrap()
+            .expect("child agent");
+        if !matches!(agent.status, omt_exec::agents::AgentRecordStatus::Running) {
+            break Some(agent);
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // 失败路径也要收掉 shim，别把 sleep 60 留给后面的用例
+    unsafe {
+        libc::kill(shim_pid as i32, libc::SIGKILL);
+    }
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+    daemon.kill();
+    let settled = settled.expect("stop_exec 后 12s 内 worker 必须停止（shim 收不到 SIGTERM？）");
+    assert!(
+        matches!(settled.status, omt_exec::agents::AgentRecordStatus::Killed),
+        "{:?}",
+        settled.status
+    );
+    assert_eq!(
+        settled.execs.last().and_then(|e| e.kill_reason.as_deref()),
+        Some("user")
+    );
+}
+
 /// §89 F-TERM-106：接管的「恢复会话」沿用原 role——待裁决期间拒绝恢复；
 /// 裁决清除后恢复产生的新 exec 仍是 takeover（拿不到 master 派发身份）。
 #[test]
