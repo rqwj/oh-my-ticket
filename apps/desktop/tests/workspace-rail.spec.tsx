@@ -584,3 +584,72 @@ describe('U1 空态与悬停提示（P3）', () => {
     expect(railIcons()[0].title).toBe('~')
   })
 })
+
+// ── F-TERM-113：图标栏列表 → rail.json 镜像（master 派发闸门的数据源）────
+
+describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
+  const railCalls = () =>
+    invokeMock.mock.calls.filter(c => c[0] === 'rail_sync') as Array<[string, { paths: string[] }]>
+  const lastRailPaths = () => railCalls()[railCalls().length - 1]?.[1]?.paths
+
+  it('首次迁移（localStorage 为空）即同步全部路径', async () => {
+    mockDaemon([homeA, homeB], [])
+    const { App } = await import('../src/App')
+    render(<App />)
+    await waitFor(() => expect(railIcons().length).toBe(2))
+    await waitFor(() => expect(railCalls().length).toBeGreaterThan(0))
+    expect(lastRailPaths()).toEqual(['/tmp/ws1/.omt', '/tmp/ws2/.omt'])
+  })
+
+  it('存量列表照常同步（存量是权威，不随 daemon 开合抖动）', async () => {
+    window.localStorage.setItem(STORED_KEY, JSON.stringify([
+      { path: '/tmp/ws1/.omt', homeId: 'h_a', name: 'ws1' },
+    ]))
+    mockDaemon([homeA, homeB], [])
+    const { App } = await import('../src/App')
+    render(<App />)
+    await waitFor(() => expect(railIcons().length).toBe(1))
+    await waitFor(() => expect(railCalls().length).toBeGreaterThan(0))
+    expect(lastRailPaths()).toEqual(['/tmp/ws1/.omt'])
+  })
+
+  it('初始化之后的每次列表变化都重写（移除条目 → 缩减后的列表）', async () => {
+    mockDaemon([homeA], [])
+    const { useTreeStore } = await import('../src/store')
+    const { renderHook } = await import('@testing-library/react')
+    const { result } = renderHook(() => useTreeStore())
+    await waitFor(() => expect(railCalls().length).toBeGreaterThan(0))
+    expect(lastRailPaths()).toEqual(['/tmp/ws1/.omt'])
+    const before = railCalls().length
+    await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
+    await waitFor(() => {
+      expect(railCalls().length).toBeGreaterThan(before)
+      expect(lastRailPaths()).toEqual([])
+    })
+  })
+
+  it('F-TERM-3：daemon_homes 拉取失败时不初始化 → 不写 rail_sync（不把空列表写给闸门）', async () => {
+    invokeMock.mockReset()
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'daemon_homes') return Promise.reject(new Error('connect ECONNREFUSED'))
+      if (cmd === 'daemon_reconnect') return Promise.resolve({})
+      return Promise.resolve({})
+    })
+    const { App } = await import('../src/App')
+    render(<App />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(railCalls()).toHaveLength(0)
+  })
+
+  it('localStorage 损坏（storage 降级）：派生出的列表照常同步', async () => {
+    // getItem 抛错 → storageBroken；daemon_homes 成功后的派生列表仍要写 rail
+    const spy = vi.spyOn(window.localStorage, 'getItem')
+      .mockImplementation(() => { throw new Error('quota') })
+    mockDaemon([homeA], [])
+    const { App } = await import('../src/App')
+    render(<App />)
+    await waitFor(() => expect(railCalls().length).toBeGreaterThan(0))
+    expect(lastRailPaths()).toEqual(['/tmp/ws1/.omt'])
+    spy.mockRestore()
+  })
+})

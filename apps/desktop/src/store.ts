@@ -647,6 +647,11 @@ export function useTreeStore() {
   const storageBrokenRef = useRef(false)
   // U1：已从存量读取或完成首次迁移（空数组也是有效存量：用户清空过列表）
   const workspacesInitRef = useRef(false)
+  // F-TERM-113：state.workspaces 已是**有效**列表（完成初始化，或 storage
+  // 降级下完成过一次派生）——此后每次变化都同步 rail.json 镜像（master
+  // 派发闸门据此拒绝向已移出图标栏的工作区派发）。F-TERM-3：daemon_homes
+  // 拉取失败时不初始化，也就不能把空列表写给闸门。
+  const railSyncableRef = useRef(false)
   // F-TERM-6：图标点击的选择序号——selectWorkspace 的慢声明完成后若用户
   // 已改选别的图标，过期结果直接丢弃（先点慢的 B、再点快的 C，最终停在 C）
   const workspaceSelectSeqRef = useRef(0)
@@ -1689,9 +1694,13 @@ export function useTreeStore() {
             const migrated = derive()
             saveStoredWorkspaces(migrated)
             workspacesInitRef.current = true
+            // F-TERM-113：首次迁移不经过 updateWorkspaces——setState 前先
+            // 置位，让监听 state.workspaces 的 rail 同步 effect 放行
+            railSyncableRef.current = true
             setState(s => ({ ...s, workspaces: migrated }))
           } else {
             workspacesInitRef.current = true
+            railSyncableRef.current = true
             setState(s => ({ ...s, workspaces: stored }))
           }
         }
@@ -1700,8 +1709,20 @@ export function useTreeStore() {
         storageBrokenRef.current = true
       }
     }
+    // F-TERM-113：storage 降级分支——state.workspaces 仍是有效列表（本次
+    // 派生），照常同步 rail（只在本函数被调用时发生，而它只在 homes 刷新
+    // 成功后调用——不会在 daemon_homes 失败时把空列表写给闸门）
+    railSyncableRef.current = true
     setState(s => ({ ...s, workspaces: derive() }))
   }, [])
+
+  // F-TERM-113：图标栏列表变化 → rail.json 镜像（master 派发闸门的数据
+  // 源；文件由 Rust 侧原子整写）。失败静默——闸门按文件现状 fail closed，
+  // 下一次列表变化会重写。
+  useEffect(() => {
+    if (!railSyncableRef.current) return
+    invoke('rail_sync', { paths: state.workspaces.map(w => w.path) }).catch(() => {})
+  }, [state.workspaces])
 
   /** 列表变更统一落点：更新 state 同时落盘（localStorage 抛错 → 降级为不持久化）。
    * F-TERM-10：未初始化时的首个变更先补初始化（迁移）——首次成功刷新前

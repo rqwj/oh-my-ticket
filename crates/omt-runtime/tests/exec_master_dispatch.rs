@@ -97,6 +97,13 @@ fn enable_terminal_master_dispatch(ctx: &TestCtx) {
         r#"{"terminalMasterDispatch": true}"#,
     )
     .unwrap();
+    seed_rail(ctx, std::slice::from_ref(&ctx.home));
+}
+
+/// F-TERM-113：预置图标栏镜像 rail.json（master 派发闸门 fail closed——
+/// 现有 master 用例必须预置，不得靠「文件缺失放行」绕过；整列表整写）。
+fn seed_rail(ctx: &TestCtx, homes: &[std::path::PathBuf]) {
+    omt_exec::rail::save(&ctx.runtime_dir, homes).expect("seed rail.json");
 }
 
 fn seed_master_exec(ctx: &TestCtx, home: &str, exec_id: &str, live: bool) -> String {
@@ -339,6 +346,8 @@ fn cross_home_master_dispatch_declares_target_and_nests() {
     let home_a = served_home_id(&ctx);
     let ticket_a = create_ticket_chain(&ctx, &home_a_path);
     let master = seed_master_exec(&ctx, &home_a, "exec-cross-m", true);
+    // F-TERM-113：跨工作区目标 B 也要在图标栏列表里（§100 第 12 项口径）
+    seed_rail(&ctx, &[homes[0].clone(), homes[1].clone()]);
     let marker = format!("{home_a}/{master}/exec-cross-m");
 
     // 跨工作区派发到 B（homeId 形态；B 此刻未被服务）
@@ -425,6 +434,8 @@ fn cross_home_dispatch_beyond_quota_names_the_workspace() {
     let home_a = served_home_id(&ctx);
     let ticket = create_ticket_chain(&ctx, &home_a_path);
     let master = seed_master_exec(&ctx, &home_a, "exec-quota-m", true);
+    // F-TERM-113：配额目标工作区也在图标栏里（先过 rail 闸门，再撞配额）
+    seed_rail(&ctx, &[homes[0].clone(), homes[8].clone()]);
     let marker = format!("{home_a}/{master}/exec-quota-m");
 
     // 声满配额：A 已占 1，再声明 home-01..home-07（declare 自动初始化空目录）
@@ -457,6 +468,161 @@ fn cross_home_dispatch_beyond_quota_names_the_workspace() {
             .contains(&overflow),
         "错误点名目标工作区：{problem}"
     );
+    daemon.kill();
+}
+
+/// F-TERM-113（用户决定 2026-10-30）：工作区从桌面端图标栏列表移除后，
+/// master 不得再往里派发——rail.json 镜像按路径判定，被拒时不产生新 run /
+/// 新 agent。已开（served）与未开（KTD13 known-homes）两条解析路径都覆盖，
+/// 加回列表后恢复。
+#[test]
+fn master_dispatch_rejected_when_workspace_off_the_rail() {
+    let (ctx, homes) = common::TestCtx::spawn_with_homes("f113-rail-off", 2);
+    let home_a_path = homes[0].display().to_string();
+    let home_b_path = homes[1].display().to_string();
+    // 初始化 B（建 ticket、登记 known-homes、拿 homeId），随后停掉它的 daemon
+    let (b_home_id, ticket_b) = {
+        let mut first = common::DaemonProcess::spawn(&ctx, &["--home", &home_b_path]);
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("daemon B");
+        let ticket = create_ticket_chain(&ctx, &home_b_path);
+        let id = overflow_known_home_id(&ctx, &home_b_path);
+        first.kill();
+        assert!(common::wait_descriptor_gone(
+            &ctx.runtime_dir,
+            std::time::Duration::from_secs(20)
+        ));
+        (id, ticket)
+    };
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", &home_a_path]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon A");
+    install_fake_pi(&ctx);
+    let home_a = served_home_id(&ctx);
+    let ticket_a = create_ticket_chain(&ctx, &home_a_path);
+    let master = seed_master_exec(&ctx, &home_a, "exec-rail-1", true);
+    let marker = format!("{home_a}/{master}/exec-rail-1");
+
+    // 已开 home（A 自己）被移出列表 → 拒绝（主 agent 所在的工作区同样适用）
+    seed_rail(&ctx, &[homes[1].clone()]); // 图标栏只剩 B
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home_a,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket_a,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(out.status.code(), Some(3), "主 home 不在列表必须拒绝");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "railWorkspace", "{problem}");
+    assert!(
+        problem["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不在桌面端列表中"),
+        "文案点名工作区：{problem}"
+    );
+
+    // 未开 home（B，KTD13 解析路径）被移出列表 → 拒绝，且 daemon 没声明它
+    seed_rail(&ctx, &[homes[0].clone()]); // 图标栏只剩 A
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &b_home_id,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket_b,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert_eq!(out.status.code(), Some(3), "未开 home 不在列表必须拒绝");
+    let problem: serde_json::Value = serde_json::from_slice(out.stderr.trim_ascii_end()).unwrap();
+    assert_eq!(problem["code"], "POLICY_DENIED", "{problem}");
+    assert_eq!(problem["details"]["field"], "railWorkspace", "{problem}");
+    // 先判后声明（§49 Q-13 同款）：被拒的请求不得在 daemon 里留下已登记的 home
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let mut client = common::TestClient::connect(&descriptor.endpoint).expect("connect");
+    let handshake = client
+        .call(
+            "handshake/request",
+            serde_json::json!({
+                "protocolVersion": "1.0",
+                "client": { "kind": "cli", "name": "f113-rail-check" },
+            }),
+        )
+        .expect("helper handshake");
+    let canonical_b = std::fs::canonicalize(&home_b_path).expect("canonicalize B");
+    let served_b = handshake["homes"]
+        .as_array()
+        .map(|list| {
+            list.iter().any(|h| {
+                h["path"]
+                    .as_str()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    == Some(canonical_b.clone())
+            })
+        })
+        .unwrap_or(false);
+    assert!(!served_b, "被拒的派发不得触发声明：{}", handshake["homes"]);
+
+    // 加回列表后派发成功（同一主 agent、同一目标 home；子 agent 落在 B）
+    seed_rail(&ctx, &[homes[0].clone(), homes[1].clone()]);
+    let since = now_ms();
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &b_home_id,
+            "exec",
+            "start",
+            "--harness",
+            "pi",
+            "--node",
+            &ticket_b,
+            "--json",
+        ],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    assert!(
+        out.status.success(),
+        "加回列表后派发应成功：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut landed = false;
+    while std::time::Instant::now() < deadline {
+        for h in omt_exec::layout::home_ids(&ctx.runtime_dir) {
+            if let Ok((agents, _)) = omt_exec::agents::list_agents(&ctx.runtime_dir, &h) {
+                if agents.iter().any(|a| {
+                    a.harness == "pi"
+                        && a.execs.first().map(|e| e.started_at.as_str()) > Some(since.as_str())
+                }) {
+                    landed = true;
+                }
+            }
+        }
+        if landed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(landed, "加回列表后子 agent 应落地（B 的 home）");
     daemon.kill();
 }
 

@@ -304,10 +304,24 @@ fn resolve_home(
                     .as_ref()
                     .is_some_and(|c| std::fs::canonicalize(&h.path).ok().as_ref() == Some(c)))
     }) {
+        // F-TERM-113：master 派发的目标工作区必须还在桌面端图标栏列表里
+        //（rail.json 镜像；非 master 的 CLI / MCP 派发不受影响）
+        if master.is_some() {
+            if let Some(denial) = rail_denial(ctx, &home.path) {
+                return Err(denial);
+            }
+        }
         return Ok((home.home_id.clone(), home.path.clone(), home.kind.clone()));
     }
     if cli_home.is_some() {
         if let Some(path) = canonical.filter(|p| p.join("omt.db").is_file()) {
+            // F-TERM-113：master 经 CLI --home 派发同样受 rail 约束（先判后
+            // 声明——被拒的请求不得在 daemon 里留下已登记的 home）
+            if master.is_some() {
+                if let Some(denial) = rail_denial(ctx, &path) {
+                    return Err(denial);
+                }
+            }
             return declare_and_resolve(ctx, &path, user_home);
         }
     }
@@ -315,14 +329,59 @@ fn resolve_home(
     // 目录里登记过的条目解析路径，再走同一声明路径（目标 daemon 打开数满
     // 时 daemon 会以 QUOTA_EXCEEDED 拒绝，这里点名工作区与配额）。仅限
     // 已校验的 master 身份；其他 MCP 调用方维持「只认已服务 homeId」。
+    // F-TERM-113：known-homes 只用于解析路径——解析出的工作区不在图标栏
+    // 列表（rail.json 镜像）同样拒绝，且在声明**之前**判。
     if master.is_some() && !wanted.contains(std::path::MAIN_SEPARATOR) {
         if let Some(path) = known_home_path_of(ctx, wanted)? {
+            if let Some(denial) = rail_denial(ctx, &path) {
+                return Err(denial);
+            }
             return declare_and_resolve(ctx, &path, user_home);
         }
     }
     Err(not_found(format!(
         "home {wanted} 不在 daemon 当前服务的 home 中"
     )))
+}
+
+/// F-TERM-113（用户决定 2026-10-30）：master 派发的 rail 闸门——工作区从
+/// 桌面端图标栏列表移除后，主 agent 不能再往里派发。按路径匹配
+/// rail.json 镜像（homeId 会轮换、可能为空，不适用）；rail.json 缺失或
+/// 损坏时 fail closed 拒绝（主 agent 只由桌面端拉起，正常使用时文件一定
+/// 存在）。非 master 的派发、桌面端自己的派发、接管、恢复会话都不经过
+/// 本闸门。
+fn rail_denial(ctx: &Ctx, home_path: &Path) -> Option<Problem> {
+    match crate::rail::contains(&ctx.runtime_dir, home_path) {
+        Ok(true) => None,
+        Ok(false) => {
+            let name = crate::executor::workspace_root_of(home_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| home_path.display().to_string());
+            Some(Problem::with_details(
+                "POLICY_DENIED",
+                format!(
+                    "工作区 {name} 不在桌面端列表中，主 agent 不能向它派发——请先在图标栏加回该工作区"
+                ),
+                |d| {
+                    d.insert("field".into(), "railWorkspace".into());
+                    d.insert("homePath".into(), home_path.display().to_string().into());
+                },
+            ))
+        }
+        Err(reason) => Some(Problem::with_details(
+            "POLICY_DENIED",
+            format!(
+                "无法确认工作区 {} 是否在桌面端列表中（{reason}）——请先打开桌面端再派发",
+                home_path.display()
+            ),
+            |d| {
+                d.insert("field".into(), "railWorkspace".into());
+                d.insert("homePath".into(), home_path.display().to_string().into());
+            },
+        )),
+    }
 }
 
 /// 声明一个已初始化（含 omt.db）的 home 并解析其 `(homeId, path, kind)`。
@@ -931,6 +990,50 @@ mod tests {
         )
         .is_ok());
         drop(stranger);
+    }
+
+    /// F-TERM-113：rail 闸门——列表内放行；不在列表 / 文件缺失 / 损坏都
+    /// 拒绝，field=railWorkspace 且文案点名工作区与处理办法。
+    #[test]
+    fn rail_gate_denies_workspaces_off_the_rail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&ws).unwrap();
+        // 缺失 → fail closed 拒绝（主 agent 只由桌面端拉起，正常时文件必在）
+        let err = rail_denial(&ctx(tmp.path()), &ws).expect("缺失必须拒绝");
+        assert_eq!(err.code, "POLICY_DENIED", "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["field"], "railWorkspace");
+        assert!(
+            err.message.contains("打开桌面端"),
+            "缺失要说明需要打开桌面端：{err:?}"
+        );
+        // 收录后放行
+        crate::rail::save(tmp.path(), std::slice::from_ref(&ws)).unwrap();
+        assert!(rail_denial(&ctx(tmp.path()), &ws).is_none(), "在列表内放行");
+        // 损坏 → fail closed 拒绝
+        std::fs::create_dir_all(crate::layout::exec_dir(tmp.path())).unwrap();
+        std::fs::write(crate::layout::rail_file(tmp.path()), "{ broken").unwrap();
+        let err = rail_denial(&ctx(tmp.path()), &ws).expect("损坏必须拒绝");
+        assert_eq!(err.code, "POLICY_DENIED");
+        assert_eq!(err.details.as_ref().unwrap()["field"], "railWorkspace");
+        // 不在列表 → 点名工作区（workspace 根 basename）与处理办法
+        crate::rail::save(tmp.path(), &[tmp.path().join("other").join(".omt")]).unwrap();
+        std::fs::create_dir_all(tmp.path().join("other").join(".omt")).unwrap();
+        let err = rail_denial(&ctx(tmp.path()), &ws).expect("不在列表必须拒绝");
+        assert_eq!(err.code, "POLICY_DENIED", "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["field"], "railWorkspace");
+        assert!(
+            err.message.contains("工作区 ws 不在桌面端列表中"),
+            "文案点名工作区：{err:?}"
+        );
+        assert!(
+            err.message.contains("图标栏加回"),
+            "文案给出处理办法：{err:?}"
+        );
+        assert_eq!(
+            err.details.as_ref().unwrap()["homePath"],
+            ws.display().to_string()
+        );
     }
 
     /// KTD7：master 派发的授权开关——terminalMasterDispatch 关闭时拒绝并指

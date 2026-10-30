@@ -124,6 +124,11 @@ pub fn desktop_settings_file(runtime_dir: &Path) -> PathBuf {
     exec_dir(runtime_dir).join("desktop.json")
 }
 
+/// F-TERM-113：桌面端图标栏工作区列表的镜像（rail.rs）。
+pub fn rail_file(runtime_dir: &Path) -> PathBuf {
+    exec_dir(runtime_dir).join("rail.json")
+}
+
 /// Q-6：跨进程派发锁的目标路径（`atomic_json::lock_exclusive` 在其 `.lock` 上加 flock）。
 pub fn launch_lock_file(runtime_dir: &Path) -> PathBuf {
     exec_dir(runtime_dir).join("launch")

@@ -275,6 +275,19 @@ pub async fn workspace_session_counts(
         .await
 }
 
+/// F-TERM-113（用户决定 2026-10-30）：把图标栏工作区列表（home 目录路径）
+/// 镜像到 `<runtime>/exec/rail.json`——master 派发闸门（omt_exec::local）
+/// 据此拒绝向已移出列表的工作区派发。图标栏列表只存在 webview 的
+/// localStorage（KTD14），派发判定在 `omt mcp` 进程里读不到它。整列表
+/// 原子整写；store 在每次列表变化（含首次初始化）时调用。
+/// agents_list 同款形态：`#[tauri::command(async)]` 让同步体跑在命令线程
+/// 池（Tauri 侧调度），本体是几 KB 的单文件原子写。
+#[tauri::command(async)]
+pub fn rail_sync(paths: Vec<String>) -> Result<(), String> {
+    let owned: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    omt_exec::rail::save(&daemon::runtime_dir(), &owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

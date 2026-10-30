@@ -115,7 +115,7 @@ flowchart LR
 - R20. 子 agent 能显示只读 transcript，按 R25 分阶段交付：第一阶段交付 claude；pi、omp、opencode 在后续阶段交付，验收前先完成各自的 spike 验证。
 - R21. 从终端发起的派发受派发策略约束。打开终端时，如果终端主 agent 的派发授权未开启，提示用户并指向派发策略设置。
 - R27. 派发策略为内嵌终端主 agent 单独设派发授权开关，按主 agent 的会话身份识别，不依赖全局 `allowFromMcp`。提示中说明：打开全局 MCP 派发会让其他 MCP 客户端也能发起无人值守的 exec。
-- R29. 主 agent 可以把 ticket 派发到图标栏里的其他工作区；目标工作区尚未在 daemon 打开时自动打开。
+- R29. 主 agent 可以把 ticket 派发到图标栏里的其他工作区；目标工作区尚未在 daemon 打开时自动打开。（2026-10-30 决定，F-TERM-113：口径取「图标栏」——工作区从图标栏列表移除后，主 agent 不再往里派发；known-homes 只用于解析路径。）
 - R30. 停止主 agent 时，如果它有运行中的子 agent，询问是否一并停止；选否时子 agent 继续运行，仍嵌套在已结束的主 agent 下。
 - R22. 子 agent 不在运行时，用户可以进入它的会话：在该子 agent 自己的面板里从只读 transcript 切换为交互终端，续接该 harness 会话；它在列表中仍留在原主 agent 下，行上显示「接管中」。子 agent 运行中时，这个入口不可用。接管期间该子 agent 视为忙碌：任何以它为目标的派发（包括 MCP 续跑）都被拒绝，直到接管终端退出且用户完成 R23 的状态裁决。
 - R23. 接管会话结束后，桌面端请用户为对应 ticket 选择状态；omt 不自动改动 ticket 状态。
@@ -232,6 +232,7 @@ flowchart LR
 - KTD11. **claude 作为 harness 接入，参照执行面设计 §3.8。** REGISTRY 新增 `claude` descriptor：版本探测、`--resume`、新字段「会话 ID 预分配参数」`--session-id`；交互模式不带 `-p` 和 stream-json，并设置 `CLAUDE_CODE_NO_FLICKER=1`。MCP 注入新增一种「附加参数」类型，写出 `<rt>/harness/claude-mcp/<execId>.json`（0600），以 `--mcp-config` 传入，server 名用 `omt-exec`，避开用户自己配置的 `omt`；不使用 `--strict-mcp-config`，以保留用户自己的 MCP。shim 目前在 `prepare` 之前就组好了参数，需要改为注入可以追加参数。会话跟踪：用 `--settings <临时文件>` 注入 SessionStart hook，hook 调用隐藏子命令 `omt exec-hook session-start`，把当前会话 ID 写回 exec 记录；恢复时使用最新会话 ID，并重新传入 mcp-config 和 settings（claude 的 `--resume` 不会带上它们）。Governs R25, R13, R22。
 - KTD12. **长时间运行的主 agent 保持 daemon 可用。** 交互模式下 shim 照常运行 keepalive，使主 agent 所在工作区不被 daemon 空闲关闭。`omt mcp` 在 socket 断开时有界重连，并重新握手，覆盖 daemon 重启或升级的情况。Governs R17, R29。
 - KTD13. **跨工作区派发（R29）。** 主 agent 的本地 exec_start 接受 known-homes 目录里登记过的目标 homeId。目标工作区还没在 daemon 打开时，由 omt-exec 的 daemon_link 在有界的临时 admin grant 下声明它，沿用 `grants.rs` 的现有模式；超出打开上限（8 个）时返回错误，并点名对应工作区和配额。Governs R29。
+  - F-TERM-113（2026-10-30 决定）：known-homes 只用于**解析路径**；master 派发在声明之前先按图标栏镜像 `<runtime>/exec/rail.json`（桌面端把 localStorage 列表的路径原子镜像到此，按路径匹配、两边 canonicalize）判定——工作区不在列表（含主 agent 自己的工作区被移除）时以 `POLICY_DENIED`/`railWorkspace` 拒绝并指引加回；文件缺失或损坏 fail closed 拒绝。非 master 的派发不受影响。
 - KTD14. **工作区列表由桌面端保存在 localStorage `omt-desktop-workspaces`。** 每项为 `{path, homeId, name}`。首次运行时从 daemon 的已打开 home 和 known-homes 中 open 的条目迁移过来；切换到某个工作区时再懒声明。图标栏规则如下：
   - 按加入顺序排列，溢出时滚动；
   - 缩写取显示名前两个字符，同缩写的图标用由路径哈希得到的颜色区分，悬停提示显示全名和上级目录；

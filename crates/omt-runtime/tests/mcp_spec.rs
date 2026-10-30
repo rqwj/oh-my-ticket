@@ -1219,6 +1219,9 @@ fn master_dispatch_gates_on_terminal_master_dispatch() {
         r#"{"terminalMasterDispatch": true}"#,
     )
     .unwrap();
+    // F-TERM-113：master 派发的目标工作区必须在图标栏镜像 rail.json 里
+    omt_exec::rail::save(&ctx.runtime_dir, std::slice::from_ref(&ctx.home))
+        .expect("seed rail.json");
     let result = call_tool(
         &mut mcp,
         "exec__start",
