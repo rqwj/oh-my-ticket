@@ -459,6 +459,9 @@ export interface TreeState {
    * 只有写超时会进提示（CF2：读超时无「可能已生效」语义，照常进 error）。
    */
   timeoutNotice: TimeoutNotice | null
+  /** F-TERM-162：rail 镜像同步失败的粘性提示——独立于 error（成功刷新
+   * 不清它），收敛（或手动关闭）后回 null；再次失败能回到屏上。 */
+  railNotice: string | null
   /** CF3：事件泵连续失败的上报（外部改动不会自动刷新）；恢复后清回 null */
   eventsStatus: EventsStatusNotice | null
   /** U8：内嵌终端会话（execId 键控；R28 状态在面板/列表行/角标三处一致） */
@@ -493,6 +496,7 @@ const INITIAL: TreeState = {
   loading: true,
   error: null,
   timeoutNotice: null,
+  railNotice: null,
   eventsStatus: null,
 }
 
@@ -737,6 +741,11 @@ export function useTreeStore() {
   /** CF2：手动关闭粘性超时提示（无自动清除路径可达时的出口）。 */
   const dismissTimeoutNotice = useCallback(() => {
     setState(s => (s.timeoutNotice === null ? s : { ...s, timeoutNotice: null }))
+  }, [])
+
+  /** F-TERM-162：手动关闭 rail 同步失败提示（自动清除依赖收敛重试）。 */
+  const dismissRailNotice = useCallback(() => {
+    setState(s => (s.railNotice === null ? s : { ...s, railNotice: null }))
   }, [])
 
   const flushPendingRaw = useCallback(() => {
@@ -1723,11 +1732,18 @@ export function useTreeStore() {
   // 静默：全局错误横幅说明后果（桌面端开着、主 agent 却被闸门按
   // 「请先打开桌面端」拒绝时，用户要能看到原因），并每 5s 重试直到收敛。
   const railSyncChainRef = useRef<Promise<void>>(Promise.resolve())
-  /** F-TERM-160：hook 存活标志——链上迟来 settle 的回调不得在卸载后 setState */
+  /** F-TERM-160：hook 存活标志——链上迟来 settle 的回调不得在卸载后
+   * setState。F-TERM-162：mount 时**重新置 true**——StrictMode 的
+   * mount→unmount→remount 之后旧写法永远是 false，tauri:dev 下提示
+   * 从不显示。 */
   const railSyncAliveRef = useRef(true)
-  useEffect(() => () => { railSyncAliveRef.current = false }, [])
-  /** F-TERM-160：失败提示是否在屏（镜像）——只在翻转时 setState */
-  const railSyncNoticeShownRef = useRef(false)
+  useEffect(() => {
+    railSyncAliveRef.current = true
+    return () => { railSyncAliveRef.current = false }
+  }, [])
+  /** F-TERM-162：railNotice 是否在屏（镜像）——成功路径只在有提示时才
+   * 发清零 setState（避免常态空更新） */
+  const railNoticeActiveRef = useRef(false)
   /** F-TERM-160：上次失败的 paths——定时重试的输入；成功即清 */
   const railSyncFailedRef = useRef<string[] | null>(null)
   const railSyncNoticeOf = (err: unknown): string =>
@@ -1737,23 +1753,22 @@ export function useTreeStore() {
       .then(() =>
         invoke('rail_sync', { paths })
           .then(() => {
-            // 收敛：清失败标记；提示只在屏上有（本功能写下的）时才翻转——
-            // 无事可变更就不 setState（每次成功都发空更新会驱动渲染循环，
-            // F-TERM-160 调试中实测），且卸载后不再碰 state
+            // 收敛：清失败标记；提示只在屏上时才发清零 setState（常态发空
+            // 更新会驱动渲染循环，F-TERM-160 调试中实测）
             railSyncFailedRef.current = null
-            if (!railSyncNoticeShownRef.current || !railSyncAliveRef.current) return
-            railSyncNoticeShownRef.current = false
+            if (!railNoticeActiveRef.current || !railSyncAliveRef.current) return
+            railNoticeActiveRef.current = false
             setState(s =>
-              s.error !== null && s.error.startsWith('图标栏列表同步失败')
-                ? { ...s, error: null }
-                : s)
+              s.railNotice !== null ? { ...s, railNotice: null } : s)
           })
           .catch(err => {
             railSyncFailedRef.current = paths
             if (!railSyncAliveRef.current) return
-            if (railSyncNoticeShownRef.current) return
-            railSyncNoticeShownRef.current = true
-            setState(s => ({ ...s, error: railSyncNoticeOf(err) }))
+            // F-TERM-162：粘性字段——成功刷新不清、清掉后再次失败能回屏，
+            // updater 值比较避免重复 setState 产生新对象
+            const text = railSyncNoticeOf(err)
+            railNoticeActiveRef.current = true
+            setState(s => (s.railNotice === text ? s : { ...s, railNotice: text }))
           }))
       .catch(() => {/* 链不因失败断裂 */})
   }, [])
@@ -2180,6 +2195,8 @@ export function useTreeStore() {
     clearWorkspaceErrors,
     /** CF2：手动关闭粘性超时提示 */
     dismissTimeoutNotice,
+    /** F-TERM-162：手动关闭 rail 同步失败提示 */
+    dismissRailNotice,
     refreshHomes,
     refreshNodes,
     // ── U5：agents / transcript 切片 ─────────────────────────────────────

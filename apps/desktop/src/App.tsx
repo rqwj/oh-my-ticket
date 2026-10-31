@@ -234,6 +234,14 @@ export function App() {
               <button className="banner-close" aria-label="关闭超时提示" onClick={store.dismissTimeoutNotice}>✕</button>
             </div>
           )}
+          {/* F-TERM-162：rail 镜像同步失败的粘性横幅——独立于 error（成功
+              刷新不清它），定时重试收敛后消失；可手动关闭 */}
+          {state.railNotice && (
+            <div className="error-banner timeout-notice" role="alert">
+              <span className="workspace-error-text">{state.railNotice}</span>
+              <button className="banner-close" aria-label="关闭图标栏同步提示" onClick={store.dismissRailNotice}>✕</button>
+            </div>
+          )}
           {/* CF3：事件泵连续失败——外部 CLI 改动不会自动刷新；恢复后消失 */}
           {state.eventsStatus && (
             <div className="warn-banner events-status-banner" role="status">

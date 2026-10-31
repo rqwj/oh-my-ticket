@@ -694,17 +694,75 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
       //（列表变更 + 对齐 effect 的引用重写各触发一次 enqueue，都失败）
       await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
       await settle()
-      expect(result.current.state.error).toContain('图标栏列表同步失败')
-      expect(result.current.state.error).toContain('自动重试')
-      // 每 5s 定时重试；失败期间提示保留，收敛后清除（初始化那次已成功，
-      // 此处共 3 次失败：变更两次 + 重试一次）
-      for (let round = 0; result.current.state.error !== null && round < 5; round++) {
+      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      expect(result.current.state.railNotice).toContain('自动重试')
+      // 每 5s 定时重试；失败期间提示保留，收敛后清除（F-TERM-162：粘性字段）
+      for (let round = 0; result.current.state.railNotice !== null && round < 5; round++) {
         await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
         await settle()
       }
-      expect(result.current.state.error, '收敛后清除提示').toBeNull()
+      expect(result.current.state.railNotice, '收敛后清除提示').toBeNull()
       const lastCall = railCalls()[railCalls().length - 1]
       expect(lastCall[1].paths, '收敛那次写的是最新（移除后）列表').toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-162：StrictMode 下失败提示仍显示（mount 重新置存活）', async () => {
+    // §104 探针：alive 只在 cleanup 置 false、mount 不置回——StrictMode 的
+    // mount→unmount→remount 之后永远是 false，tauri:dev 不显示提示
+    const { StrictMode } = await import('react')
+    mockDaemon([homeA], [])
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'rail_sync') return Promise.reject(new Error('disk full'))
+      if (cmd === 'daemon_homes') return Promise.resolve({ homes: [homeA], homeDir: '/Users/test' })
+      if (cmd === 'daemon_reconnect') return Promise.resolve({})
+      return Promise.resolve({})
+    })
+    const { useTreeStore } = await import('../src/store')
+    const { renderHook } = await import('@testing-library/react')
+    const { result } = renderHook(() => useTreeStore(), { wrapper: StrictMode })
+    await waitFor(() => expect(result.current.state.railNotice).toContain('图标栏列表同步失败'))
+  })
+
+  it('F-TERM-162：提示是粘性的——成功刷新不清、重试仍失败时回到屏上', async () => {
+    vi.useFakeTimers()
+    try {
+      mockDaemon([homeA], [])
+      let fail = true
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'rail_sync') return fail ? Promise.reject(new Error('disk full')) : Promise.resolve({})
+        if (cmd === 'daemon_homes') return Promise.resolve({ homes: [homeA], homeDir: '/Users/test' })
+        if (cmd === 'daemon_reconnect') return Promise.resolve({})
+        return Promise.resolve({})
+      })
+      const { useTreeStore } = await import('../src/store')
+      const { renderHook } = await import('@testing-library/react')
+      const { result } = renderHook(() => useTreeStore())
+      const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        }
+      }
+      await settle()
+      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      // 旧实现写在普通 error：任何成功刷新（focus 的 refreshHomes 等）都会
+      // 清掉它——粘性字段不得被清
+      await act(async () => { await result.current.refreshHomes() })
+      await settle()
+      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      // 收敛一次（提示清除），随后再次失败——提示必须能**回到**屏上
+      fail = false
+      for (let round = 0; result.current.state.railNotice !== null && round < 5; round++) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+        await settle()
+      }
+      expect(result.current.state.railNotice).toBeNull()
+      fail = true
+      await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
+      await settle()
+      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
     } finally {
       vi.useRealTimers()
     }
