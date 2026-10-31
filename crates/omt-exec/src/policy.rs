@@ -71,7 +71,13 @@ impl Default for ExecPolicy {
         Self {
             allow_from_cli: true,
             allow_from_mcp: false,
-            harnesses: vec!["pi".into(), "omp".into(), "opencode".into()],
+            // U14：claude 进默认白名单（headless 子 agent）
+            harnesses: vec![
+                "pi".into(),
+                "omp".into(),
+                "opencode".into(),
+                "claude".into(),
+            ],
             workspaces: WorkspaceScope::HomeWorkspaceOnly,
             max_concurrent: 4,
             max_duration_sec: 1800,
@@ -245,7 +251,7 @@ mod tests {
         let p = load(tmp.path()).unwrap();
         assert!(p.allow_from_cli);
         assert!(!p.allow_from_mcp);
-        assert_eq!(p.harnesses, vec!["pi", "omp", "opencode"]);
+        assert_eq!(p.harnesses, vec!["pi", "omp", "opencode", "claude"]);
         assert_eq!(p.workspaces, WorkspaceScope::HomeWorkspaceOnly);
         assert_eq!(p.max_concurrent, 4);
         assert_eq!(p.max_duration_sec, 1800);
@@ -296,7 +302,9 @@ mod tests {
         assert!(check_launch(&p, LaunchOrigin::Cli, "pi").is_ok());
         let mcp = check_launch(&p, LaunchOrigin::Mcp, "pi").unwrap_err();
         assert_eq!(mcp.field, "allowFromMcp");
-        let off_list = check_launch(&p, LaunchOrigin::Cli, "claude").unwrap_err();
+        // U14：claude 进默认白名单——CLI 派发放行；白名单外的仍拒
+        assert!(check_launch(&p, LaunchOrigin::Cli, "claude").is_ok());
+        let off_list = check_launch(&p, LaunchOrigin::Cli, "unknown-harness").unwrap_err();
         assert_eq!(off_list.field, "harnesses");
         let no_cli = ExecPolicy {
             allow_from_cli: false,

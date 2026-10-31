@@ -36,6 +36,8 @@ pub fn parse_line(provider: &str, line: &str) -> Vec<serde_json::Value> {
     match provider {
         "opencode" => parse_opencode(&ev),
         "pi" | "omp" => parse_pi_family(&ev),
+        // U14：claude stream-json（`-p --output-format stream-json --verbose`）
+        "claude" => parse_claude(&ev),
         // 未知 provider 永远走 raw 路径（descriptor 不配 json_args 即不到这）
         _ => vec![raw_event(trimmed)],
     }
@@ -59,6 +61,8 @@ pub fn extract_session_id(provider: &str, line: &str) -> Option<String> {
                 None
             }
         }
+        // U14：claude 的 session_id 是每个事件的公共字段（init 事件首见）
+        "claude" => ev["session_id"].as_str().map(str::to_string),
         _ => None,
     }
 }
@@ -67,9 +71,9 @@ fn raw_event(text: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "raw", "stream": "stdout", "text": text })
 }
 
-/// F-TERM-145：pi/omp `agent_end` 的会话结论——最后一条 assistant 消息
-/// `stopReason == "error"` 且 `willRetry` 不为 true 时，进程随后往往仍
-/// exit 0，会话实际失败（exec-37533-1 实测：errorMessage 为
+/// F-TERM-145 / U14：会话结论——pi/omp 看 `agent_end`（最后一条 assistant
+/// 消息 `stopReason == "error"` 且 `willRetry` 不为 true 时，进程随后往往
+/// 仍 exit 0，会话实际失败）；claude 看 `result` 的 `is_error`（同性质）（exec-37533-1 实测：errorMessage 为
 /// `OpenAI API error (400): ... model_not_found`，exitCode 0 被记成正常
 /// 退出）。executor 据此把 classify 的 `Exited(0)` 纠正为 `Failed`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,14 +90,31 @@ pub enum AgentEndOutcome {
 /// agent_end，或形状不足以改变既有结论（`willRetry: true` 的错误、
 /// `stopReason: "aborted"`、messages 里没有 assistant 消息）。
 pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutcome> {
-    if !matches!(provider, "pi" | "omp") {
-        return None;
-    }
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return None;
     }
     let ev = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    // U14 补充 1：claude 的 result 事件带 `is_error`——进程随后仍 exit 0，
+    // 失败结论要走 F-TERM-145 同一路径（classify 在 exit 0 时转 Failed）
+    if provider == "claude" {
+        if ev["type"] != "result" {
+            return None;
+        }
+        return match ev["is_error"].as_bool().unwrap_or(false) {
+            true => Some(AgentEndOutcome::Failed {
+                detail: ev["result"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "claude result 带 is_error（无 result 文本）".to_string()),
+            }),
+            false => Some(AgentEndOutcome::Succeeded),
+        };
+    }
+    if !matches!(provider, "pi" | "omp") {
+        return None;
+    }
     if ev["type"] != "agent_end" {
         return None;
     }
@@ -330,6 +351,84 @@ fn parse_pi_family(ev: &serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// claude (U14)
+// ---------------------------------------------------------------------------
+
+/// claude `--output-format stream-json --verbose`（2.1.310 实测形状）：
+/// 顶层 `type` 分派——`system`（init 等噪声，session_id 经
+/// [`extract_session_id`] 取）、`assistant`（content 数组的 text /
+/// tool_use 块）、`user`（tool_result 块）、`result`（收官：usage 总额）。
+/// 未知类型回落 raw（不中断流）。
+fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    match ev["type"].as_str().unwrap_or_default() {
+        "assistant" | "user" => {
+            // content 数组按块分派；user 只取 tool_result（用户回显的其余
+            // 内容是工具产物的噪声）
+            for block in ev["message"]["content"].as_array().unwrap_or(&Vec::new()) {
+                match block["type"].as_str().unwrap_or_default() {
+                    "text" if ev["type"] == "assistant" => {
+                        let text = block["text"].as_str().unwrap_or_default();
+                        if !text.is_empty() {
+                            out.push(serde_json::json!({ "kind": "assistant_text", "text": text }));
+                        }
+                    }
+                    "tool_use" => {
+                        out.push(serde_json::json!({
+                            "kind": "tool_call",
+                            "name": block["name"].as_str().unwrap_or("tool"),
+                            "input": block["input"].clone(),
+                        }));
+                    }
+                    "tool_result" => {
+                        let mut summary = block["content"].as_str().unwrap_or_default().to_string();
+                        if summary.is_empty() {
+                            summary = "(no output)".to_string();
+                        }
+                        // 与 pi 族一致：截 400 字符、去尾部换行（工具输出恒带）
+                        let summary: String = summary
+                            .chars()
+                            .take(400)
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string();
+                        out.push(serde_json::json!({
+                            "kind": "tool_result",
+                            "summary": summary,
+                            "isError": block["is_error"].as_bool().unwrap_or(false),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        // result 收官：usage 是**会话累计**（scope=cumulative，executor 的
+        // 记账取末值）；会话结论经 [`extract_agent_outcome`] 另路提取
+        "result" => {
+            let mut out = Vec::new();
+            if let Some(tokens) = ev["usage"]["input_tokens"].as_u64() {
+                let output = ev["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                // F-BENCH-20：claude 的 usage 是会话累计——cumulative 口径
+                out.push(serde_json::json!({
+                    "kind": "usage", "scope": "cumulative",
+                    "tokens": tokens + output, "cost": null,
+                }));
+            }
+            out
+        }
+        // system（init）等已知噪声与未知类型：忽略（session_id 由
+        // extract_session_id 旁路提取，不进 transcript）——但未知类型
+        // 按 U14 测试场景回落 raw，便于排查
+        "system" => Vec::new(),
+        _ => {
+            let text = ev.to_string();
+            vec![raw_event(&text)]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +617,95 @@ mod tests {
                 "kind": "usage", "scope": "message", "tokens": 17137u64, "cost": 0.0
             })]
         );
+    }
+
+    /// U14：claude stream-json 真实形状（2.1.310 `--output-format stream-json
+    /// --verbose` 采样，裁剪至关键字段）。system/init 携带会话 ID；assistant
+    /// 文本块 / tool_use / user 的 tool_result / result 收官各映射为统一
+    /// 事件；未知类型回落 raw 不中断。
+    #[test]
+    fn claude_stream_fixture_maps_to_unified_events() {
+        let init = r#"{"type":"system","subtype":"init","session_id":"sess-u14-1","cwd":"/ws","tools":["Bash"]}"#;
+        assert!(
+            parse_line("claude", init).is_empty(),
+            "init 是噪声（id 经 extract_session_id 取）"
+        );
+        assert_eq!(
+            extract_session_id("claude", init).as_deref(),
+            Some("sess-u14-1")
+        );
+
+        let text = r#"{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"CLAUDE-OK"}]},"session_id":"sess-u14-1"}"#;
+        assert_eq!(
+            parse_line("claude", text),
+            vec![serde_json::json!({ "kind": "assistant_text", "text": "CLAUDE-OK" })]
+        );
+
+        let tool_use = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo TOOLPROBE"}}]},"session_id":"sess-u14-1"}"#;
+        assert_eq!(
+            parse_line("claude", tool_use),
+            vec![
+                serde_json::json!({ "kind": "tool_call", "name": "Bash", "input": {"command": "echo TOOLPROBE"} })
+            ]
+        );
+
+        let tool_result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"TOOLPROBE\n","is_error":false}]},"session_id":"sess-u14-1"}"#;
+        assert_eq!(
+            parse_line("claude", tool_result),
+            vec![
+                serde_json::json!({ "kind": "tool_result", "summary": "TOOLPROBE", "isError": false })
+            ]
+        );
+
+        // result 收官：usage 带总额
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"done text","session_id":"sess-u14-1","usage":{"input_tokens":100,"output_tokens":50}}"#;
+        assert_eq!(
+            parse_line("claude", result),
+            vec![
+                serde_json::json!({ "kind": "usage", "scope": "cumulative", "tokens": 150u64, "cost": null })
+            ]
+        );
+
+        // 未知类型：raw 回落，不中断（text 是重新序列化的 JSON、按键序——
+        // 按语义断言）
+        let unknown = parse_line("claude", r#"{"type":"stream_event","event":"whatever"}"#);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0]["kind"], "raw");
+        assert!(unknown[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("stream_event"));
+        // 非 JSON 行：raw
+        assert_eq!(
+            parse_line("claude", "plain"),
+            vec![serde_json::json!({ "kind": "raw", "stream": "stdout", "text": "plain" })]
+        );
+    }
+
+    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论
+    /// ——claude 进程仍 exit 0，必须产出错误摘要供 classify 转 Failed；
+    /// 成功的 result 清除结论；`is_error` 缺省视为成功。
+    #[test]
+    fn claude_result_is_error_yields_agent_outcome() {
+        let err = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"API Error: 400 model not found","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", err),
+            Some(AgentEndOutcome::Failed {
+                detail: "API Error: 400 model not found".into()
+            })
+        );
+        // is_error 缺省 / false → 成功收尾（清除）
+        let ok = r#"{"type":"result","subtype":"success","result":"fine","session_id":"s"}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", ok),
+            Some(AgentEndOutcome::Succeeded)
+        );
+        // 非 result 行不参与
+        assert_eq!(
+            extract_agent_outcome("claude", r#"{"type":"assistant"}"#),
+            None
+        );
+        assert_eq!(extract_agent_outcome("claude", "plain"), None);
     }
 
     /// 错误事件（pi 族顶层 error）
