@@ -743,6 +743,21 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(turns[1].durationMs).toBe(0)
   })
 
+  it('F-TERM-169：选中的失败 agent 在详情面板显示完整 failureDetail（不截断）', async () => {
+    const { TranscriptView } = await import('../src/TranscriptView')
+    const long = 'OpenAI API error (400): The model `gpt-nope` does not exist or you do not have access to it — invalid_request_error, model_not_found. 再来一点中文内容确保超过行内截断宽度：请换一个可用模型后重新派发。'
+    const failed = makeAgent('a-f169', 'exec-f169', {
+      status: 'failed',
+      attachment: 'none',
+      execs: [{ ...makeExec('exec-f169'), failureDetail: long }],
+    })
+    render(<TranscriptView agent={failed} events={[]} />)
+    // 详情面板出现完整错误（行内单行截断 + title 悬停保持不变）
+    const detail = screen.getByText(long)
+    expect(detail).toBeTruthy()
+    expect(detail.className).toContain('t-failure-detail')
+  })
+
   it('U-VIEW 回归：store 尾窗同引用原地追加事件 → 普通视图实时更新（运行中不动 bug）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-live', 'exec-live', { status: 'running' })

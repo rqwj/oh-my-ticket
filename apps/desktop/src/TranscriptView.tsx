@@ -389,9 +389,21 @@ export function TranscriptView({
   const lastTsMs = events.length > 0 ? Number(events[events.length - 1].ts) : undefined
   const idle = live && isIdle(lastTsMs, nowTick)
   const slice = lines.slice(range.start, range.end)
+  // F-TERM-169：失败详情——行内单行截断后关键内容看不到（model_not_found、
+  // 「重新派发」的操作提示都被截掉），详情面板要给完整 failureDetail
+  //（行内 title 悬停保留）。取最新 exec 的记录值，换行原样呈现。
+  const failureDetail =
+    agent !== null && agent.status === 'failed'
+      ? [...agent.execs].reverse().find(e => e.failureDetail != null)?.failureDetail ?? null
+      : null
 
   return (
     <div className="transcript-view">
+      {failureDetail !== null && (
+        <div className="t-failure-detail" role="alert" title={failureDetail}>
+          {failureDetail}
+        </div>
+      )}
       <div className="t-header">
         <span className="agent-name">{agentDisplayName(agent)}</span>
         <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>

@@ -499,6 +499,14 @@ body {
   border: none; background: none; padding: 0; border-radius: 0; cursor: inherit;
 }
 .agent-row .terminal-status { color: var(--muted); }
+/* F-TERM-169：详情面板的完整失败详情——换行原样呈现，不截断 */
+.t-failure-detail {
+  margin: 6px 10px 0; padding: 6px 10px;
+  white-space: pre-wrap; word-break: break-word;
+  color: var(--danger); font-size: 12px;
+  border: 1px solid rgba(248, 81, 73, 0.4); border-radius: 6px;
+  max-height: 30vh; overflow-y: auto;
+}
 .agent-row .origin-chip { color: inherit; font-size: inherit; }
 .agent-status { font-size: 11px; padding: 1px 8px; flex-shrink: 0; }
 .agent-row .agent-status { display: inline-flex; align-items: center; gap: 5px; }
