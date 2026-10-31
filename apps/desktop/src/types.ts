@@ -41,6 +41,9 @@ export interface SavedFilters {
   showArchived?: boolean
   showId?: boolean
   sortOrder?: string
+  /** F-TERM-168：筛选面板折叠（默认展开；折叠时类型/状态/Archived/排序
+   * 隐藏，被隐藏的筛选仍生效，按钮带非默认标记）。随 bag 持久化。 */
+  collapsed?: boolean
 }
 
 export interface RunProgress {
