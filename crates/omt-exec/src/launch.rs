@@ -933,7 +933,11 @@ mod policy_gate_tests {
     /// F-TERM-56：claude 暂拒绝 headless 派发（终端主 agent 专属，U14 落地
     /// 子 agent 接入后移除）——被拒时不发起任何 daemon 调用；交互模式放行。
     #[test]
-    fn headless_claude_rejected_until_subagent_support_lands() {
+    /// U14：F-TERM-56 的 claude headless 闸门已移除——headless 派发不再
+    /// 以「后台派发」拒绝（原断言反向：拒绝发生在后续 daemon 调用的
+    /// unreachable 上，而非闸门文案）。
+    #[test]
+    fn headless_claude_no_longer_gated_before_daemon_calls() {
         let tmp = tempfile::tempdir().unwrap();
         let calls = std::sync::Mutex::new(Vec::<String>::new());
         let rpc = |m: &str, _p: serde_json::Value| {
@@ -944,12 +948,18 @@ mod policy_gate_tests {
         let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
         request.harness = "claude";
         let err = start(&rpc, &request).unwrap_err();
-        assert!(err.contains("后台派发"), "{err}");
-        assert!(calls.lock().unwrap().is_empty(), "拒绝时不发 daemon 调用");
-        // 交互模式放行（闸门只针对 headless）
+        assert!(
+            !err.contains("后台派发"),
+            "U14 后 headless claude 不再有前置闸门：{err}"
+        );
+        assert!(
+            !calls.lock().unwrap().is_empty(),
+            "应继续走 daemon 调用（失败来自 unreachable 而非闸门）"
+        );
+        // 交互模式同样放行
         request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
         let err = start(&rpc, &request).unwrap_err();
-        assert!(!err.contains("后台派发"), "交互式不受此闸门影响：{err}");
+        assert!(!err.contains("后台派发"), "{err}");
     }
 
     /// MCP 默认被拒，且被拒时不发出任何 daemon 调用。
