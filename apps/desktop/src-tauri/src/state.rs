@@ -50,6 +50,14 @@ use crate::daemon;
 pub struct DaemonSession {
     enrollment: Option<Enrollment>,
     runtime_dir: PathBuf,
+    /// F-TERM-164：同 home 的「重握手后仍被拒」冷却（homeId → 解禁时刻）。
+    /// 重握手只能让**已声明**的 home 进凭据范围；home 未打开（NOT_FOUND
+    /// kind:home 也带 requiresRehandshake）时重握手救不了——冷却期内直接
+    /// 上抛，不再每次调用都多一次 enroll（daemon 的凭据 Registry 12 小时
+    /// 才过期，revoke_expired 尚无调用方）。
+    rehandshake_cooldowns: std::collections::HashMap<String, std::time::Instant>,
+    /// F-TERM-164：冷却时长（生产 60s；测试注入短值）。
+    rehandshake_cooldown: std::time::Duration,
 }
 
 impl DaemonSession {
@@ -71,6 +79,8 @@ impl DaemonSession {
         Ok(Self {
             enrollment: Some(enrollment),
             runtime_dir,
+            rehandshake_cooldowns: std::collections::HashMap::new(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
         })
     }
 
@@ -137,6 +147,19 @@ impl DaemonSession {
                 }
             }
             Err(problem) if daemon::home_scope_rehandshake_hint(&problem) => {
+                // F-TERM-164：冷却期内（该 home 上次重握手后仍被拒）直接上抛
+                let home_of_call = params
+                    .get("homeId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if self
+                    .rehandshake_cooldowns
+                    .get(&home_of_call)
+                    .is_some_and(|until| std::time::Instant::now() < *until)
+                {
+                    return Err(format!("{} ({})", problem.message, problem.code));
+                }
                 // F-TERM-159（KTD3 客户端半边）：home 族调用被 FORBIDDEN
                 // home-not-scoped / NOT_FOUND kind:home 拒且带
                 // `requiresRehandshake: true`——桌面凭据的 home 范围在 enroll
@@ -159,6 +182,17 @@ impl DaemonSession {
                     Err(problem) if daemon::is_read_timeout(&problem.message, problem.code) => {
                         self.enrollment = None;
                         Err(daemon::DAEMON_TIMEOUT_MESSAGE.to_string())
+                    }
+                    // F-TERM-164：重握手后仍被拒——该 home 进冷却后再上抛
+                    Err(retry_problem) if daemon::home_scope_rehandshake_hint(&retry_problem) => {
+                        self.rehandshake_cooldowns.insert(
+                            home_of_call,
+                            std::time::Instant::now() + self.rehandshake_cooldown,
+                        );
+                        Err(format!(
+                            "{} ({})",
+                            retry_problem.message, retry_problem.code
+                        ))
                     }
                     Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
                     Ok(value) => Ok(value),
@@ -371,6 +405,8 @@ mod tests {
         *shared.guard().expect("fresh lock") = Some(DaemonSession {
             enrollment: None,
             runtime_dir: dir.to_path_buf(),
+            rehandshake_cooldowns: std::collections::HashMap::new(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
         });
         shared
     }
@@ -480,6 +516,8 @@ mod tests {
         let mut session = DaemonSession {
             enrollment: Some(enrollment),
             runtime_dir: tmp.path().to_path_buf(),
+            rehandshake_cooldowns: std::collections::HashMap::new(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
         };
         // 带提示的 home 范围拒绝 → 重握手 + 重试一次成功
         let value = session
@@ -507,6 +545,113 @@ mod tests {
         assert_eq!(handshakes.load(Ordering::SeqCst), 0, "不带提示不得重握手");
     }
 
+    /// F-TERM-164：重握手救不了的 home 范围拒绝（home 未打开，NOT_FOUND
+    /// kind:home 同样带提示）要进入冷却——同一 home 在冷却期内直接上抛，
+    /// 不再每次调用都多一次 enroll（daemon 的凭据 Registry 12 小时才过期）。
+    #[test]
+    fn hopeless_home_scope_denial_cools_down() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("fake-f164.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake daemon");
+        std::fs::write(
+            omt_client::descriptor_path(tmp.path()),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "endpoint": socket.display().to_string(),
+                "generation": 1,
+                "pid": std::process::id(),
+                "bootToken": "f164",
+            })
+            .to_string(),
+        )
+        .expect("descriptor");
+
+        // run/get 一律带提示的 FORBIDDEN（重握手也救不了——home 未打开）
+        let handshakes = std::sync::Arc::new(AtomicUsize::new(0));
+        {
+            let handshakes = handshakes.clone();
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { break };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let Ok(clone) = stream.try_clone() else {
+                        continue;
+                    };
+                    let reader = BufReader::new(clone);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            continue;
+                        };
+                        let id = value["id"].clone();
+                        let method = value["method"].as_str().unwrap_or_default().to_string();
+                        let reply = if method == "handshake/request" {
+                            handshakes.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "result": {
+                                    "protocolVersion": "1.0",
+                                    "homes": [{ "homeId": "h_ws", "kind": "workspace", "path": "/tmp/ws/.omt" }],
+                                    "credential": { "token": "t-f164", "principalId": "desktop:1" },
+                                }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "error": {
+                                    "code": -32000,
+                                    "message": "home not opened",
+                                    "data": {
+                                        "code": "NOT_FOUND",
+                                        "message": "home not opened",
+                                        "details": { "homeId": "h_far", "requiresRehandshake": true },
+                                    },
+                                }
+                            })
+                        };
+                        let _ = writeln!(stream, "{reply}");
+                    }
+                }
+            });
+        }
+
+        let (enrollment, _) =
+            daemon::discover_or_spawn_and_enroll(tmp.path()).expect("first enroll");
+        let mut session = DaemonSession {
+            enrollment: Some(enrollment),
+            runtime_dir: tmp.path().to_path_buf(),
+            rehandshake_cooldowns: std::collections::HashMap::new(),
+            rehandshake_cooldown: std::time::Duration::from_millis(120),
+        };
+        let err = session
+            .call(
+                "run/get",
+                serde_json::json!({ "homeId": "h_far", "runId": "RUN-1" }),
+            )
+            .expect_err("重握手后仍拒必须上抛");
+        assert!(err.contains("home not opened"), "{err}");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 2, "首握手 + 一次重握手");
+        // 冷却期内再调：直接上抛，不再 enroll
+        let err = session
+            .call(
+                "run/get",
+                serde_json::json!({ "homeId": "h_far", "runId": "RUN-1" }),
+            )
+            .expect_err("冷却期内必须上抛");
+        assert!(err.contains("home not opened"), "{err}");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 2, "冷却期内不得再握手");
+        // 冷却过期：恢复重握手尝试（仍拒 → 再进冷却）
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        session
+            .call(
+                "run/get",
+                serde_json::json!({ "homeId": "h_far", "runId": "RUN-1" }),
+            )
+            .expect_err("过期后重试仍拒，上抛");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 3, "过期后恢复重握手");
+    }
+
     /// §53 F-SP2-7：`handshake_homes` 的惰性重建失败必须上抛——此前 Err
     /// 被吞成 `json!([])`，rpc_bridge 据此返回 `Ok({homes: []})`：home
     /// 切换器被清空，且前端成功路径的 `error: null` 抹掉刚显示的
@@ -518,6 +663,8 @@ mod tests {
         let mut session = DaemonSession {
             enrollment: None,
             runtime_dir: PathBuf::from("/nonexistent-omt-53/runtime"),
+            rehandshake_cooldowns: std::collections::HashMap::new(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
         };
         let err = session
             .handshake_homes()
