@@ -154,6 +154,10 @@ function statsOf(detail: RunDetail): RunStat {
 /** F-TERM-161：统计重扫的定时器周期（与 agents 的 5s 静默轮询同节奏；
  * 只在还有无 agent 的 running run / 待重试拉取 / 待确认项时工作）。 */
 const RUN_SCAN_INTERVAL_MS = 5000
+/** F-TERM-165：失败重拉的指数退避——连续失败 N 次后延迟
+ * `INTERVAL * 2^(N-1)`，封顶 60s（跨工作区 home 未打开等长期失败形态
+ * 不再每 5s 一次 run/get）。 */
+const RUN_RETRY_BACKOFF_CAP_MS = 60_000
 
 /** F-TERM-151：run 统计的缓存键——run 编号与工单编号都是每个 home 各自
  * 计数，键必须带 homeId，跨工作区的同号 run 才不会串到一起。 */
@@ -593,9 +597,14 @@ export function AgentsPanel({
   const agentlessRunningRef = useRef<Set<string>>(new Set())
   /** F-TERM-158/161：存在拉取失败待重试的 run（scanOnce 开始清零，pull 的 catch 置位） */
   const retryPendingRef = useRef(false)
+  /** F-TERM-165：失败退避——run 键 → { 连续失败次数, 下次可重试时刻(ms) }。
+   * 长期失败（跨工作区 home 未打开等）不再每轮重发 run/get。 */
+  const statBackoffRef = useRef<Record<string, { fails: number; retryAt: number }>>({})
   const scanOnce = useCallback(() => {
     const { agents, crossHomeChildren, fetchRun, homeId } = scanInputsRef.current
     retryPendingRef.current = false
+    const throttled = (key: string) =>
+      (statBackoffRef.current[key]?.retryAt ?? 0) > Date.now()
     const pull = (homeOfRun: string, runId: string) =>
       fetchRun(runId, homeOfRun)
         .then(detail => {
@@ -603,6 +612,7 @@ export function AgentsPanel({
           // 永远有效；statsRef.current 始终是最新快照，迟到轮次套用没有
           // 害处（卸载后为 no-op）。
           const key = statKey(homeOfRun, runId)
+          delete statBackoffRef.current[key]
           statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
           setStats(statsRef.current)
         })
@@ -610,9 +620,17 @@ export function AgentsPanel({
           // F-TERM-158：签名在发起前已写入——失败时不清掉，「签名未变」
           // 会让之后的轮次永不重试，行上停留在旧统计（如「未认领任何项」）。
           // 删掉该键的签名并标记待重试（F-TERM-161：定时器据此继续工作）。
+          // F-TERM-165：记录退避（5s→10s→20s→40s… 封顶 60s）。
           // 统计仍是展示增强：失败留白/保留旧值（F-TERM-151：跨工作区
           // home 未打开、不在凭据范围内也走这里，行上保持空白、不报错）。
-          delete statSigsRef.current[statKey(homeOfRun, runId)]
+          const key = statKey(homeOfRun, runId)
+          const fails = (statBackoffRef.current[key]?.fails ?? 0) + 1
+          const delay = Math.min(
+            RUN_SCAN_INTERVAL_MS * 2 ** (fails - 1),
+            RUN_RETRY_BACKOFF_CAP_MS,
+          )
+          statBackoffRef.current[key] = { fails, retryAt: Date.now() + delay }
+          delete statSigsRef.current[key]
           retryPendingRef.current = true
         })
     // 签名表：run 键 → 该 run 下各 agent 最新 exec 的 `execId:status` 拼接
@@ -631,6 +649,7 @@ export function AgentsPanel({
     }
     for (const [key, sig] of sigs) {
       if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
+      if (throttled(key)) continue // F-TERM-165：退避中——不写 sig、不发请求
       const { homeId: homeOfRun, runId } = splitStatKey(key)
       statSigsRef.current[key] = sig
       void pull(homeOfRun, runId)
@@ -661,14 +680,14 @@ export function AgentsPanel({
               statSigsRef.current[key] = 'list:running'
               nextAgentless.add(key)
             }
-            void pull(homeId, runId)
+            if (!throttled(key)) void pull(homeId, runId)
           } else {
             const settled = statSigsRef.current[key] === `list:${run.status}`
             const hasAwaiting =
               statsRef.current[key]?.items.some(i => i.state === 'awaiting_confirmation') ?? false
             if (!settled && (statSigsRef.current[key] === 'list:running' || hasAwaiting)) {
               statSigsRef.current[key] = `list:${run.status}`
-              void pull(homeId, runId)
+              if (!throttled(key)) void pull(homeId, runId)
             }
           }
         }
@@ -686,6 +705,9 @@ export function AgentsPanel({
   // 待确认项的 run：结束后要收口）。全都收敛后停转，不空转 run/list。
   useEffect(() => {
     const timer = setInterval(() => {
+      // F-TERM-165：与 agents 的 5s 轮询同款可见性判定——窗口隐藏时不扫
+      //（孤儿 running run / 长期失败重试不得在后台每 5s 一次 run/list+get）
+      if (document.visibilityState !== 'visible') return
       const hasAwaiting = Object.values(statsRef.current).some(stat =>
         stat.items.some(i => i.state === 'awaiting_confirmation'))
       if (

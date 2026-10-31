@@ -1181,6 +1181,70 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     expect(screen.queryByText('未认领任何项')).toBeNull()
   })
 
+  it('F-TERM-165：窗口隐藏时定时器跳过——不再扫 run/list / run/get', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      const count = (pred: (c: unknown[]) => boolean) =>
+        invokeMock.mock.calls.filter(c => pred(c)).length
+      const runList = () => count(c => (c[1] as { method?: string })?.method === 'run/list')
+      invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
+        // 孤儿 running run：定时器一直有活干
+        if (args?.method === 'run/list')
+          return { runs: [{ runId: 'RUN-ORPHAN', status: 'running' }] }
+        return {}
+      })
+      const base = await basePanelProps()
+      render(<AgentsPanel {...base} agents={[makeAgent('a-h', 'exec-h')]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      const visibleCalls = runList()
+      expect(visibleCalls).toBeGreaterThanOrEqual(1)
+      // jsdom 默认 'visible'；切到 hidden 后定时器必须停扫（agents 轮询同款
+      // visibilityState 判定）
+      Object.defineProperty(document, 'visibilityState', {
+        value: 'hidden', configurable: true,
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      expect(runList(), '隐藏窗口不得继续扫 run/list').toBe(visibleCalls)
+      Object.defineProperty(document, 'visibilityState', {
+        value: 'visible', configurable: true,
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(runList(), '恢复可见后继续').toBeGreaterThan(visibleCalls)
+    } finally {
+      vi.useRealTimers()
+      Object.defineProperty(document, 'visibilityState', {
+        value: 'visible', configurable: true,
+      })
+    }
+  })
+
+  it('F-TERM-165：持续失败的 run/get 指数退避——60s 内不再每 5s 一次', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      // 孤儿 running run + run/get 恒失败（跨工作区 home 未打开的形态）
+      invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
+        if (args?.method === 'run/list')
+          return { runs: [{ runId: 'RUN-ORPHAN', status: 'running' }] }
+        return {}
+      })
+      const fetchRun = vi.fn(async () => {
+        throw new Error('FORBIDDEN home-not-scoped')
+      })
+      const base = await basePanelProps()
+      render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[makeAgent('a-h2', 'exec-h2')]} />)
+      // 60s：无退避时是 ~13 次（首轮 + 12 个 tick）；5→10→20→40 退避下
+      // 应是 4 次（t0、t5、t15、t35——t75 在窗外）
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun.mock.calls.length).toBeLessThanOrEqual(5)
+      expect(fetchRun.mock.calls.length).toBeGreaterThanOrEqual(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-161：定时器不空转——无待跟进的 run 时不再扫 run/list', async () => {
     vi.useFakeTimers()
     try {
