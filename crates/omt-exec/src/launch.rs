@@ -582,6 +582,16 @@ fn wait_ready(
     }
 }
 
+/// F-TERM-139：宿主 harness 的会话类环境变量名（claude 一族）。
+/// `CLAUDE_CODE_` 前缀整体命中——OMT 经 interactive_env 的注入发生在
+/// shim 内部（spawn harness 时），此处的剔除只作用于「宿主继承」。
+fn is_host_session_env(key: &str) -> bool {
+    key == "CLAUDECODE"
+        || key == "CLAUDE_PID"
+        || key == "CLAUDE_EFFORT"
+        || key.starts_with("CLAUDE_CODE_")
+}
+
 /// 以新会话（setsid）拉起 shim；stdout/stderr 写 shim.log。发起方存活时由
 /// 收割线程 wait，避免僵尸；发起方先退出则由 init/launchd 收割。
 pub fn spawn_shim(
@@ -613,6 +623,18 @@ pub fn spawn_shim(
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_err);
+    // F-TERM-139：宿主 harness 的会话类环境变量不下传——桌面端若从运行着
+    // Claude Code 的终端启动（或 launcher 跑在 master 的 mcp 进程里），
+    // CLAUDECODE / CLAUDE_CODE_* / CLAUDE_PID / CLAUDE_EFFORT 漏给子
+    // harness 会让它把 transcript 挂到宿主会话（/resume 失效）并指向宿主
+    // 的消息 socket。剔除发生在 shim 之前；OMT 自己经 interactive_env
+    // 注入的 CLAUDE_CODE_*（如 NO_FLICKER）在 shim 内 spawn harness 时
+    // 才写入——先剔除、后注入，不受影响。
+    for (key, _) in std::env::vars_os() {
+        if is_host_session_env(&key.to_string_lossy()) {
+            cmd.env_remove(&key);
+        }
+    }
     // SAFETY: setsid 只在 fork 与 exec 之间调用
     unsafe {
         cmd.pre_exec(|| {
@@ -649,6 +671,33 @@ fn terminate_shim(pid: u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::is_host_session_env;
+
+    /// F-TERM-139：宿主会话类变量名判定——claude 一族命中（含
+    /// CLAUDE_CODE_ 前缀），其余变量不命中。
+    #[test]
+    fn host_session_env_predicate_matches_claude_family_only() {
+        for hit in [
+            "CLAUDECODE",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_NO_FLICKER", // 谓词按名命中；注入在剔除之后
+        ] {
+            assert!(is_host_session_env(hit), "{hit} 应命中");
+        }
+        for miss in [
+            "CLAUDE",
+            "ANTHROPIC_API_KEY",
+            "OMT_RUNTIME_DIR",
+            "HOME",
+            "MY_CLAUDE_CODE_X",
+        ] {
+            assert!(!is_host_session_env(miss), "{miss} 不应命中");
+        }
+    }
+
     use super::*;
     use crate::agents::{self, NewExec};
 

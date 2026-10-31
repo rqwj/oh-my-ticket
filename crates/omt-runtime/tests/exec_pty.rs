@@ -108,6 +108,18 @@ fn launch(runtime: &Path, home_path: &Path) -> omt_exec::executor::ExecStartOutc
     .expect("interactive launch 应成功")
 }
 
+/// F-TERM-139：交互 claude 的 LaunchRequest（interactive_request 的 claude 变体）。
+fn claude_interactive_request<'a>(
+    runtime: &'a Path,
+    home_path: &'a Path,
+    omt_bin: &'a Path,
+) -> omt_exec::launch::LaunchRequest<'a> {
+    omt_exec::launch::LaunchRequest {
+        harness: "claude",
+        ..interactive_request(runtime, home_path, omt_bin)
+    }
+}
+
 // ── 测试客户端 ────────────────────────────────────────────────────────────
 
 struct TestClient {
@@ -946,6 +958,61 @@ fn claude_resume_argv_uses_latest_session_ref() {
         omt_exec::agents::AgentRecordStatus::Killed,
     );
     wait_socket_gone(&runtime, &second.exec_id);
+}
+
+/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——
+/// 桌面端若从运行着 Claude Code 的终端启动，漏下去的 CLAUDECODE /
+/// CLAUDE_CODE_* 等会让子 harness 把 transcript 挂到宿主会话（/resume
+/// 失效）并指向宿主的消息 socket。OMT 自己注入的 CLAUDE_CODE_NO_FLICKER
+///（interactive_env）必须保留（先剔除、后注入）。
+#[test]
+fn host_session_env_is_stripped_but_omt_injections_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) =
+        claude_setup(tmp.path(), "env > host-env-dump.txt.tmp && mv host-env-dump.txt.tmp host-env-dump.txt\nsleep 1\nexit 0");
+    // 宿主形态的会话变量（测试进程 = 宿主）
+    std::env::set_var("CLAUDECODE", "1");
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "host-session");
+    std::env::set_var("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/host.sock");
+    std::env::set_var("CLAUDE_PID", "12345");
+    std::env::set_var("CLAUDE_EFFORT", "high");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_interactive_request(&runtime, &home_path, &omt),
+    )
+    .expect("启动");
+    let dump_path = tmp.path().join("ws").join("host-env-dump.txt");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !dump_path.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // 清理宿主变量（进程全局——尽早恢复，防串扰其它用例）
+    std::env::remove_var("CLAUDECODE");
+    std::env::remove_var("CLAUDE_CODE_SESSION_ID");
+    std::env::remove_var("CLAUDE_CODE_MESSAGING_SOCKET");
+    std::env::remove_var("CLAUDE_PID");
+    std::env::remove_var("CLAUDE_EFFORT");
+    let dump = std::fs::read_to_string(&dump_path).expect("harness env dump");
+    for banned in [
+        "CLAUDECODE=",
+        "CLAUDE_CODE_SESSION_ID=",
+        "CLAUDE_CODE_MESSAGING_SOCKET=",
+        "CLAUDE_PID=",
+        "CLAUDE_EFFORT=",
+    ] {
+        assert!(
+            !dump.lines().any(|l| l.starts_with(banned)),
+            "宿主会话变量 {banned} 不得下传：\n{dump}"
+        );
+    }
+    assert!(
+        dump.lines().any(|l| l == "CLAUDE_CODE_NO_FLICKER=1"),
+        "OMT 注入的 CLAUDE_CODE_NO_FLICKER 必须保留：\n{dump}"
+    );
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
 }
 
 /// KTD11：`omt exec-hook session-start`——stdin 事件 JSON 的 session_id 写回
