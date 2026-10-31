@@ -208,10 +208,22 @@ pub fn dispatch_cancellable(
             return Err(not_found_home(home_id));
         }
         if !auth_credential.home_allowed(home_id) {
-            return Err(auth::forbidden(
+            let mut denial = auth::forbidden(
                 "home-not-scoped",
                 json!({ "homeId": home_id, "requiresRehandshake": true }),
-            ));
+            );
+            // F-TERM-149：master 的凭据只覆盖自己的工作区，按「先读再派」
+            // 的常规流程先调 node__get 读目标工单会被这里拒绝——验收第 12
+            // 项里 claude 据此推断 exec__start 也会被拒而自我放弃。在拒绝
+            // 信息里如实告知：跨工作区派发不需要先读工单，直接 exec__start
+            //（KTD13 声明路径）；读取范围不扩大（F-TERM-113 的收紧不变）。
+            // 提示只给 master 命名空间——普通 MCP 会话没有派发豁免可指路。
+            if auth_credential.actor_namespace.contains("/master:") {
+                denial.message.push_str(
+                    "；跨工作区派发不需要先读目标工单——直接以目标 homeId 调用 exec__start（会自动声明目标工作区）",
+                );
+            }
+            return Err(denial);
         }
     }
 

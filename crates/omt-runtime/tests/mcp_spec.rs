@@ -1149,6 +1149,80 @@ fn master_actor_over_64_chars_fails_at_startup() {
     assert!(stderr.contains("64"), "错误必须点名 64 字符上限：{stderr}");
 }
 
+/// F-TERM-149：master 凭据读不到目标工作区的工单时，home-not-scoped 的
+/// 拒绝信息要写明「跨工作区派发不需要先读工单」——验收第 12 项里 claude
+/// 先调 node__get 被拒、据此推断 exec__start 也会被拒而自我放弃。提示只
+/// 给 master 命名空间；普通 MCP 会话（无 actor）不加（读取范围不扩大，
+/// F-TERM-113 的收紧不变）。
+#[test]
+fn home_scope_denial_hints_masters_to_dispatch_directly() {
+    let ctx = TestCtx::spawn_named("f149-hint");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    // 先起桥（凭据 mint 时只有 A），再声明第二个工作区 B——A 的凭据读
+    // 不到 B（home-not-scoped 的形态；验收第 12 项的时序同此：ws2 由
+    // exec__start 的 KTD13 路径事后声明）
+    let mut master = McpProcess::spawn_with(&ctx, &["--actor", "master:exec-f149"], &[]);
+    initialize(&mut master);
+    let mut plain = McpProcess::spawn(&ctx);
+    initialize(&mut plain);
+    let home_b_dir = ctx.dir.path().join("ws-b");
+    std::fs::create_dir_all(home_b_dir.join(".omt")).expect("mk ws-b");
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("descriptor");
+    let (mut client, cred) = common::connected_client(&descriptor.endpoint, "cli").expect("cli");
+    let declared = client
+        .call(
+            "home/declare",
+            common::authed(json!({ "path": home_b_dir.join(".omt") }), &cred),
+        )
+        .expect("declare ws-b");
+    let home_b = declared["homeId"].as_str().expect("homeId B").to_string();
+
+    // master 命名空间的 MCP 桥：拒绝信息带提示
+    let result = call_tool(
+        &mut master,
+        "node__get",
+        json!({ "homeId": home_b, "nodeId": "TICKET-0001" }),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("home-not-scoped") || text.contains("FORBIDDEN"),
+        "{text}"
+    );
+    assert!(
+        text.contains("不需要先读"),
+        "master 的拒绝要写明跨工作区派发不需要先读工单：{text}"
+    );
+    assert!(
+        text.contains("exec__start"),
+        "提示要指向 exec__start：{text}"
+    );
+    master.shutdown();
+
+    // 普通 MCP 会话（无 actor 命名空间）：不带提示
+    let result = call_tool(
+        &mut plain,
+        "node__get",
+        json!({ "homeId": home_b, "nodeId": "TICKET-0001" }),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !text.contains("不需要先读"),
+        "非 master 的拒绝不加派发提示：{text}"
+    );
+    plain.shutdown();
+    daemon.kill();
+}
+
 /// KTD7 / AE3：终端主 agent 的派发授权读 terminalMasterDispatch——关闭时
 /// POLICY_DENIED 并指向派发策略；开启后**同一会话**（不重启 mcp）下一次
 /// 派发即可成功；外部 MCP 客户端（无 master 身份）此时仍被 allowFromMcp
