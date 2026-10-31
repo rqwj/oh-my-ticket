@@ -960,7 +960,59 @@ fn claude_resume_argv_uses_latest_session_ref() {
     wait_socket_gone(&runtime, &second.exec_id);
 }
 
-/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——
+/// U14 / F-TERM-136：交互 exec 的 `binaryArgs` 登记实际 argv（脱敏）——
+/// 此前恒空（无人值守那套参数也从不写入）。claude master 的交互 argv 带
+/// `--session-id`（预分配）与 MCP 注入参数，**不带**无人值守的 `-p` /
+/// `--dangerously-skip-permissions` / stream-json。
+#[test]
+fn interactive_exec_records_actual_argv_in_binary_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _serial = isolated(tmp.path());
+    let (runtime, home_path) = claude_setup(tmp.path(), "sleep 1\nexit 0");
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon;
+    let outcome = omt_exec::launch::start(
+        &|m: &str, p: serde_json::Value| fake.rpc(m, p),
+        &claude_request(&runtime, &home_path, &omt, None, None),
+    )
+    .expect("启动");
+    // 等 shim 收尾（sleep 1 后退出）
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let a = agent_of(&runtime, &outcome.agent_id);
+        if matches!(
+            a.status,
+            omt_exec::agents::AgentRecordStatus::Exited
+                | omt_exec::agents::AgentRecordStatus::Failed
+                | omt_exec::agents::AgentRecordStatus::Killed
+        ) {
+            let argv = a.execs[0].binary_args.clone();
+            assert!(
+                argv.iter().any(|x| x == "--session-id"),
+                "binary_args 应登记交互形态的预分配参数：{argv:?}"
+            );
+            assert!(
+                argv.iter().any(|x| x == "--mcp-config"),
+                "binary_args 应登记 MCP 注入参数：{argv:?}"
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|x| x == "-p" || x == "--dangerously-skip-permissions"),
+                "不得混入无人值守参数：{argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|x| x == "stream-json"),
+                "不得混入 headless 流参数：{argv:?}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "shim 未在 15s 内收尾");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——
 /// 桌面端若从运行着 Claude Code 的终端启动，漏下去的 CLAUDECODE /
 /// CLAUDE_CODE_* 等会让子 harness 把 transcript 挂到宿主会话（/resume
 /// 失效）并指向宿主的消息 socket。OMT 自己注入的 CLAUDE_CODE_NO_FLICKER

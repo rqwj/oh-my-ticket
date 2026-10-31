@@ -611,6 +611,7 @@ fn run_interactive(
         agent_id.to_string(),
         exec_id.to_string(),
     );
+    let sanitized_args_cb = sanitized_args.clone();
     let on_spawned = move |pid: u32| {
         // P3-ACC-5：pid + 起始身份与 Starting → Running 同一事务落盘
         let process_start_id = crate::executor::process_start_identity(pid).ok();
@@ -622,6 +623,13 @@ fn run_interactive(
             pid,
             process_start_id,
         );
+        // F-TERM-136：登记**实际**交互 argv——注册时写的是 dispatch 的
+        // headless 形态（compose_launch_args），对交互 exec 是错的：不含
+        // 预分配会话/MCP 注入，反而带无人值守参数。spawn 后用 shim 组装
+        // 的 argv（已脱敏）覆盖。
+        let _ = agents::update_exec(runtime_dir, &home_cb, &agent_cb, &exec_cb, |e| {
+            e.binary_args = sanitized_args_cb.clone();
+        });
         append_interactive_event(
             &events_log_clone,
             &exec_cb,
