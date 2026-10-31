@@ -32,6 +32,8 @@ interface Props {
  * 「停止会话并移除」先停该 home 的活动 exec 再移除（失败如实上抛，调用
  * 方就地展示）；「移除但保留运行」只动桌面端列表，会话照常跑完
  * （Rust 侧按 runtime 目录计数/停止，与图标栏无关）。
+ * F-TERM-144：主按钮（active/回车）是「移除但保留运行」——破坏性的
+ * 停止选项不设为默认。
  */
 export function WorkspaceRemoveOptions({
   running,
@@ -54,11 +56,14 @@ export function WorkspaceRemoveOptions({
         移除只把它从桌面端列表去掉，不删除磁盘上的 `.omt` 目录和 ticket。
       </p>
       <div className="chip-row">
-        <button className="chip active" disabled={busy} onClick={() => onRemove(true)}>
-          {busy ? '停止中…' : '停止会话并移除'}
-        </button>
-        <button className="chip" disabled={busy} onClick={() => onRemove(false)}>
+        {/* F-TERM-144：破坏性的「停止会话并移除」不得是默认项（回车即触发）——
+            与 ⌘Q 确认框（R33 默认不停终端）对齐：主按钮给「移除但保留运行」，
+            停止项用危险色（ws-menu-danger）标明后果 */}
+        <button className="chip active" disabled={busy} onClick={() => onRemove(false)}>
           移除但保留运行
+        </button>
+        <button className="chip ws-menu-danger" disabled={busy} onClick={() => onRemove(true)}>
+          {busy ? '停止中…' : '停止会话并移除'}
         </button>
         <button className="chip" disabled={busy} onClick={onCancel}>取消</button>
       </div>

@@ -257,6 +257,12 @@ describe('U2 从列表移除（R9/R32/AE7）', () => {
     expect(within(confirm).getByText(/还有 1 个运行中的会话/)).toBeTruthy()
     expect(within(confirm).getByRole('button', { name: '停止会话并移除' })).toBeTruthy()
     expect(within(confirm).getByRole('button', { name: '移除但保留运行' })).toBeTruthy()
+    // F-TERM-144：破坏性的「停止会话并移除」不得是默认（主按钮/回车）
+    // ——与 ⌘Q 确认框（R33 默认不停终端）对齐
+    const stopBtn = within(confirm).getByRole('button', { name: '停止会话并移除' }) as HTMLButtonElement
+    const keepBtn = within(confirm).getByRole('button', { name: '移除但保留运行' }) as HTMLButtonElement
+    expect(keepBtn.classList.contains('active'), '「移除但保留运行」是主按钮').toBe(true)
+    expect(stopBtn.classList.contains('active'), '「停止会话并移除」不是主按钮').toBe(false)
 
     fireEvent.click(within(confirm).getByRole('button', { name: '移除但保留运行' }))
     await waitFor(() => expect(railIcons().length).toBe(1))
