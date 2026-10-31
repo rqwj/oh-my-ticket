@@ -1744,33 +1744,37 @@ export function useTreeStore() {
   /** F-TERM-162：railNotice 是否在屏（镜像）——成功路径只在有提示时才
    * 发清零 setState（避免常态空更新） */
   const railNoticeActiveRef = useRef(false)
-  /** F-TERM-160：上次失败的 paths——定时重试的输入；成功即清 */
-  const railSyncFailedRef = useRef<string[] | null>(null)
+  /** F-TERM-160：上次同步失败（定时重试的工作条件）；成功即清 */
+  const railSyncFailedRef = useRef(false)
+  /** F-TERM-163：最新的列表——链上每一步与重试都写它，不写各自闭包捕获
+   * 的旧 paths：失败时记下的列表 X 排到在途新写入 B 之后的话，B 成功后
+   * X 仍会落盘，已移除的工作区回到 rail.json（闸门放行）。 */
+  const railSyncLatestRef = useRef<string[]>([])
   const railSyncNoticeOf = (err: unknown): string =>
     `图标栏列表同步失败（${String(err)}）：主 agent 的跨工作区派发可能被误拒——将自动重试，也可重启桌面端`
   const railSyncEnqueue = useCallback((paths: string[]) => {
+    // F-TERM-163：入口同步更新「最新列表」——链上每一步执行时读它，
+    // 排队靠后的旧轮次 thus 写的也是最新内容（重复写一次无害）
+    railSyncLatestRef.current = paths
     railSyncChainRef.current = railSyncChainRef.current
-      .then(() =>
-        invoke('rail_sync', { paths })
-          .then(() => {
-            // 收敛：清失败标记；提示只在屏上时才发清零 setState（常态发空
-            // 更新会驱动渲染循环，F-TERM-160 调试中实测）
-            railSyncFailedRef.current = null
-            if (!railNoticeActiveRef.current || !railSyncAliveRef.current) return
-            railNoticeActiveRef.current = false
-            setState(s =>
-              s.railNotice !== null ? { ...s, railNotice: null } : s)
-          })
-          .catch(err => {
-            railSyncFailedRef.current = paths
-            if (!railSyncAliveRef.current) return
-            // F-TERM-162：粘性字段——成功刷新不清、清掉后再次失败能回屏，
-            // updater 值比较避免重复 setState 产生新对象
-            const text = railSyncNoticeOf(err)
-            railNoticeActiveRef.current = true
-            setState(s => (s.railNotice === text ? s : { ...s, railNotice: text }))
-          }))
-      .catch(() => {/* 链不因失败断裂 */})
+      .then(() => invoke('rail_sync', { paths: railSyncLatestRef.current }))
+      .then(() => {
+        // 收敛：清失败标记；提示只在屏上时才发清零 setState（常态发空
+        // 更新会驱动渲染循环，F-TERM-160 调试中实测）
+        railSyncFailedRef.current = false
+        if (!railNoticeActiveRef.current || !railSyncAliveRef.current) return
+        railNoticeActiveRef.current = false
+        setState(s => (s.railNotice !== null ? { ...s, railNotice: null } : s))
+      })
+      .catch(err => {
+        railSyncFailedRef.current = true
+        if (!railSyncAliveRef.current) return
+        // F-TERM-162：粘性字段——成功刷新不清、清掉后再次失败能回屏，
+        // updater 值比较避免重复 setState 产生新对象
+        const text = railSyncNoticeOf(err)
+        railNoticeActiveRef.current = true
+        setState(s => (s.railNotice === text ? s : { ...s, railNotice: text }))
+      })
   }, [])
   useEffect(() => {
     if (!railSyncableRef.current) return
@@ -1780,8 +1784,8 @@ export function useTreeStore() {
   // 用户移除工作区那一刻同步失败，闸门永远停在旧列表上）
   useEffect(() => {
     const timer = setInterval(() => {
-      const paths = railSyncFailedRef.current
-      if (paths !== null) railSyncEnqueue(paths)
+      // F-TERM-163：重试写**最新**列表（闭包里不捕获旧 paths）
+      if (railSyncFailedRef.current) railSyncEnqueue(railSyncLatestRef.current)
     }, 5000)
     return () => clearInterval(timer)
   }, [railSyncEnqueue])

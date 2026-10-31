@@ -768,6 +768,61 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
     }
   })
 
+  it('F-TERM-163：重试写最新列表——在途新写入完成后，排队的重试不得把旧列表落盘', async () => {
+    // §104 探针：失败时记下的旧列表 X 在新列表 B 在途期间被定时器排到
+    // B 之后；B 成功清掉失败标记，X 随后写入成功——已移除的工作区回到
+    // rail.json，闸门放行。链上每一步都必须写**最新**列表。
+    vi.useFakeTimers()
+    try {
+      mockDaemon([homeA, homeB], [])
+      const railCalls = () =>
+        invokeMock.mock.calls.filter(c => c[0] === 'rail_sync') as Array<[string, { paths: string[] }]>
+      let call = 0
+      let releaseSecond!: () => void
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'rail_sync') {
+          call += 1
+          if (call === 1) return Promise.reject(new Error('disk full')) // 初始化失败 → 旧列表进失败标记
+          if (call === 2) return new Promise<void>(resolve => { releaseSecond = resolve }) // 新列表（移除后）在途
+          return Promise.resolve({})
+        }
+        if (cmd === 'daemon_homes') return Promise.resolve({ homes: [homeA, homeB], homeDir: '/Users/test' })
+        if (cmd === 'daemon_reconnect') return Promise.resolve({})
+        return Promise.resolve({})
+      })
+      const { useTreeStore } = await import('../src/store')
+      const { renderHook } = await import('@testing-library/react')
+      const { result } = renderHook(() => useTreeStore())
+      const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        }
+      }
+      await settle()
+      expect(railCalls().length).toBe(1)
+      // 移除 ws2 → 新列表（[]）在途挂起；期间 5s 定时器把「上次失败」排进链
+      await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[1]) })
+      await settle()
+      expect(railCalls().length).toBe(2)
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      // 放行在途的新写入 → 链继续：重试那次也必须写最新列表（[]），
+      // 不是失败时捕获的 [ws1, ws2]（修复前旧列表成为最终内容）
+      releaseSecond()
+      await settle()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      await settle()
+      expect(railCalls().length).toBe(3)
+      const last = railCalls()[railCalls().length - 1]
+      expect(last[1].paths, '重试写的是最新列表（已移除 ws2）').toEqual(['/tmp/ws1/.omt'])
+      expect(
+        railCalls().slice(2).every(c => JSON.stringify(c[1].paths) === JSON.stringify(['/tmp/ws1/.omt'])),
+        '旧列表（含 ws2）不得再被落盘',
+      ).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-3：daemon_homes 拉取失败时不初始化 → 不写 rail_sync（不把空列表写给闸门）', async () => {
     invokeMock.mockReset()
     invokeMock.mockImplementation((cmd: string) => {
