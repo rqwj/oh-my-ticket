@@ -1181,6 +1181,34 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     expect(screen.queryByText('未认领任何项')).toBeNull()
   })
 
+  it('F-TERM-161：定时器不空转——无待跟进的 run 时不再扫 run/list', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      const runListCalls = () => invokeMock.mock.calls.filter(c => (c[1] as { method?: string })?.method === 'run/list').length
+      invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
+        // run/list 只报已结束的 run：无 agentless running、无待确认
+        if (args?.method === 'run/list')
+          return { runs: [{ runId: 'RUN-OLD', status: 'completed' }] }
+        return {}
+      })
+      const base = await basePanelProps()
+      const agent = makeAgent('a-quiet', 'exec-quiet', {
+        execs: [makeExec('exec-quiet', 'RUN-Q')],
+      })
+      render(<AgentsPanel {...base} agents={[agent]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      const after = runListCalls()
+      expect(after).toBeGreaterThanOrEqual(1)
+      // 三个周期过去：没有无 agent 的 running run、没有失败重试、缓存里没有
+      // 待确认项——定时器必须停转（不空转 run/list）
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      expect(runListCalls()).toBe(after, '无事可跟进时不得继续扫 run/list')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-151：跨工作区子 agent 与本地 run 同号——fetchRun 以子 agent 的 homeId 调用，行上是它自己的统计', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     // 本地也有一个 RUN-1（挂在与跨工作区子 agent 相同编号的本地 run 上）
@@ -1284,100 +1312,120 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     expect(document.querySelector('.error-banner')).toBeNull()
   })
 
-  it('F-TERM-157：外部执行者的 run 首拉后才出现待确认项——下一轮兜底扫描重拉，弹窗出现', async () => {
-    const { AgentsPanel } = await import('../src/AgentsPanel')
-    // 首拉时 item 还在 running；外部执行者随后上报完成 → awaiting_confirmation
-    let detail: RunDetail = {
-      run: { id: 'RUN-EXT', status: 'running' },
-      items: [{ nodeId: 'T-EXT', state: 'running', attempts: 1, title: '外部' }],
+  it('F-TERM-157/161：外部执行者的 run 首拉后才出现待确认项——定时器重扫后弹窗出现（agents 引用不变）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      // 首拉时 item 还在 running；外部执行者随后上报完成 → awaiting_confirmation
+      let detail: RunDetail = {
+        run: { id: 'RUN-EXT', status: 'running' },
+        items: [{ nodeId: 'T-EXT', state: 'running', attempts: 1, title: '外部' }],
+      }
+      const fetchRun = vi.fn(async () => detail as never)
+      invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
+        if (args?.method === 'run/list')
+          return { runs: [{ runId: 'RUN-EXT', status: 'running' }] }
+        return {}
+      })
+      const base = await basePanelProps()
+      // 本地 agent 不挂 run——RUN-EXT 只经兜底扫描发现（外部执行者形态）；
+      // §104：5s 静默轮询在数据不变时不产生新引用，effect 不会重跑——
+      // agents 用**稳定引用**，只有定时器能带来下一轮
+      const agents = [makeAgent('a-local', 'exec-local')]
+      render(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledWith('RUN-EXT', 'h1')
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      // 待确认项在首拉之后才出现；5s 后定时器重扫（修复前：等不到那一轮）
+      detail = {
+        run: { id: 'RUN-EXT', status: 'running' },
+        items: [{ nodeId: 'T-EXT', state: 'awaiting_confirmation', attempts: 1, title: '外部' }],
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByRole('alertdialog')).toBeTruthy()
+      expect(screen.getByRole('alertdialog').textContent).toContain('外部')
+    } finally {
+      vi.useRealTimers()
     }
-    const fetchRun = vi.fn(async () => detail as never)
-    invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
-      if (args?.method === 'run/list')
-        return { runs: [{ runId: 'RUN-EXT', status: 'running' }] }
-      return {}
-    })
-    const base = await basePanelProps()
-    // 本地 agent 不挂 run——RUN-EXT 只经兜底扫描发现（外部执行者形态）
-    const agents = () => [makeAgent('a-local', 'exec-local')]
-    const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents()} />)
-    await waitFor(() => expect(fetchRun).toHaveBeenCalledWith('RUN-EXT', 'h1'))
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-    // 待确认项在首拉之后才出现
-    detail = {
-      run: { id: 'RUN-EXT', status: 'running' },
-      items: [{ nodeId: 'T-EXT', state: 'awaiting_confirmation', attempts: 1, title: '外部' }],
-    }
-    // 下一轮 effect（agents 引用变化，如 5s 轮询的新数组）——修复前被
-    // `list:running` 签名缓存挡住，弹窗永不出现
-    rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents()} />)
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
-    expect(screen.getByRole('alertdialog').textContent).toContain('外部')
   })
 
-  it('F-TERM-157：弹窗中的外部 run 结束——兜底扫描再拉一次，待确认项收口', async () => {
-    const { AgentsPanel } = await import('../src/AgentsPanel')
-    let runs = [{ runId: 'RUN-EXT', status: 'running' }]
-    let detail: RunDetail = {
-      run: { id: 'RUN-EXT', status: 'running' },
-      items: [{ nodeId: 'T-EXT', state: 'awaiting_confirmation', attempts: 1, title: '外部' }],
+  it('F-TERM-157/161：弹窗中的外部 run 结束——定时器重扫收口待确认项（agents 引用不变）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      let runs = [{ runId: 'RUN-EXT', status: 'running' }]
+      let detail: RunDetail = {
+        run: { id: 'RUN-EXT', status: 'running' },
+        items: [{ nodeId: 'T-EXT', state: 'awaiting_confirmation', attempts: 1, title: '外部' }],
+      }
+      const fetchRun = vi.fn(async () => detail as never)
+      invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
+        if (args?.method === 'run/list') return { runs }
+        return {}
+      })
+      const base = await basePanelProps()
+      const agents = [makeAgent('a-local', 'exec-local')]
+      render(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByRole('alertdialog')).toBeTruthy()
+      // run 收口 completed、item done；run/list 不再报 running——修复前
+      // 非 running 的 run 被扫描跳过、且没有下一轮扫描，待确认项永不消失
+      runs = [{ runId: 'RUN-EXT', status: 'completed' }]
+      detail = {
+        run: { id: 'RUN-EXT', status: 'completed' },
+        items: [{ nodeId: 'T-EXT', state: 'done', attempts: 1 }],
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+    } finally {
+      vi.useRealTimers()
     }
-    const fetchRun = vi.fn(async () => detail as never)
-    invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {
-      if (args?.method === 'run/list') return { runs }
-      return {}
-    })
-    const base = await basePanelProps()
-    const agents = () => [makeAgent('a-local', 'exec-local')]
-    const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents()} />)
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
-    // run 收口 completed、item done；run/list 不再报 running——修复前
-    // 非 running 的 run 被循环直接跳过，弹窗里的待确认项永不消失
-    runs = [{ runId: 'RUN-EXT', status: 'completed' }]
-    detail = {
-      run: { id: 'RUN-EXT', status: 'completed' },
-      items: [{ nodeId: 'T-EXT', state: 'done', attempts: 1 }],
-    }
-    rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={agents()} />)
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
   })
 
-  it('F-TERM-158：worker 退出时 run/get 失败——签名不落定，下一轮重试后统计更新', async () => {
-    const { AgentsPanel } = await import('../src/AgentsPanel')
-    // 首拉 pending；worker 退出瞬间的重拉失败（daemon 卡顿等）；再下一轮恢复
-    let detail: RunDetail = runDetail([{ state: 'pending' }])
-    let fail = false
-    const fetchRun = vi.fn(async () => {
-      if (fail) throw new Error('connection closed')
-      return detail as never
-    })
-    const base = await basePanelProps()
-    const running = makeAgent('a-w2', 'exec-w2', {
-      status: 'running',
-      execs: [makeExec('exec-w2', 'RUN-2')],
-    })
-    const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[running]} />)
-    await waitFor(() => expect(fetchRun).toHaveBeenCalledTimes(1))
-    // worker 退出 + 恰好拉取失败——修复前签名已写入，之后签名不再变化，
-    // 行上永远停留在首拉的旧统计（「未认领任何项」）
-    fail = true
-    detail = runDetail([{ state: 'done', executorActor: 'mcp:9/exec:exec-w2' }])
-    const exited = makeAgent('a-w2', 'exec-w2', {
-      status: 'exited',
-      attachment: 'none',
-      execs: [makeExec('exec-w2', 'RUN-2')],
-    })
-    rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={[exited]} />)
-    await waitFor(() => expect(fetchRun).toHaveBeenCalledTimes(2))
-    expect(screen.queryByText(/完成 1/)).toBeNull()
-    // 拉取恢复：下一轮 effect 必须重试（签名在失败时被清除）
-    fail = false
-    rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={[exited]} />)
-    await waitFor(() => {
+  it('F-TERM-158/161：worker 退出时 run/get 失败——定时器在下一轮重试，统计更新（无需 agent 变化）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      // 首拉 pending；worker 退出瞬间的重拉失败（daemon 卡顿等）；再下一轮恢复
+      let detail: RunDetail = runDetail([{ state: 'pending' }])
+      let fail = false
+      const fetchRun = vi.fn(async () => {
+        if (fail) throw new Error('connection closed')
+        return detail as never
+      })
+      const base = await basePanelProps()
+      const running = makeAgent('a-w2', 'exec-w2', {
+        status: 'running',
+        execs: [makeExec('exec-w2', 'RUN-2')],
+      })
+      const exited = makeAgent('a-w2', 'exec-w2', {
+        status: 'exited',
+        attachment: 'none',
+        execs: [makeExec('exec-w2', 'RUN-2')],
+      })
+      const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[running]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledTimes(1)
+      // worker 退出 + 恰好拉取失败——此后 agents 引用不再变化（5s 静默轮询
+      // 数据不变时跳过 setState），修复前签名虽被清除也等不到下一轮
+      fail = true
+      detail = runDetail([{ state: 'done', executorActor: 'mcp:9/exec:exec-w2' }])
+      rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={[exited]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledTimes(2)
+      expect(screen.queryByText(/完成 1/)).toBeNull()
+      // 拉取恢复：5s 后定时器带着「待重试」重扫（不再依赖 agents 变化）
+      fail = false
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
       expect(fetchRun).toHaveBeenCalledTimes(3)
       expect(screen.getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
-    })
-    expect(screen.queryByText('未认领任何项')).toBeNull()
+      expect(screen.queryByText('未认领任何项')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('F-TERM-151：跨工作区 run 的信任门裁决发往 item 所属的 home', async () => {

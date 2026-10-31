@@ -9,7 +9,7 @@
  * 按 runId 缓存避免重复拉取；claimed 判定 =
  * executorActor.endsWith('/exec:<execId>')（嵌套命名空间，KD 定稿）。
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { omtCall, type ExecStartOutcome, type StopAllOutcome, type TranscriptEvent } from './bridge'
 import type {
   AgentRecord,
@@ -150,6 +150,10 @@ function statsOf(detail: RunDetail): RunStat {
     items,
   }
 }
+
+/** F-TERM-161：统计重扫的定时器周期（与 agents 的 5s 静默轮询同节奏；
+ * 只在还有无 agent 的 running run / 待重试拉取 / 待确认项时工作）。 */
+const RUN_SCAN_INTERVAL_MS = 5000
 
 /** F-TERM-151：run 统计的缓存键——run 编号与工单编号都是每个 home 各自
  * 计数，键必须带 homeId，跨工作区的同号 run 才不会串到一起。 */
@@ -575,19 +579,29 @@ export function AgentsPanel({
 
   // run item 统计：对列表内出现的 run 做 run/get 单拉。F-TERM-151：键 =
   // `${homeId}/${runId}`（run 编号每个 home 各自计数，跨工作区子 agent 用
-  // 它自己的 homeId 拉）。F-TERM-147：按签名重拉——不加重试轮询，agents
-  // 刷新（含 5s 静默轮询）驱动。
-  useEffect(() => {
-    let cancelled = false
+  // 它自己的 homeId 拉）。F-TERM-147：按签名重拉。
+  // F-TERM-161：拉取决策（scanOnce）与触发解耦——effect 只随 agents /
+  // crossHomeChildren **引用**变化重跑，而 5s 静默轮询在数据不变时跳过
+  // setState（§49 有意为之），引用不变 → effect 永不重跑：外部执行者的
+  // 待确认项在首拉后出现、弹窗收口、失败的 run/get 重试都等不到「下一
+  // 轮」。决策经 ref 读最新输入，由 effect 与条件定时器（5s，仅在「有
+  // 无 agent 的 running run / 待重试的 run / 缓存里有待确认项」时工作）
+  // 共同驱动。
+  const scanInputsRef = useRef({ agents, crossHomeChildren, fetchRun, homeId })
+  scanInputsRef.current = { agents, crossHomeChildren, fetchRun, homeId }
+  /** F-TERM-157/161：上一轮 run/list 发现的无 agent 的 running run 键 */
+  const agentlessRunningRef = useRef<Set<string>>(new Set())
+  /** F-TERM-158/161：存在拉取失败待重试的 run（scanOnce 开始清零，pull 的 catch 置位） */
+  const retryPendingRef = useRef(false)
+  const scanOnce = useCallback(() => {
+    const { agents, crossHomeChildren, fetchRun, homeId } = scanInputsRef.current
+    retryPendingRef.current = false
     const pull = (homeOfRun: string, runId: string) =>
       fetchRun(runId, homeOfRun)
         .then(detail => {
-          // 缓存写入不受 cancelled 限制：ref 跨 effect 轮次存续，同键的
-          // 已完成请求结果永远有效。F-TERM-147：setStats 也不受 cancelled
-          // 限制——轮次 teardown（agents/crossHomeChildren 变化）时，跳过
-          // setState 会让已入 ref 的结果被「键已缓存 + 签名未变」的下一轮
-          // 跳过，统计永远进不了 state；statsRef.current 始终是最新快照，
-          // 迟到轮次套用它没有害处（卸载后为 no-op）。
+          // 缓存写入不受轮次限制：ref 跨轮次存续，同键的已完成请求结果
+          // 永远有效；statsRef.current 始终是最新快照，迟到轮次套用没有
+          // 害处（卸载后为 no-op）。
           const key = statKey(homeOfRun, runId)
           statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
           setStats(statsRef.current)
@@ -595,10 +609,11 @@ export function AgentsPanel({
         .catch(() => {
           // F-TERM-158：签名在发起前已写入——失败时不清掉，「签名未变」
           // 会让之后的轮次永不重试，行上停留在旧统计（如「未认领任何项」）。
-          // 删掉该键的签名，下一轮 effect 重拉。统计仍是展示增强：失败
-          // 留白/保留旧值（F-TERM-151：跨工作区 home 未打开、不在凭据范围
-          // 内也走这里，行上保持空白、不报错）。
+          // 删掉该键的签名并标记待重试（F-TERM-161：定时器据此继续工作）。
+          // 统计仍是展示增强：失败留白/保留旧值（F-TERM-151：跨工作区
+          // home 未打开、不在凭据范围内也走这里，行上保持空白、不报错）。
           delete statSigsRef.current[statKey(homeOfRun, runId)]
+          retryPendingRef.current = true
         })
     // 签名表：run 键 → 该 run 下各 agent 最新 exec 的 `execId:status` 拼接
     const sigs = new Map<string, string>()
@@ -623,15 +638,15 @@ export function AgentsPanel({
     // U14 兜底扫描（F-U14-5）：信任门可由外部执行者（CLI/其他 MCP 客户端）
     // 触发，agents 列表无对应记录——对 home 的 run 扫一遍详情（失败静默）。
     // F-TERM-157：挂有 agent 的 running run 按上面的 agent 签名刷新；**无
-    // agent 记录**的 running run 不进签名缓存——每轮 effect 都重拉（外部
+    // agent 记录**的 running run 不进签名缓存——每轮扫描都重拉（外部
     // 执行者的待确认项可能在首拉之后才出现），扫描里看到它结束（不再是
-    // running，或缓存里还挂着待确认项）时再拉一次让弹窗收口，`list:<status>`
-    // 落定后不再重拉。
+    // running，或缓存里还挂着待确认项）时再拉一次让弹窗收口，
+    // `list:<status>` 落定后不再重拉。
     void omtCall<{ runs?: Array<{ runId?: string; status: string }> }>('run/list', { homeId })
       .then(list => {
-        if (cancelled) return
         // F-U14-6：daemon run/list 的键名是 `runId`（views.rs run_view 契约）——
         // 首版读 `run.id` 恒 undefined，测试 mock 同错自洽绿、真实数据静默失败
+        const nextAgentless = new Set<string>()
         for (const run of list.runs ?? []) {
           const runId = run.runId
           if (!runId) continue
@@ -644,6 +659,7 @@ export function AgentsPanel({
             } else {
               // F-TERM-157：无 agent 的 running run 每轮重拉（不设缓存门槛）
               statSigsRef.current[key] = 'list:running'
+              nextAgentless.add(key)
             }
             void pull(homeId, runId)
           } else {
@@ -656,12 +672,32 @@ export function AgentsPanel({
             }
           }
         }
+        // F-TERM-161：本轮重建「无 agent 的 running run」集合（run/list 失败
+        // 时保留上一轮——下一轮再试）
+        agentlessRunningRef.current = nextAgentless
       })
       .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [agents, crossHomeChildren, fetchRun, homeId])
+  }, [])
+  useEffect(() => {
+    scanOnce()
+  }, [agents, crossHomeChildren, fetchRun, homeId, scanOnce])
+  // F-TERM-161：条件定时器——只在还有需要跟进的 run 时工作（无 agent 的
+  // running run：待确认项可能出现/收口；待重试的失败拉取；缓存里仍挂着
+  // 待确认项的 run：结束后要收口）。全都收敛后停转，不空转 run/list。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const hasAwaiting = Object.values(statsRef.current).some(stat =>
+        stat.items.some(i => i.state === 'awaiting_confirmation'))
+      if (
+        agentlessRunningRef.current.size > 0
+        || retryPendingRef.current
+        || hasAwaiting
+      ) {
+        scanOnce()
+      }
+    }, RUN_SCAN_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [scanOnce])
 
   // §41：降级横幅（空列表分支与列表分支共用）。条件包含 corruptAgents——单个
   // agent 损坏时 parseFailed 也为真，但横幅不依赖这一点
