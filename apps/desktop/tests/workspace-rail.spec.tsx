@@ -694,7 +694,7 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
       //（列表变更 + 对齐 effect 的引用重写各触发一次 enqueue，都失败）
       await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
       await settle()
-      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      expect(result.current.state.railNotice).toContain('图标栏列表未生效')
       expect(result.current.state.railNotice).toContain('自动重试')
       // 每 5s 定时重试；失败期间提示保留，收敛后清除（F-TERM-162：粘性字段）
       for (let round = 0; result.current.state.railNotice !== null && round < 5; round++) {
@@ -723,7 +723,11 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
     const { useTreeStore } = await import('../src/store')
     const { renderHook } = await import('@testing-library/react')
     const { result } = renderHook(() => useTreeStore(), { wrapper: StrictMode })
-    await waitFor(() => expect(result.current.state.railNotice).toContain('图标栏列表同步失败'))
+    await waitFor(() => expect(result.current.state.railNotice).toContain('图标栏列表'))
+    // F-TERM-167：两种后果都要写清——新加的工作区派不进（误拒）、已移除
+    // 的工作区仍能被派进
+    expect(result.current.state.railNotice).toContain('未生效')
+    expect(result.current.state.railNotice).toContain('已移除')
   })
 
   it('F-TERM-162：提示是粘性的——成功刷新不清、重试仍失败时回到屏上', async () => {
@@ -746,12 +750,12 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
         }
       }
       await settle()
-      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      expect(result.current.state.railNotice).toContain('图标栏列表未生效')
       // 旧实现写在普通 error：任何成功刷新（focus 的 refreshHomes 等）都会
       // 清掉它——粘性字段不得被清
       await act(async () => { await result.current.refreshHomes() })
       await settle()
-      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      expect(result.current.state.railNotice).toContain('图标栏列表未生效')
       // 收敛一次（提示清除），随后再次失败——提示必须能**回到**屏上
       fail = false
       for (let round = 0; result.current.state.railNotice !== null && round < 5; round++) {
@@ -762,7 +766,7 @@ describe('F-TERM-113 图标栏列表镜像（rail_sync）', () => {
       fail = true
       await act(async () => { await result.current.removeWorkspace(result.current.state.workspaces[0]) })
       await settle()
-      expect(result.current.state.railNotice).toContain('图标栏列表同步失败')
+      expect(result.current.state.railNotice).toContain('图标栏列表未生效')
     } finally {
       vi.useRealTimers()
     }

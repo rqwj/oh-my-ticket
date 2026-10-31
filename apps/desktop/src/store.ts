@@ -1751,7 +1751,9 @@ export function useTreeStore() {
    * X 仍会落盘，已移除的工作区回到 rail.json（闸门放行）。 */
   const railSyncLatestRef = useRef<string[]>([])
   const railSyncNoticeOf = (err: unknown): string =>
-    `图标栏列表同步失败（${String(err)}）：主 agent 的跨工作区派发可能被误拒——将自动重试，也可重启桌面端`
+    // F-TERM-167：两种后果都写——同步失败时 rail.json 停在旧列表：新加的
+    // 工作区派不进（误拒），已移除的工作区仍能被派进
+    `图标栏列表未生效（${String(err)}）：主 agent 可能无法派发到新加的工作区，或仍能派进已移除的工作区——将自动重试，也可重启桌面端`
   const railSyncEnqueue = useCallback((paths: string[]) => {
     // F-TERM-163：入口同步更新「最新列表」——链上每一步执行时读它，
     // 排队靠后的旧轮次 thus 写的也是最新内容（重复写一次无害）
