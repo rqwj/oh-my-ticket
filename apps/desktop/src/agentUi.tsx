@@ -24,9 +24,12 @@ export function agentDisplayName(agent: AgentRecord): string {
 export function ConfirmStopButton({
   claimed,
   onConfirm,
+  busy = false,
 }: {
   claimed: number | null
   onConfirm: () => void
+  /** F-TERM-140：exec_stop 在途——显示「停止中…」并禁用（优先于确认态） */
+  busy?: boolean
 }) {
   const [arming, setArming] = useState(false)
   useEffect(() => {
@@ -34,6 +37,13 @@ export function ConfirmStopButton({
     const timer = setTimeout(() => setArming(false), CONFIRM_RESET_MS)
     return () => clearTimeout(timer)
   }, [arming])
+  if (busy) {
+    return (
+      <button className="chip agent-stop-btn" disabled onClick={event => event.stopPropagation()}>
+        停止中…
+      </button>
+    )
+  }
   if (!arming) {
     return (
       <button

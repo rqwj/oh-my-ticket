@@ -462,6 +462,9 @@ export interface TreeState {
   /** F-TERM-162：rail 镜像同步失败的粘性提示——独立于 error（成功刷新
    * 不清它），收敛（或手动关闭）后回 null；再次失败能回到屏上。 */
   railNotice: string | null
+  /** F-TERM-140：exec_stop 在途的 execId——行内立即显示「停止中…」并
+   * 禁用终止按钮（TERM → 3s 宽限 → KILL 的窗口里不再像没响应）。 */
+  stoppingExecs: string[]
   /** CF3：事件泵连续失败的上报（外部改动不会自动刷新）；恢复后清回 null */
   eventsStatus: EventsStatusNotice | null
   /** U8：内嵌终端会话（execId 键控；R28 状态在面板/列表行/角标三处一致） */
@@ -497,6 +500,7 @@ const INITIAL: TreeState = {
   error: null,
   timeoutNotice: null,
   railNotice: null,
+  stoppingExecs: [],
   eventsStatus: null,
 }
 
@@ -1318,10 +1322,18 @@ export function useTreeStore() {
   }, [])
 
   const stopAgent = useCallback(async (execId: string) => {
+    // F-TERM-140：execStop 在途标记——TERM → 3s 宽限 → KILL 的真实窗口里
+    // 行内要立即有反馈（状态回流要等 shim 收尾），失败也如实清掉
+    setState(s => ({ ...s, stoppingExecs: [...s.stoppingExecs, execId] }))
     try {
       await execStop(execId)
     } catch (error) {
       applyError(error)
+    } finally {
+      setState(s =>
+        s.stoppingExecs.includes(execId)
+          ? { ...s, stoppingExecs: s.stoppingExecs.filter(id => id !== execId) }
+          : s)
     }
   }, [applyError])
 

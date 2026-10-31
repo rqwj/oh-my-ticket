@@ -171,6 +171,7 @@ interface PanelProps {
   terminalCapable?: boolean
   terminalSessions?: Record<string, import('../src/types').TerminalSessionState>
   onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<import('../src/bridge').ExecStartOutcome | null>
+  stoppingExecs?: string[]
   onTerminalConn?: (execId: string, conn: import('../src/TerminalPane').TerminalConn, exit?: { code: number | null; killReason: string | null }) => void
 }
 
@@ -938,6 +939,53 @@ describe('U5 AgentsPanel 列表', () => {
     expect(screen.getByText('确认终止：将释放 2 个已认领项')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
     expect(onStopAgent).toHaveBeenCalledWith('exec-a')
+  })
+
+  it('F-TERM-140：stoppingExecs 里的 exec 行内显示「停止中…」并禁用终止', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const running = makeAgent('a-st1', 'exec-st1', { execs: [makeExec('exec-st1', 'RUN-1')] })
+    const idle = makeAgent('a-st2', 'exec-st2', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-st2', 'RUN-1')],
+    })
+    render(
+      <AgentsPanel
+        {...await basePanelProps()}
+        agents={[running, idle]}
+        stoppingExecs={['exec-st1']}
+      />,
+    )
+    // 在途的行：按钮变「停止中…」且禁用（优先于两段确认）
+    const busyBtn = screen.getByRole('button', { name: '停止中…' }) as HTMLButtonElement
+    expect(busyBtn.disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: '终止' })).toBeNull()
+  })
+
+  it('F-TERM-140：stopAgent 在途期间 state.stoppingExecs 标记该 exec，返回后清除', async () => {
+    // execStop 挂起：TERM → 3s 宽限 → KILL 的真实窗口里标记必须在场
+    let release!: () => void
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'exec_stop') return new Promise<void>(resolve => { release = resolve })
+      return Promise.resolve({})
+    })
+    const { result } = await setupStore()
+    let stopping!: Promise<void>
+    act(() => { stopping = result.current.stopAgent('exec-slow') })
+    await waitFor(() => expect(result.current.state.stoppingExecs).toEqual(['exec-slow']))
+    release()
+    await act(async () => { await stopping })
+    expect(result.current.state.stoppingExecs).toEqual([])
+    // 失败路径：标记也如实清除（不留永久「停止中」）
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'exec_stop') return Promise.reject(new Error('CONFLICT: boom'))
+      return Promise.resolve({})
+    })
+    let failed!: Promise<void>
+    act(() => { failed = result.current.stopAgent('exec-slow') })
+    await waitFor(() => expect(result.current.state.stoppingExecs).toEqual(['exec-slow']))
+    await act(async () => { await failed })
+    expect(result.current.state.stoppingExecs).toEqual([])
   })
 
   it('确认态 3s 无操作还原', async () => {

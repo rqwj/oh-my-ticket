@@ -372,6 +372,7 @@ export function App() {
                     corruptAgents={state.corruptAgents}
                     onArchiveLegacy={store.archiveLegacyAgents}
                     selectedAgentId={state.selectedAgentId}
+                    stoppingExecs={state.stoppingExecs}
                     nodes={state.nodes}
                     bindings={state.bindingsByHome[state.activeHome.homeId] ?? EMPTY_BINDINGS}
                     bindingsDegraded={state.bindingsParseFailed}

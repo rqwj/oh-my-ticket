@@ -43,6 +43,8 @@ const EMPTY_CORRUPT: CorruptAgent[] = []
 // 每渲染新建数组会让 effect 反复 teardown，在途 pull 的结果被 cancelled
 // 挡在 state 门外（统计永不显示）
 const EMPTY_CROSS_CHILDREN: CrossHomeChild[] = []
+/** F-TERM-140：stoppingExecs 的稳定空表（同上） */
+const EMPTY_STOPPING: string[] = []
 
 /** 最新 exec：lastExecId 指针优先，缺失时回退 execs[] 末位。 */
 function latestExecOf(agent: AgentRecord): ExecRecord | null {
@@ -331,6 +333,8 @@ interface Props {
   onRefreshAgents?: () => void
   /** §89 F-TERM-107：当前 home 的节点树是否已加载（裁决对话框的守卫） */
   nodesLoaded?: boolean
+  /** F-TERM-140：exec_stop 在途的 execId（行内「停止中…」反馈） */
+  stoppingExecs?: string[]
 }
 
 export function AgentsPanel({
@@ -367,6 +371,7 @@ export function AgentsPanel({
   onUpdateNodeStatus,
   onRefreshAgents,
   nodesLoaded = false,
+  stoppingExecs = EMPTY_STOPPING,
 }: Props) {
   const [stats, setStats] = useState<Record<string, RunStat>>({})
   /** §41：归档成功提示（横幅随降级解除消失，提示由面板持有，手动关闭） */
@@ -1036,7 +1041,11 @@ export function AgentsPanel({
           )}
           <span className="row-spacer" />
           {stoppable && exec && (
-            <ConfirmStopButton claimed={claimed} onConfirm={() => void stopAgentWithChildren(agent, exec.execId)} />
+            <ConfirmStopButton
+              claimed={claimed}
+              busy={stoppingExecs.includes(exec.execId)}
+              onConfirm={() => void stopAgentWithChildren(agent, exec.execId)}
+            />
           )}
           {/* U13/R22：进入会话——已停止的子 agent 就地接管（跨 home 行属于
               它自己的工作区，不给入口）。agent 还在活跃交互会话（master 终端
