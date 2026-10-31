@@ -88,14 +88,9 @@ pub fn problem_from_launch_error(err: &str) -> (&'static str, String, Option<Str
 }
 
 pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
-    // F-TERM-56：claude 暂只支持交互式（终端主 agent）——headless 派发会带
-    // 无人值守参数、无 omt MCP 注入、无流适配器（U14 才落地），在弹窗里
-    // 放行只会让用户启动一个必失败的 exec。U14 移除此闸门。
-    if req.harness == "claude" && !req.mode.is_interactive() {
-        return Err(
-            "claude 暂不支持后台派发（子 agent 接入未完成）——请在 Agents 页打开终端使用".into(),
-        );
-    }
+    // F-TERM-56 的 claude headless 闸门已随 U14 移除：流适配器（claude-
+    // stream）、无人值守参数、MCP 注入（AdditionalArgs 的 spawn_args 进
+    // headless argv）均已就位。
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }

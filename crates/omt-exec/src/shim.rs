@@ -346,15 +346,6 @@ fn run_inner(
 
     let prompt_file =
         omt_harness::harness::prompt_file_path(&agent_dir, exec_id, plan.prompt_channel);
-    let args = omt_harness::harness::compose_launch_args(
-        &plan,
-        spec.unattended,
-        &spec.prompt,
-        prompt_file.as_deref(),
-        spec.model.as_deref(),
-        spec.resume_session.as_deref(),
-    );
-    let env_additions = plan.sanitized_env();
     let mcp = crate::mcp_injection::prepare(
         &spec.omt_path,
         runtime_dir,
@@ -363,6 +354,19 @@ fn run_inner(
         exec_id,
         false,
     )?;
+    // U14：headless argv 同样并入 claude 的 MCP 注入参数（--mcp-config /
+    // --settings）——此前只有交互路径带（shim 的 spawn_args 漏接），子
+    // agent 拿不到 omt 工具
+    let mut args = omt_harness::harness::compose_launch_args(
+        &plan,
+        spec.unattended,
+        &spec.prompt,
+        prompt_file.as_deref(),
+        spec.model.as_deref(),
+        spec.resume_session.as_deref(),
+    );
+    args.extend(mcp.spawn_args().iter().cloned());
+    let env_additions = plan.sanitized_env();
     if let Some(path) = &prompt_file {
         if let Err(e) = std::fs::write(path, &spec.prompt) {
             let _ = crate::mcp_injection::release(runtime_dir, &mcp);

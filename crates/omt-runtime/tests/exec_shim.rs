@@ -21,6 +21,10 @@ struct Rig {
     runtime: PathBuf,
     home_id: String,
     agent_id: String,
+    /// U14：shim 进程要携带的宿主形态环境变量（F-TERM-139/183 e2e 用）
+    extra_env: Vec<(String, String)>,
+    /// U14：shim 目标 exec id（pi rig 恒 exec-e2e，claude rig 用 exec-cl）
+    exec_id: String,
 }
 
 fn rig(harness_body: &str) -> Rig {
@@ -95,12 +99,20 @@ fn rig_at(tmp: tempfile::TempDir, home_id: &str, harness_body: &str) -> Rig {
         runtime,
         home_id: home_id.to_string(),
         agent_id: agent.id,
+        extra_env: Vec::new(),
+        exec_id: "exec-e2e".into(),
     }
 }
 
 /// shim 子进程的 OMT_HOME 指向临时目录：它若需要拉起 daemon，daemon 打开的
 /// 全局 home 是临时的，不碰开发者真实的 ~/.omt。
 fn shim(rig: &Rig) -> Command {
+    let exec_id = rig.exec_id.clone();
+    shim_exec(rig, &exec_id)
+}
+
+/// U14：claude rig 用不同的 exec id——按参数传。
+fn shim_exec(rig: &Rig, exec_id: &str) -> Command {
     let mut cmd = Command::new(omt());
     cmd.args([
         "--runtime-dir",
@@ -108,9 +120,12 @@ fn shim(rig: &Rig) -> Command {
         "exec-shim",
         &rig.home_id,
         &rig.agent_id,
-        "exec-e2e",
+        exec_id,
     ])
     .env("OMT_HOME", rig._tmp.path().join("global"));
+    for (key, value) in &rig.extra_env {
+        cmd.env(key, value);
+    }
     cmd
 }
 
@@ -223,4 +238,464 @@ fn shim_keeps_workspace_home_open_while_harness_runs() {
         Some(0),
         "无保活：home 静默关闭后访问失败（反例）"
     );
+}
+
+// ── U14：claude headless 子 agent ─────────────────────────────────────────
+
+/// claude 形态的 rig：假 claude 脚本 + `claude` harness 配置 + spec（无 run）。
+fn claude_rig(body: &str) -> Rig {
+    claude_rig_at(tempfile::tempdir().unwrap(), body, None, None)
+}
+
+fn claude_rig_at(
+    tmp: tempfile::TempDir,
+    body: &str,
+    run_id: Option<String>,
+    extra_env: Option<Vec<(String, String)>>,
+) -> Rig {
+    let runtime = tmp.path().join("run");
+    let home_path = tmp.path().join("ws").join(".omt");
+    std::fs::create_dir_all(&home_path).unwrap();
+    std::fs::create_dir_all(tmp.path().join("global")).unwrap();
+    let fake = write_script(tmp.path(), "fake-claude", body);
+    omt_harness::harness::upsert_config(
+        &runtime,
+        "claude",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: fake.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    let agent = omt_exec::agents::register_agent(
+        &runtime,
+        "h_cl",
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-cl".into(),
+            node_id: None,
+            run_id: run_id.clone(),
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        },
+    )
+    .unwrap();
+    let spec = omt_exec::spec::LaunchSpec {
+        schema_version: omt_exec::spec::SPEC_SCHEMA_VERSION,
+        home_id: "h_cl".into(),
+        home_path,
+        agent_id: agent.id.clone(),
+        exec_id: "exec-cl".into(),
+        harness: "claude".into(),
+        node_id: None,
+        run_id,
+        unattended: true,
+        model: None,
+        resume_session: None,
+        prompt: "go".into(),
+        max_duration_secs: Some(60),
+        omt_path: omt(),
+        mode: omt_exec::spec::LaunchMode::Headless,
+        role: omt_exec::agents::ExecRole::Worker,
+    };
+    let dir = omt_exec::layout::agent_dir(&runtime, "h_cl", &agent.id).unwrap();
+    spec.write(&omt_exec::layout::exec_file(
+        &dir,
+        "exec-cl",
+        omt_exec::layout::ExecFile::Spec,
+    ))
+    .unwrap();
+    Rig {
+        _tmp: tmp,
+        runtime,
+        home_id: "h_cl".to_string(),
+        agent_id: agent.id,
+        // 宿主会话类环境变量由调用方注入 shim 进程（F-TERM-139/183 形态）
+        extra_env: extra_env.unwrap_or_default(),
+        exec_id: "exec-cl".into(),
+    }
+}
+
+/// U14：claude headless 的 argv 契约——带 `-p` 与 stream-json 参数、无人
+/// 值守权限参数，**不带** `--session-id`（headless 不预分配）；事件流
+/// （init 的 session_id / assistant 文本 / tool_use / tool_result / result
+/// usage）映射为统一事件并归档 session id 与 usage。
+#[test]
+fn claude_headless_argv_and_transcript_events() {
+    let body = r#"
+echo '{"type":"system","subtype":"init","session_id":"sess-cl-1","cwd":"/ws","tools":[]}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"CLAUDE-E2E"}]},"session_id":"sess-cl-1"}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo PROBE"}}]},"session_id":"sess-cl-1"}'
+echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"PROBE\n","is_error":false}]},"session_id":"sess-cl-1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"sess-cl-1","usage":{"input_tokens":100,"output_tokens":50}}'
+exit 0
+"#;
+    let rig = claude_rig(body);
+    let status = shim(&rig).status().unwrap();
+    assert!(status.success(), "{status:?}");
+    let a = agent(&rig);
+    assert_eq!(
+        a.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "正常收官不是失败"
+    );
+    assert_eq!(a.execs[0].exit_code, Some(0));
+    // argv：-p + stream-json + 无人值守权限参数；无 --session-id / --resume
+    let dir = omt_exec::layout::agent_dir(&rig.runtime, &rig.home_id, &rig.agent_id).unwrap();
+    let jsonl = std::fs::read_to_string(omt_exec::layout::exec_file(
+        &dir,
+        "exec-cl",
+        omt_exec::layout::ExecFile::Jsonl,
+    ))
+    .unwrap();
+    let header: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+    let argv = header["argv"].as_array().unwrap();
+    assert!(
+        argv.contains(&serde_json::json!("-p")),
+        "argv 应带 -p：{argv:?}"
+    );
+    assert!(
+        argv.contains(&serde_json::json!("--output-format"))
+            && argv.contains(&serde_json::json!("stream-json")),
+        "argv 应带 stream-json：{argv:?}"
+    );
+    assert!(
+        argv.contains(&serde_json::json!("--dangerously-skip-permissions")),
+        "无人值守权限参数：{argv:?}"
+    );
+    assert!(
+        !argv.contains(&serde_json::json!("--session-id")),
+        "headless 不预分配会话：{argv:?}"
+    );
+    assert!(!argv.contains(&serde_json::json!("--resume")), "{argv:?}");
+    // U14：MCP 注入参数进 headless argv（--mcp-config / --settings）
+    assert!(
+        argv.contains(&serde_json::json!("--mcp-config"))
+            && argv.contains(&serde_json::json!("--settings")),
+        "headless argv 应带 claude 的 MCP 注入参数：{argv:?}"
+    );
+    // 事件：session id 归档、统一事件在 jsonl、usage 累计归档
+    assert_eq!(
+        a.execs[0].harness_session_id.as_deref(),
+        Some("sess-cl-1"),
+        "init 的 session_id 应归档"
+    );
+    assert!(jsonl.contains("CLAUDE-E2E"), "assistant 文本进事件流");
+    assert!(
+        jsonl.contains("\"kind\":\"tool_call\"") && jsonl.contains("Bash"),
+        "tool_use 映射 tool_call：{jsonl}"
+    );
+    assert!(jsonl.contains("PROBE"), "tool_result 进事件流");
+    assert_eq!(
+        a.execs[0].usage_tokens,
+        Some(150),
+        "usage=input+output 累计"
+    );
+}
+
+/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
+/// exit 0——agent 必须收口 failed 且 failureDetail 带错误文本。
+#[test]
+fn claude_result_is_error_exit_zero_records_failed() {
+    let body = r#"
+echo '{"type":"system","subtype":"init","session_id":"s","cwd":"/ws","tools":[]}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"trying"}]},"session_id":"s"}'
+echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error (400): model not found for gpt-nope","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}'
+exit 0
+"#;
+    let rig = claude_rig(body);
+    let status = shim(&rig).status().unwrap();
+    assert!(status.success(), "{status:?}");
+    let a = agent(&rig);
+    assert_eq!(
+        a.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "is_error + exit 0 必须判 failed"
+    );
+    let detail = a.execs[0].failure_detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("model not found"), "detail: {detail}");
+}
+
+/// U14 补充 2（F-TERM-146 探针对 claude 同样生效）：claude worker 未认领
+/// 就退出且 run 仍有 pending item → 收口 failed 并写明原因。这里用真
+/// daemon + 真 CLI 派发链（run 的创建与探针都要真 RPC）。
+#[test]
+fn claude_worker_exit_without_claim_flags_dangling_run() {
+    // 复用 exec_master_dispatch 的完整链路（真 daemon + 真 omt CLI）
+    // ——该文件的公共助手在另一个 target；此处直接内联最小链路。
+    let ctx = common_like_ctx("u14-claude-unclaimed");
+    let mut daemon = daemon_like(&ctx, ctx.home.clone());
+    wait_descriptor(&ctx.runtime_dir);
+    install_fake_claude(&ctx, "sleep 1\nexit 0"); // 不认领
+    let ticket = create_chain(&ctx, ctx.home.to_str().unwrap());
+    let home = served_home(&ctx);
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "claude",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = started["agentId"].as_str().unwrap().to_string();
+    // 等 agent 终态
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let a = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &agent_id)
+            .unwrap()
+            .expect("agent");
+        if !matches!(
+            a.status,
+            omt_exec::agents::AgentRecordStatus::Running
+                | omt_exec::agents::AgentRecordStatus::Starting
+        ) {
+            break a;
+        }
+        assert!(Instant::now() < deadline, "claude worker 未在 30s 内终态");
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "claude 未认领退出必须写明原因（F-TERM-146 探针对 claude 生效）"
+    );
+    let detail = settled
+        .execs
+        .iter()
+        .rev()
+        .find_map(|e| e.failure_detail.clone())
+        .unwrap_or_default();
+    assert!(detail.contains("未认领任何项即退出"), "detail: {detail}");
+    daemon.kill();
+}
+
+/// U14 补充 4：claude 子 agent 继续走会话类环境剔除——剔除发生在
+/// `launch::start → spawn_shim`（上游），必须走完整链（daemon + CLI 派发）
+/// 验证：宿主形态的 CLAUDECODE / CLAUDE_CODE_SESSION_ID /
+/// CLAUDE_PROJECT_DIR / AI_AGENT 不得下传，配置类保留。
+#[test]
+fn claude_headless_strips_host_session_env() {
+    let ctx = common_like_ctx("u14-claude-env");
+    let mut daemon = daemon_like(&ctx, ctx.home.clone());
+    wait_descriptor(&ctx.runtime_dir);
+    install_fake_claude(
+        &ctx,
+        "env > cl-env-dump.txt.tmp && mv cl-env-dump.txt.tmp cl-env-dump.txt\nexit 0",
+    );
+    let ticket = create_chain(&ctx, ctx.home.to_str().unwrap());
+    let home = served_home(&ctx);
+    let out = std::process::Command::new(omt())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args([
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "claude",
+            "--node",
+            &ticket,
+            "--json",
+        ])
+        .env("OMT_RUNTIME_DIR", &ctx.runtime_dir)
+        .env("OMT_HOME", &ctx.global_home)
+        // 宿主形态：终端里跑着 Claude Code 的桌面端启动形态
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "host-sess")
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "tok")
+        .env("CLAUDE_PROJECT_DIR", "/host/proj")
+        .env("AI_AGENT", "claude-code_2_agent")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
+        .output()
+        .expect("run omt");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump_path = ctx.home.join("cl-env-dump.txt");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !dump_path.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let dump = std::fs::read_to_string(&dump_path).expect("harness env dump");
+    for banned in [
+        "CLAUDECODE=",
+        "CLAUDE_CODE_SESSION_ID=",
+        "CLAUDE_CODE_MESSAGING_TOKEN=",
+        "CLAUDE_PROJECT_DIR=",
+        "AI_AGENT=",
+    ] {
+        assert!(
+            !dump.lines().any(|l| l.starts_with(banned)),
+            "宿主会话变量 {banned} 不得下传给 claude 子 agent：\n{dump}"
+        );
+    }
+    assert!(
+        dump.lines().any(|l| l == "CLAUDE_CODE_USE_BEDROCK=1"),
+        "配置类必须保留：\n{dump}"
+    );
+    daemon.kill();
+}
+
+// —— 上面两条用到的最小公共链路（exec_master_dispatch 的形态内联）——
+
+fn common_like_ctx(_tag: &str) -> Ctx {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime_dir = dir.path().join("rt");
+    std::fs::create_dir_all(&runtime_dir).expect("mkdir rt");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let global_home = dir.path().join("global-home");
+    std::fs::create_dir_all(&global_home).expect("mkdir global");
+    Ctx {
+        dir,
+        runtime_dir,
+        home,
+        global_home,
+    }
+}
+
+struct Ctx {
+    dir: tempfile::TempDir,
+    runtime_dir: PathBuf,
+    home: PathBuf,
+    #[allow(dead_code)]
+    global_home: PathBuf,
+}
+
+struct DaemonChild {
+    child: std::process::Child,
+}
+
+impl DaemonChild {
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn daemon_like(ctx: &Ctx, home: PathBuf) -> DaemonChild {
+    use std::process::Stdio;
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_omt-daemon"));
+    let child = Command::new(bin)
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(["--home", home.to_str().unwrap()])
+        .env("OMT_HOME", &ctx.global_home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    DaemonChild { child }
+}
+
+fn wait_descriptor(runtime: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if omt_client::read_descriptor(runtime).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("daemon descriptor 20s 未出现");
+}
+
+fn install_fake_claude(ctx: &Ctx, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = ctx.dir.path().join("fake-claude");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omt_harness::harness::upsert_config(
+        &ctx.runtime_dir,
+        "claude",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: path.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+}
+
+fn create_chain(ctx: &Ctx, home: &str) -> String {
+    let mut parent = String::new();
+    for (kind, title) in [("epic", "e"), ("story", "s"), ("ticket", "t")] {
+        let mut args = vec![
+            "--home".to_string(),
+            home.to_string(),
+            "create".to_string(),
+            "--type".to_string(),
+            kind.to_string(),
+            "--title".to_string(),
+            title.to_string(),
+        ];
+        if !parent.is_empty() {
+            args.extend(["--parent".to_string(), parent.clone()]);
+        }
+        let out = run_cli(ctx, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        parent = value["node"]["nodeId"].as_str().unwrap().to_string();
+    }
+    parent
+}
+
+fn run_cli(ctx: &Ctx, args: &[&str]) -> std::process::Output {
+    Command::new(omt())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args(args)
+        .env("OMT_RUNTIME_DIR", &ctx.runtime_dir)
+        .env("OMT_HOME", &ctx.global_home)
+        .output()
+        .expect("run omt")
+}
+
+fn served_home(ctx: &Ctx) -> String {
+    let descriptor = omt_client::read_descriptor(&ctx.runtime_dir).expect("descriptor");
+    let stream = std::os::unix::net::UnixStream::connect(&descriptor.endpoint).expect("connect");
+    let mut client = omt_client::Client::from_stream(stream);
+    let handshake = client
+        .call(
+            "handshake/request",
+            serde_json::json!({
+                "protocolVersion": "1.0",
+                "client": { "kind": "cli", "name": "u14-claude-e2e" },
+            }),
+        )
+        .expect("handshake");
+    handshake["homes"][0]["homeId"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
