@@ -168,6 +168,8 @@ interface PanelProps {
   homeId?: string
   crossHomeChildren?: import('../src/types').CrossHomeChild[]
   knownHomeIds?: string[]
+  /** F-TERM-150：图标栏工作区（homeId → 名字）——跨工作区行的名字与标注 */
+  knownWorkspaces?: Array<{ homeId: string; name: string }>
   terminalCapable?: boolean
   terminalSessions?: Record<string, import('../src/types').TerminalSessionState>
   onOpenTerminal?: (harness: string, cols: number, rows: number) => Promise<import('../src/bridge').ExecStartOutcome | null>
@@ -741,6 +743,45 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(turns[1].toolCount).toBe(0)
     expect(turns[1].usage).toBeNull()
     expect(turns[1].durationMs).toBe(0)
+  })
+
+  it('F-TERM-150：跨工作区行显示目标工作区名——在列表用名字、不在列表用短标注，不挤行名', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-m6', 'exec-m6')
+    const cross = makeAgent('a-x6', 'exec-x6', {
+      parent: { homeId: 'h_here', agentId: 'a-m6' },
+      execs: [makeExec('exec-x6', 'RUN-6')],
+    })
+    const base = await basePanelProps()
+    // ws2 在图标栏（有名字）；另一个跨工作区子 agent 的 home 不在列表
+    const cross2 = makeAgent('a-x7', 'exec-x7', {
+      parent: { homeId: 'h_here', agentId: 'a-m6' },
+      execs: [makeExec('exec-x7', 'RUN-7')],
+    })
+    render(
+      <AgentsPanel
+        {...base}
+        homeId="h_here"
+        agents={[master]}
+        crossHomeChildren={[
+          { homeId: 'h_ws2', agent: cross },
+          { homeId: 'h_gone', agent: cross2 },
+        ]}
+        knownHomeIds={['h_here', 'h_ws2']}
+        knownWorkspaces={[
+          { homeId: 'h_here', name: 'ws' },
+          { homeId: 'h_ws2', name: 'ws2' },
+        ]}
+      />,
+    )
+    // 在列表的 home：标注带工作区名（不再只有「跨工作区」）
+    expect(screen.getByText('跨工作区·ws2')).toBeTruthy()
+    // 不在列表：短标注（不再把行名挤成 A…）
+    expect(screen.getByText('跨工作区·未在列表')).toBeTruthy()
+    expect(screen.queryByText('跨工作区·工作区不在列表中')).toBeNull()
+    // 行名旁带工作区名（与本地同名 agent 区分）
+    const row = screen.getByText('Agent a-x6').closest('.agent-row') as HTMLElement
+    expect(within(row).getByText('@ws2')).toBeTruthy()
   })
 
   it('F-TERM-170：行内统计只计本 exec 认领的项——失败行不显示后来者完成的统计', async () => {
@@ -1923,7 +1964,7 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     const outer = nests[0]
     expect(outer.querySelectorAll('.agent-row').length).toEqual(3)
     // 跨 home 子行带标注；h_far 不在图标栏 → 点名
-    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
+    expect(screen.getByText('跨工作区·未在列表')).toBeTruthy()
     // 跨 home 子行不可选中（展示面）
     const crossRow = screen.getByText(`Agent a-cross`).closest('.agent-row')!
     expect(crossRow.classList.contains('foreign-row')).toBe(true)
@@ -2061,7 +2102,7 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     })
     // 不抛 RangeError（无限递归），行照常渲染
     expect(document.querySelectorAll('.agent-row').length).toBeGreaterThanOrEqual(2)
-    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
+    expect(screen.getByText('跨工作区·未在列表')).toBeTruthy()
   })
 
   it('§89 F-TERM-112：孙辈递归嵌套（子 agent 的子 agent 也显示）', async () => {

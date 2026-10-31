@@ -499,6 +499,8 @@ body {
   border: none; background: none; padding: 0; border-radius: 0; cursor: inherit;
 }
 .agent-row .terminal-status { color: var(--muted); }
+/* F-TERM-150：跨工作区行的目标工作区名（弱化，跟在行名后） */
+.agent-ws-name { color: var(--muted); font-size: 11px; flex: none; }
 /* F-TERM-169：详情面板的完整失败详情——换行原样呈现，不截断 */
 .t-failure-detail {
   margin: 6px 10px 0; padding: 6px 10px;

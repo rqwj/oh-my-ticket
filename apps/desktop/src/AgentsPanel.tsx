@@ -45,6 +45,8 @@ const EMPTY_CORRUPT: CorruptAgent[] = []
 const EMPTY_CROSS_CHILDREN: CrossHomeChild[] = []
 /** F-TERM-140：stoppingExecs 的稳定空表（同上） */
 const EMPTY_STOPPING: string[] = []
+/** F-TERM-150：knownWorkspaces 的稳定空表（同上） */
+const EMPTY_KNOWN_WS: Array<{ homeId: string; name: string }> = []
 
 /** 最新 exec：lastExecId 指针优先，缺失时回退 execs[] 末位。 */
 function latestExecOf(agent: AgentRecord): ExecRecord | null {
@@ -325,6 +327,8 @@ interface Props {
   crossHomeChildren?: CrossHomeChild[]
   /** U12/R29：图标栏里的 homeId 集合——跨 home 子行的「工作区不在列表中」标注 */
   knownHomeIds?: string[]
+  /** F-TERM-150：图标栏工作区（homeId → 名字）——跨工作区行的名字与标注 */
+  knownWorkspaces?: Array<{ homeId: string; name: string }>
   /** U13/R22：接管已停止的子 agent（store.openTakeover） */
   onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
   /** U13/R23：裁决对话框更新节点状态（store.updateNode） */
@@ -367,6 +371,7 @@ export function AgentsPanel({
   onResumeTerminalSession,
   crossHomeChildren = EMPTY_CROSS_CHILDREN,
   knownHomeIds = [],
+  knownWorkspaces = EMPTY_KNOWN_WS,
   onTakeoverAgent,
   onUpdateNodeStatus,
   onRefreshAgents,
@@ -986,6 +991,12 @@ export function AgentsPanel({
     opts: { nestedFrom?: string | null; foreignHome?: string | null; parentDeleted?: boolean } = {},
   ) => {
     const { nestedFrom = null, foreignHome = null, parentDeleted = false } = opts
+    // F-TERM-150：跨工作区行的目标工作区名（图标栏有该 home 时可得；不在
+    // 列表 → null，标注退短句不挤行名）
+    const foreignName =
+      foreignHome !== null
+        ? knownWorkspaces.find(w => w.homeId === foreignHome)?.name ?? null
+        : null
     const exec = latestExecOf(agent)
     // F-TERM-151：跨工作区行的统计键用子 agent 自己的 homeId（run 编号各
     // home 独立计数，本地同号 run 的统计不能串过来）
@@ -1028,6 +1039,9 @@ export function AgentsPanel({
       >
         <div className="agent-row-main">
           <span className="agent-name">{agentDisplayName(agent)}</span>
+          {/* F-TERM-150：跨工作区行带工作区名——与本地同名 agent（编号按
+              home 各自计数）区分得开 */}
+          {foreignName !== null && <span className="agent-ws-name">@{foreignName}</span>}
           {/* U13/R22：接管中——只在接管 exec 存活期间标注（§89 F-TERM-115：
               已结束的接管不再挂「接管中」，入口也随之回来） */}
           {exec?.mode === 'interactive' && exec?.role === 'takeover'
@@ -1137,8 +1151,17 @@ export function AgentsPanel({
           <div className="agent-row-flags">
             {/* U12/R29：跨 home 子 agent 的标注（不在图标栏时点名） */}
             {foreignHome !== null && (
-              <span className="chip child-scope-chip">
-                跨工作区{knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome) ? '·工作区不在列表中' : ''}
+              <span
+                className="chip child-scope-chip"
+                title={knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome)
+                  ? '该工作区不在图标栏列表中——主 agent 不能再向它派发'
+                  : `子 agent 位于工作区 ${foreignName ?? foreignHome}`}
+              >
+                {foreignName !== null
+                  ? `跨工作区·${foreignName}`
+                  : knownHomeIds.length > 0 && !knownHomeIds.includes(foreignHome)
+                    ? '跨工作区·未在列表'
+                    : '跨工作区'}
               </span>
             )}
             {/* U12：父级已删除的子 agent 升顶层时的标注 */}

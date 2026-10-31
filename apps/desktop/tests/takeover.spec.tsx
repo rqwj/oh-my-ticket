@@ -504,7 +504,7 @@ describe('U13 §89 修复轮：接管结束的界面状态与裁决守卫', () =
     )
     // master 行（interactive 运行中）与跨 home 行都不出现入口
     expect(screen.queryByRole('button', { name: '进入会话' })).toBeNull()
-    expect(screen.getByText('跨工作区·工作区不在列表中')).toBeTruthy()
+    expect(screen.getByText('跨工作区·未在列表')).toBeTruthy()
   })
 })
 
