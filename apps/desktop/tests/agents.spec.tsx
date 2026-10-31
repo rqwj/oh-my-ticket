@@ -941,6 +941,41 @@ describe('U5 AgentsPanel 列表', () => {
     expect(onStopAgent).toHaveBeenCalledWith('exec-a')
   })
 
+  it('F-TERM-143(2)：未 attach 的后台终端显示「后台运行」，选中连接后行内跟面板一致', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-bg', 'exec-bg', { status: 'running' })
+    master.execs[0].mode = 'interactive'
+    master.execs[0].role = 'master'
+    const base = await basePanelProps()
+    // 无会话条目（F-TERM-26：只有选中时才 attach）——修复前恒「重连中」
+    const { rerender } = render(
+      <AgentsPanel {...base} agents={[master]} selectedAgentId={null} />,
+    )
+    expect(screen.getByText('后台运行')).toBeTruthy()
+    expect(screen.queryByText('重连中')).toBeNull()
+    // store 只登记了 reconnecting 条目（refreshAgents 的登记态）——同样是后台
+    rerender(
+      <AgentsPanel
+        {...base}
+        agents={[master]}
+        selectedAgentId={null}
+        terminalSessions={{ 'exec-bg': { execId: 'exec-bg', agentId: 'a-bg', conn: 'reconnecting' } }}
+      />,
+    )
+    expect(screen.getByText('后台运行')).toBeTruthy()
+    // 选中后面板 attach（conn=attached）——行内与面板一致显示「已连接」（R28）
+    rerender(
+      <AgentsPanel
+        {...base}
+        agents={[master]}
+        selectedAgentId="a-bg"
+        terminalSessions={{ 'exec-bg': { execId: 'exec-bg', agentId: 'a-bg', conn: 'attached' } }}
+      />,
+    )
+    expect(screen.getAllByText('已连接').length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText('后台运行')).toBeNull()
+  })
+
   it('F-TERM-140：stoppingExecs 里的 exec 行内显示「停止中…」并禁用终止', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const running = makeAgent('a-st1', 'exec-st1', { execs: [makeExec('exec-st1', 'RUN-1')] })

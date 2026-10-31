@@ -1025,10 +1025,19 @@ export function AgentsPanel({
           )}
           <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
           {/* F-TERM-143(1)：结束态的「正常退出」与 killed 并列读起来矛盾，且不
-              比状态本身多说什么——只保留有信息量的连接状态 */}
+              比状态本身多说什么——只保留有信息量的连接状态。
+              F-TERM-143(2)：未 attach 的后台会话不是「重连中」——F-TERM-26
+              的设计里只有选中时面板才 attach，后台行停在 reconnecting 读
+              起来像连接出了问题；如实标「后台运行」，选中连接后行内照常
+              与面板一致（R28）。判定 = 活跃交互 exec 且会话条目缺位或停在
+              reconnecting（登记态）。 */}
           {exec?.mode === 'interactive' && derivedTerminalConn(agent, terminalSessions).conn !== 'exited' && (
             <span className={`chip terminal-status ts-${derivedTerminalConn(agent, terminalSessions).conn}`}>
-              {TERMINAL_CONN_LABEL[derivedTerminalConn(agent, terminalSessions).conn]}
+              {derivedTerminalConn(agent, terminalSessions).conn === 'reconnecting'
+                && (terminalSessions[exec.execId] === undefined
+                  || terminalSessions[exec.execId].conn === 'reconnecting')
+                ? '后台运行'
+                : TERMINAL_CONN_LABEL[derivedTerminalConn(agent, terminalSessions).conn]}
             </span>
           )}
           {agent.attachment === 'orphan' && (
