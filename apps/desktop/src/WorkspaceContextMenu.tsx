@@ -53,7 +53,7 @@ export function WorkspaceRemoveOptions({
         {running === null
           ? '无法确认该工作区的会话状态。它可能还有运行中的 agent。'
           : `该工作区还有 ${running} 个运行中的会话。`}
-        移除只把它从桌面端列表去掉，不删除磁盘上的 `.omt` 目录和 ticket。
+        移除只把它从桌面端列表去掉，不删除磁盘上的 .omt 目录和 ticket。
       </p>
       <div className="chip-row">
         {/* F-TERM-144：破坏性的「停止会话并移除」不得是默认项（回车即触发）——
