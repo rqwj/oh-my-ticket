@@ -212,6 +212,9 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-162 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（rail 同步提示） | §104：`rail_sync` 失败提示多数情况下用户看不到。(1) `railSyncAliveRef` 只在 cleanup 置 false、mount 不置 true，StrictMode 下永远是 false，`tauri:dev` 不显示提示，线上构建不受影响；(2) 提示写在普通 `error`，启动时失败、移除当前工作区时失败都被随后的成功路径 `error: null` 抹掉；(3) 抹掉后 `railSyncNoticeShownRef` 仍是 true，重试继续失败也不再显示。§57 已写明 `error` 不适合放这类提示。探针全部复现 | fixed | `714f2d2`：提示移到独立粘性字段 `railNotice`（照 timeoutNotice 模式：成功刷新不清、收敛或手动关闭才清、再失败能回屏——App 顶部新增可关闭横幅）；存活 effect 改为 mount 置 true / cleanup 置 false（StrictMode 的 remount 后不再恒 false）。§104 三个探针各有用例（StrictMode 显示、refreshHomes 不清、收敛后再失败回屏，旧代码上失败核实） |
 | F-TERM-163 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`railSyncEnqueue`、5s 重试定时器） | §104：`091884c` 引入。上次失败的列表 X 在 `railSyncFailedRef` 里，新列表 B 在途时定时器读到 X 并排到 B 之后；B 成功清掉标记，X 随后写入成功，旧列表成为最终内容且不再重试。工作区已移除却回到 `rail.json`，F-TERM-113 的闸门放行。需要先有一次 `rail_sync` 失败；`rail::save` 的锁等待最长 10s，大于 5s 定时周期，锁竞争时窗口不小。探针复现 | fixed | `b364fdc`：`railSyncFailedRef` 改纯布尔标志，链上每一步与重试都写 `railSyncLatestRef`（enqueue 入口同步更新）——排队的旧轮次写的内容也是最新列表，旧列表不可能成为最终内容。§104 探针复现用例（失败→移除写入挂起→5s 重试排队→放行）：重试携带移除后的列表，回退「重试用捕获 paths」后失败核实 |
 | F-TERM-164 | P3 | efficiency | 桌面/U12 / R29 | `apps/desktop/src-tauri/src/state.rs`（`call` 的重握手分支） | §104：未打开的 home 回 NOT_FOUND 也带 `requiresRehandshake`，重握手无法让它打开，因此这类 `run/get` 每次都多一次重新 enroll 再失败（如 daemon 重启后，跨工作区子 agent 的 home 未打开）。每次在 Registry 多留一条凭据，12 小时才过期，且 `revoke_expired` 没有调用方。功能不受影响，数量不大。代码阅读得出，未复现 | fixed | `0d5c39f`：`DaemonSession` 记录同 home 的「重握手后仍被拒」冷却（60s，测试可注入短值）——冷却期内带提示的拒绝直接上抛，不再每次调用多一次 enroll（Registry 不再堆 12h 凭据）。假 daemon 用例覆盖全周期（首次重握手×1、冷却期内不再握手、过期后恢复），禁用冷却后失败核实。§104 的两个测试缺口另由 `0ccece7` 补齐 |
+| F-TERM-165 | P3 | efficiency | 桌面/U14 / U5 | `apps/desktop/src/AgentsPanel.tsx`（F-TERM-161 的 5s 定时器） | §106：定时器不看窗口是否可见，也没有上限。`d87acc7` 引入。agents 轮询有 `visibilityState` 判断，这里没有。拉取一直失败（如跨工作区 home 未打开）或存在没有 agent 的孤儿 running run 时，窗口隐藏也永远每 5s 一次 `run/list` + `run/get`。探针：隐藏 10 分钟，两种情况各 120 次 `run/list`、120 次 `run/get`（各 1 个 run，随 run 数增长） | fixed | `a751380`：定时器 tick 加 `visibilityState !== "visible"` 早退（与 agents 轮询同款判定）；失败的 run/get 按键记指数退避（5s→10s→20s→40s…封顶 60s，成功清零），退避中的键在扫描决策处让路且不动签名（F-TERM-158 的失败重试语义在退避到期后恢复）。用例：隐藏 15s 不扫 run/list、恢复可见继续（旧代码失败）；持续失败 60s 内 run/get ≤5 次（无退避约 13 次，旧代码失败） |
+| F-TERM-166 | P3 | correctness | 桌面/U14 / R29 | `apps/desktop/src/AgentsPanel.tsx`（`scanOnce`） | §106：F-TERM-161 说缓存里有待确认项时定时器负责收口，但 `scanOnce` 只在「本 home 的 run 已结束」时重拉。跨工作区 run，以及本 home 挂有 agent 且仍 running 的 run，待确认项在别处解决后，弹窗一直留着，定时器只空转 `run/list`（探针 60s：12 次 `run/list`、0 次 `run/get`）。弹窗滞留是既有行为，空转是本轮新增。`hasAwaiting` 不分 home，切走后也不停 | fixed | `8300b13`：scanOnce 每轮直接按键重拉缓存里仍带待确认项的 run（`splitStatKey` 取所属 home，跨工作区与本 home 仍 running 的 run 都覆盖）——项在别处解决后下一轮弹窗收口，条件不再命中即自停；退避键让路。§106 两个探针场景（跨工作区子 agent 的 run、本 home 挂 agent 且 run running）各有用例，旧代码上失败核实 |
+| F-TERM-167 | P3 | ux | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`railSyncNoticeOf`） | §106：提示只写「派发可能被误拒」。移除工作区时同步失败的后果相反：旧列表还留着，master 仍能派发进已移除的工作区，文案没有说。代码阅读得出 | fixed | `c7de7a7`：文案改为「图标栏列表未生效（err）：主 agent 可能无法派发到新加的工作区，或仍能派进已移除的工作区——将自动重试，也可重启桌面端」，两种后果都写明；用例断言「未生效」「已移除」两个要素 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3429,3 +3432,38 @@ F-TERM-161 定 P2：弹窗不出现时，外部执行者的待确认项没有其
 **每项先写失败用例并核实**：161（三个用例改稳定引用后旧代码全失败）、162（§104 三探针用例旧代码失败）、163（回退「重试用捕获 paths」后失败）、164（禁用冷却后失败）。
 
 **没做的**：F-TERM-164 的冷却时长 60s 是拍板值（无复现数据支撑更长/更短）；`revoke_expired` 仍无调用方（daemon 侧既有状态，不在本轮范围）。
+
+### §106. §105 修复的 review（2026-10-31，代码 `2dc77ee`）
+
+范围 `688ecc6..2dc77ee`。结论：F-TERM-161–164 主体通过，§104 的探针场景都已修好；F-TERM-161 的定时器留下 F-TERM-165、166。没有阻塞项。
+
+全量检查：`cargo test --workspace` 661 通过 0 失败；clippy、fmt、`pnpm build` 退出码 0。桌面 vitest 首轮 1 失败、406 通过，失败用例名没有留下（输出被截断）；之后单独连跑 12 次、6 路并发跑 36 次，全部 407/407。无法复现，原因未知，视为偶发。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-161 | 通过。外部 run 的待确认项、弹窗收口、失败重试都由定时器驱动，用例改成稳定引用；无事可跟进时定时器不扫。遗留 F-TERM-165、166 |
+| F-TERM-162 | 通过。StrictMode、成功刷新、再次失败都已覆盖。手动关闭后，若仍在失败，5s 内会再次出现，提交说明写明这是预期行为。遗留 F-TERM-167 |
+| F-TERM-163 | 通过。写入串行，每一步写最新列表，最后一步决定最终内容和失败标记 |
+| F-TERM-164 | 通过。`daemon_reconnect` 重建会话时冷却清空，声明新 home 的正常路径不受影响。master 在冷却期内声明的 home 最多空白 60s，之后由 F-TERM-161 的重试自愈 |
+| 测试缺口（`0ccece7`） | 通过。F-113 断言 home A 的 run 列表为空；F-156 第二形态有单测 |
+
+探针（临时工作树，已删除）：
+
+| 场景 | 结果 |
+|---|---|
+| 窗口隐藏 10 分钟，拉取一直失败 | `run/list` 120 次，`run/get` 120 次 |
+| 窗口隐藏 10 分钟，孤儿 running run | `run/list` 120 次，`run/get` 120 次 |
+| 跨工作区待确认项已在别处完成，等 60s | 弹窗仍在；该 run 的 `run/get` 0 次，`run/list` 12 次 |
+| 本 home 挂 agent 的 running run，待确认项已在别处完成，等 60s | 弹窗仍在；`run/get` 0 次，`run/list` 12 次 |
+
+GUI 复测尚未进行。
+
+### §107. §106 三项的修复（2026-10-31）
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-165 | `a751380` | 扫描定时器加可见性早退；失败 run/get 按键指数退避（封顶 60s） |
+| F-TERM-166 | `8300b13` | 缓存里带待确认项的 run 每轮直接按键重拉（含跨工作区），弹窗不再滞留 |
+| F-TERM-167 | `c7de7a7` | rail 提示文案写明「列表未生效」的两个方向后果 |
+
+**每项先写失败用例并核实**（165 两用例、166 两探针场景、167 文案断言）。§105 遗留不变：冷却 60s 拍板值、`revoke_expired` 无调用方。
