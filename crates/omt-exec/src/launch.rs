@@ -604,6 +604,11 @@ fn is_host_session_env(key: &str) -> bool {
             | "CLAUDE_CODE_SESSION_ATTENDED"
             | "CLAUDE_CODE_ENTRYPOINT"
             | "CLAUDE_CODE_EXECPATH"
+            // F-TERM-183：宿主会话形态变量——PROJECT_DIR 在跨工作区派发时
+            // 指向主 agent 的项目而非子 agent 的工作区；AI_AGENT 标识
+            // 宿主 agent 本身（不是 CLAUDE 前缀，单列）
+            | "CLAUDE_PROJECT_DIR"
+            | "AI_AGENT"
     )
 }
 
@@ -706,6 +711,10 @@ mod tests {
             "CLAUDE_CODE_SESSION_ATTENDED",
             "CLAUDE_CODE_ENTRYPOINT",
             "CLAUDE_CODE_EXECPATH",
+            // F-TERM-183：宿主会话的另外两个形态变量——PROJECT_DIR 在跨
+            // 工作区派发时指向主 agent 的项目而非子 agent 的工作区
+            "CLAUDE_PROJECT_DIR",
+            "AI_AGENT",
         ] {
             assert!(is_host_session_env(hit), "{hit} 应命中");
         }

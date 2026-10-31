@@ -986,6 +986,10 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
     std::env::set_var("CLAUDE_CODE_SESSION_ATTENDED", "true");
     std::env::set_var("CLAUDE_CODE_ENTRYPOINT", "cli");
     std::env::set_var("CLAUDE_CODE_EXECPATH", "/usr/local/bin/claude");
+    // F-TERM-183：宿主会话形态变量——PROJECT_DIR 跨工作区派发时指向主
+    // agent 的项目，AI_AGENT 标识宿主 agent 本身
+    std::env::set_var("CLAUDE_PROJECT_DIR", "/host/project");
+    std::env::set_var("AI_AGENT", "claude-code_2-1-312_agent");
     let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
     let fake = FakeDaemon;
     let outcome = omt_exec::launch::start(
@@ -1010,6 +1014,8 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
     std::env::remove_var("CLAUDE_CODE_SESSION_ATTENDED");
     std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
     std::env::remove_var("CLAUDE_CODE_EXECPATH");
+    std::env::remove_var("CLAUDE_PROJECT_DIR");
+    std::env::remove_var("AI_AGENT");
     let dump = std::fs::read_to_string(&dump_path).expect("harness env dump");
     for banned in [
         "CLAUDECODE=",
@@ -1021,6 +1027,8 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
         "CLAUDE_CODE_SESSION_ATTENDED=",
         "CLAUDE_CODE_ENTRYPOINT=",
         "CLAUDE_CODE_EXECPATH=",
+        "CLAUDE_PROJECT_DIR=",
+        "AI_AGENT=",
     ] {
         assert!(
             !dump.lines().any(|l| l.starts_with(banned)),
