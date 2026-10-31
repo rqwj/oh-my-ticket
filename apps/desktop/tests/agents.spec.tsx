@@ -816,6 +816,38 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(within(row).getByText('@ws2')).toBeTruthy()
   })
 
+  it('F-TERM-174：选中行的重连显示「重连中」（面板真实断线形态），未选中行才显示「后台运行」', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const master = makeAgent('a-174', 'exec-174', { status: 'running' })
+    master.execs[0].mode = 'interactive'
+    master.execs[0].role = 'master'
+    const base = await basePanelProps()
+    // 选中 + TerminalPane 写入 conn: 'reconnecting'（真实断线/手动重连的
+    // 形态）——选中行必须与面板一致显示「重连中」（R28），不得显示
+    // 「后台运行」；未选中行才是「后台运行」
+    const { rerender } = render(
+      <AgentsPanel
+        {...base}
+        agents={[master]}
+        selectedAgentId="a-174"
+        terminalSessions={{ 'exec-174': { execId: 'exec-174', agentId: 'a-174', conn: 'reconnecting' } }}
+      />,
+    )
+    expect(screen.getByText('重连中')).toBeTruthy()
+    expect(screen.queryByText('后台运行')).toBeNull()
+    // 取消选中（看别的 agent / 空选）——同一条目回到「后台运行」
+    rerender(
+      <AgentsPanel
+        {...base}
+        agents={[master]}
+        selectedAgentId={null}
+        terminalSessions={{ 'exec-174': { execId: 'exec-174', agentId: 'a-174', conn: 'reconnecting' } }}
+      />,
+    )
+    expect(screen.getByText('后台运行')).toBeTruthy()
+    expect(screen.queryByText('重连中')).toBeNull()
+  })
+
   it('F-TERM-170：行内统计只计本 exec 认领的项——失败行不显示后来者完成的统计', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     // 同一 run：Agent A 模型报错、什么都没认领；Agent B 复用该 run 认领并完成
