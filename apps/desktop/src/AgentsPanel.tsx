@@ -654,6 +654,17 @@ export function AgentsPanel({
       statSigsRef.current[key] = sig
       void pull(homeOfRun, runId)
     }
+    // F-TERM-166：缓存里仍带待确认项的 run 直接按键重拉——项可能在别处
+    // 被解决（该工作区自己的面板、CLI 的 admin report），而 run/list 的
+    // 收口分支只覆盖「本 home 的 run 已结束」：跨工作区 run、本 home 仍
+    // running 的 run 都靠这里收口，弹窗不留滞、定时器不空转。项消失后
+    // 条件不再命中，自然停止；退避键（F-TERM-165）让路。
+    for (const [key, stat] of Object.entries(statsRef.current)) {
+      if (!stat.items.some(i => i.state === 'awaiting_confirmation')) continue
+      if (throttled(key)) continue
+      const { homeId: homeOfRun, runId } = splitStatKey(key)
+      void pull(homeOfRun, runId)
+    }
     // U14 兜底扫描（F-U14-5）：信任门可由外部执行者（CLI/其他 MCP 客户端）
     // 触发，agents 列表无对应记录——对 home 的 run 扫一遍详情（失败静默）。
     // F-TERM-157：挂有 agent 的 running run 按上面的 agent 签名刷新；**无

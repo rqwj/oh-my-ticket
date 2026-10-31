@@ -1245,6 +1245,83 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     }
   })
 
+  it('F-TERM-166：跨工作区 run 的待确认项在别处解决——定时器直接按键重拉，弹窗收口', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      // 跨工作区子 agent 的 run 首拉就带待确认项；随后在别处（该工作区的
+      // 面板 / CLI admin report）被确认 → done
+      let detail: RunDetail = {
+        run: { id: 'RUN-FAR', status: 'running' },
+        items: [{ nodeId: 'T-FAR', state: 'awaiting_confirmation', attempts: 1, title: '远端' }],
+      }
+      const fetchRun = vi.fn(async () => detail as never)
+      const base = await basePanelProps()
+      const master = makeAgent('a-m5', 'exec-m5')
+      const cross = makeAgent('a-x5', 'exec-x5', {
+        status: 'exited',
+        attachment: 'none',
+        parent: { homeId: 'h1', agentId: 'a-m5' },
+        execs: [makeExec('exec-x5', 'RUN-FAR')],
+      })
+      render(
+        <AgentsPanel
+          {...base}
+          fetchRun={fetchRun}
+          agents={[master]}
+          crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+        />,
+      )
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByRole('alertdialog')).toBeTruthy()
+      const pullsSoFar = fetchRun.mock.calls.length
+      // 别处解决 → 定时器直接按键重拉（修复前：run/list 空转、run/get 0 次，
+      // 弹窗滞留）
+      detail = {
+        run: { id: 'RUN-FAR', status: 'completed' },
+        items: [{ nodeId: 'T-FAR', state: 'done', attempts: 1 }],
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun.mock.calls.length).toBeGreaterThan(pullsSoFar)
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-166：本 home 挂 agent 且 run 仍 running 的待确认项——别处解决后同样收口', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      let detail: RunDetail = {
+        run: { id: 'RUN-LOC', status: 'running' },
+        items: [{ nodeId: 'T-LOC', state: 'awaiting_confirmation', attempts: 1, title: '本地' }],
+      }
+      const fetchRun = vi.fn(async () => detail as never)
+      const base = await basePanelProps()
+      const worker = makeAgent('a-w5', 'exec-w5', {
+        status: 'exited',
+        attachment: 'none',
+        execs: [makeExec('exec-w5', 'RUN-LOC')],
+      })
+      render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[worker]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByRole('alertdialog')).toBeTruthy()
+      // run 仍 running、agent 状态不变（sig 不变）——修复前定时器只扫
+      // run/list 不重拉，弹窗滞留
+      detail = {
+        run: { id: 'RUN-LOC', status: 'running' },
+        items: [{ nodeId: 'T-LOC', state: 'done', attempts: 1 }],
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-161：定时器不空转——无待跟进的 run 时不再扫 run/list', async () => {
     vi.useFakeTimers()
     try {
