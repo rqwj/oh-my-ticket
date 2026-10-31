@@ -15,7 +15,7 @@
  * 上滚解除跟随并显示「回到最新 (N)」pill，点击回贴底恢复。live 且长时间
  * 无输出（IDLE_THRESHOLD_MS）显示「长时间无输出」提示（§3.2）。
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { TranscriptEvent } from './bridge'
 import type { AgentRecord } from './types'
 import { agentDisplayName, ConfirmStopButton } from './agentUi'
@@ -308,6 +308,10 @@ interface Props {
   awaitingCount?: number | null
   /** F-DEL：删除 agent（继续执行右侧红色按钮；确认弹窗由 AgentsPanel 呈现） */
   onDeleteAgent?: () => void
+  /** 当前显示的 exec 的发起方标注（AgentsPanel 决定是否有内容） */
+  origin?: ReactNode
+  /** 多 exec 的切换条（F-TERM-155；放在头部工具行） */
+  execSwitch?: ReactNode
 }
 
 export function TranscriptView({
@@ -318,6 +322,8 @@ export function TranscriptView({
   onResumeAgent,
   awaitingCount = null,
   onDeleteAgent,
+  origin,
+  execSwitch,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [follow, setFollow] = useState(true)
@@ -399,64 +405,73 @@ export function TranscriptView({
 
   return (
     <div className="transcript-view">
+      {/* §117：头部结构固定——身份与操作一行、exec 切换与视图一行。发起方
+          只属于部分 exec，放在身份行的文字槽里，切换时不改变头部高度 */}
+      <div className="t-header">
+        <div className="t-header-main">
+          <span className="agent-name">{agentDisplayName(agent)}</span>
+          <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
+          {origin}
+          <span className="row-spacer" />
+          {/* F-EXEC-5：orphan（不受控、pid 存活）不可续跑——append 会把
+              attachment 覆盖回 Live 丢失追踪；指路「请先强制终止」（入口在
+              左侧列表行的「强制终止」按钮）。 */}
+          {!live && agent.attachment === 'orphan' && (
+            <span
+              className="orphan-badge"
+              title="执行进程已丢失、harness 仍在运行：请先在列表中强制终止该 agent，再重新派发"
+            >
+              续跑不可用·请先强制终止
+            </span>
+          )}
+          {!live && onResumeAgent && agent.attachment !== 'orphan' && (
+            <button
+              className="chip"
+              onClick={onResumeAgent}
+              title={
+                agent.lastSessionId
+                  ? `续跑上次会话（${agent.lastSessionId.slice(0, 8)}…）——保留该 agent 的模型上下文`
+                  : '该 Agent 无历史会话——将新开会话执行其关联 ticket'
+              }
+            >
+              继续执行
+            </button>
+          )}
+          {!live && onDeleteAgent && (
+            <button
+              className="chip danger-chip"
+              title="删除该 agent（不可恢复）"
+              onClick={onDeleteAgent}
+            >
+              删除
+            </button>
+          )}
+          {live && onStopAgent && <ConfirmStopButton claimed={claimed} onConfirm={onStopAgent} />}
+        </div>
+        <div className="t-header-tools">
+          {execSwitch}
+          <span className="row-spacer" />
+          <button
+            className={`chip${viewMode === 'normal' ? ' active' : ''}`}
+            title="按消息类型分组呈现（思考/工具块折叠，对齐 dsh 交互）"
+            onClick={() => setViewMode('normal')}
+          >
+            普通
+          </button>
+          <button
+            className={`chip${viewMode === 'raw' ? ' active' : ''}`}
+            title="原始行式视图（逐行，含未解析输出）"
+            onClick={() => setViewMode('raw')}
+          >
+            Raw
+          </button>
+        </div>
+      </div>
       {failureDetail !== null && (
         <div className="t-failure-detail" role="alert" title={failureDetail}>
           {failureDetail}
         </div>
       )}
-      <div className="t-header">
-        <span className="agent-name">{agentDisplayName(agent)}</span>
-        <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
-        <button
-          className={`chip${viewMode === 'normal' ? ' active' : ''}`}
-          title="按消息类型分组呈现（思考/工具块折叠，对齐 dsh 交互）"
-          onClick={() => setViewMode('normal')}
-        >
-          普通
-        </button>
-        <button
-          className={`chip${viewMode === 'raw' ? ' active' : ''}`}
-          title="原始行式视图（逐行，含未解析输出）"
-          onClick={() => setViewMode('raw')}
-        >
-          Raw
-        </button>
-        <span className="row-spacer" />
-        {/* F-EXEC-5：orphan（不受控、pid 存活）不可续跑——append 会把
-            attachment 覆盖回 Live 丢失追踪；指路「请先强制终止」（入口在
-            左侧列表行的「强制终止」按钮）。 */}
-        {!live && agent.attachment === 'orphan' && (
-          <span
-            className="orphan-badge"
-            title="执行进程已丢失、harness 仍在运行：请先在列表中强制终止该 agent，再重新派发"
-          >
-            续跑不可用·请先强制终止
-          </span>
-        )}
-        {!live && onResumeAgent && agent.attachment !== 'orphan' && (
-          <button
-            className="chip"
-            onClick={onResumeAgent}
-            title={
-              agent.lastSessionId
-                ? `续跑上次会话（${agent.lastSessionId.slice(0, 8)}…）——保留该 agent 的模型上下文`
-                : '该 Agent 无历史会话——将新开会话执行其关联 ticket'
-            }
-          >
-            继续执行
-          </button>
-        )}
-        {!live && onDeleteAgent && (
-          <button
-            className="chip danger-chip"
-            title="删除该 agent（不可恢复）"
-            onClick={onDeleteAgent}
-          >
-            删除
-          </button>
-        )}
-        {live && onStopAgent && <ConfirmStopButton claimed={claimed} onConfirm={onStopAgent} />}
-      </div>
       {events.length === 0 ? (
         <p className="empty-hint transcript-hint">
           {live

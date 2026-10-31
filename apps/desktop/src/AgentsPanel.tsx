@@ -1302,36 +1302,9 @@ export function AgentsPanel({
       <div className="agents-transcript">
         {resumeError && <p className="error-banner">{resumeError}</p>}
         {stopError && <p className="error-banner">{stopError}</p>}
-        {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
-        {selected && viewedExec && <OriginChip origin={viewedExec.launchedBy} />}
-        {/* F-TERM-155：exec 切换——多 exec 的 agent（worker + 接管）在此切换
-            详情面板显示哪一段过程；标签按 exec 的形态命名。
-            F-TERM-180：只在面板走 transcript 分支时显示——最新 exec 是
-            未结束的交互会话时面板固定渲染 TerminalPane（不看 viewedExec），
-            切换条是点了没反应的失效按钮 */}
-        {selected
-          && selected.execs.length > 1
-          && viewedExec
-          && !(selectedExec !== null
-            && selectedExec.mode === 'interactive'
-            && !selectedTakeoverEnded)
-          && (
-          <div className="chip-row exec-switch">
-            {[...selected.execs].reverse().map(e => (
-              <button
-                key={e.execId}
-                className={`chip${e.execId === viewedExec.execId ? ' active' : ''}`}
-                title={e.execId}
-                onClick={() => setPinnedExecId(e.execId)}
-              >
-                {e.mode === 'interactive'
-                  ? (e.role === 'takeover' ? '接管会话' : '终端会话')
-                  : '执行记录'}
-                <span className="exec-switch-id">·{e.execId.slice(-6)}</span>
-              </button>
-            ))}
-          </div>
-        )}
+        {/* A8：终端分支的发起方（transcript 分支在 t-header 的文字槽里） */}
+        {selected && selectedExec && selectedExec.mode === 'interactive'
+          && !selectedTakeoverEnded && viewedExec && <OriginChip origin={viewedExec.launchedBy} />}
         {selected && selectedExec && selectedExec.mode === 'interactive'
           && !selectedTakeoverEnded ? (
           <TerminalPane
@@ -1353,6 +1326,30 @@ export function AgentsPanel({
             key={viewedExec.execId}
             agent={selected}
             events={eventsOf(viewedExec.execId)}
+            origin={<OriginChip origin={viewedExec.launchedBy} />}
+            execSwitch={
+              // F-TERM-155：exec 切换——多 exec 的 agent（worker + 接管）在此
+              // 切换详情面板显示哪一段过程；标签按 exec 的形态命名。
+              // F-TERM-180：只在 transcript 分支显示——终端分支固定渲染
+              // TerminalPane（不看 viewedExec），切换条是失效按钮
+              selected.execs.length > 1 ? (
+                <div className="chip-row exec-switch">
+                  {[...selected.execs].reverse().map(e => (
+                    <button
+                      key={e.execId}
+                      className={`chip${e.execId === viewedExec.execId ? ' active' : ''}`}
+                      title={e.execId}
+                      onClick={() => setPinnedExecId(e.execId)}
+                    >
+                      {e.mode === 'interactive'
+                        ? (e.role === 'takeover' ? '接管会话' : '终端会话')
+                        : '执行记录'}
+                      <span className="exec-switch-id">·{e.execId.slice(-6)}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : undefined
+            }
             claimed={selectedClaimed}
             onStopAgent={() => onStopAgent(selectedExec.execId)}
             awaitingCount={selectedAwaiting}

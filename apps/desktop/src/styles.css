@@ -502,11 +502,10 @@ body {
 /* F-TERM-150：跨工作区行的目标工作区名（弱化，跟在行名后） */
 .agent-ws-name { color: var(--muted); font-size: 11px; flex: none; }
 /* F-TERM-155：详情面板的 exec 切换条 */
-.exec-switch { margin: 4px 0 0 10px; }
 .exec-switch .exec-switch-id { color: var(--muted); font-size: 10px; }
 /* F-TERM-169：详情面板的完整失败详情——换行原样呈现，不截断 */
 .t-failure-detail {
-  margin: 6px 10px 0; padding: 6px 10px;
+  margin-bottom: 8px; padding: 8px 12px;
   white-space: pre-wrap; word-break: break-word;
   color: var(--danger); font-size: 12px;
   border: 1px solid rgba(248, 81, 73, 0.4); border-radius: 6px;
@@ -514,8 +513,9 @@ body {
 }
 .agent-row .origin-chip { color: inherit; font-size: inherit; }
 .agent-status { font-size: 11px; padding: 1px 8px; flex-shrink: 0; }
-.agent-row .agent-status { display: inline-flex; align-items: center; gap: 5px; }
-.agent-row .agent-status::before {
+.t-header .agent-status { border: none; background: none; padding: 0; cursor: inherit; }
+.agent-row .agent-status, .t-header .agent-status { display: inline-flex; align-items: center; gap: 5px; }
+.agent-row .agent-status::before, .t-header .agent-status::before {
   content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
 }
 .agent-status.st-starting { color: #d29922; border-color: #d29922; }
@@ -568,8 +568,16 @@ body {
 .transcript-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .transcript-hint { padding: 24px 0; text-align: center; }
 .t-header {
-  display: flex; align-items: center; gap: 8px; padding-bottom: 8px;
+  display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px;
   border-bottom: 1px solid var(--border); margin-bottom: 8px;
+}
+/* §117 / F-TERM-182：两行固定高度；窄面板里按钮整体换行，不折字 */
+.t-header-main, .t-header-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 28px;
+}
+.t-header .chip { flex: none; white-space: nowrap; }
+.t-header .origin-chip {
+  border: none; background: none; padding: 0; cursor: inherit;
 }
 .t-scroll-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
 .t-scroll { flex: 1; overflow-y: auto; }

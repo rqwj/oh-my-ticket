@@ -997,6 +997,30 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(screen.getByRole('button', { name: /接管会话/ })).toBeTruthy()
   })
 
+  it('§117：切换 exec 时头部结构不变——切换条和发起方都在 t-header 内', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const agent = makeAgent('a-117', 'exec-117t', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('exec-117w'), mode: 'headless' as const, launchedBy: 'mcp' as const },
+        { ...makeExec('exec-117t'), mode: 'interactive' as const, role: 'takeover' as const },
+      ],
+      lastExecId: 'exec-117t',
+    })
+    const base = await basePanelProps()
+    render(<AgentsPanel {...base} agents={[agent]} selectedAgentId="a-117" eventsOf={() => []} />)
+    // 默认显示 worker：有发起方，且在身份行的文字槽里，不独占一行
+    expect(document.querySelector('.t-header-main .origin-chip')).toBeTruthy()
+    expect(document.querySelector('.agents-transcript > .origin-chip')).toBeNull()
+    expect(document.querySelector('.t-header-tools .exec-switch')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /接管会话/ }))
+    // 接管 exec 没有发起方：标注消失，两行结构不变
+    await waitFor(() => expect(document.querySelector('.origin-chip')).toBeNull())
+    expect(document.querySelector('.t-header-tools .exec-switch')).toBeTruthy()
+    expect(document.querySelectorAll('.t-header > div')).toHaveLength(2)
+  })
+
   it('F-TERM-179：owner 完全不在列表（切走工作区）——保留到 TTL 兜底清除', async () => {
     vi.useFakeTimers()
     try {
