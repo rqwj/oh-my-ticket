@@ -816,6 +816,43 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(within(row).getByText('@ws2')).toBeTruthy()
   })
 
+  it('F-TERM-175：同一 agent 续跑的多个 exec 都计入——全部 exec 认领项求和，别的 agent 仍不计入', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 同一 agent 在同一 run 上两次 exec：第一次完成 2 项，续跑（第二个
+    // exec）完成 1 项——行内应显示「完成 3」（该 agent 的合计）；只看最新
+    // exec 的口径（F-TERM-170 初版）会丢掉前两次
+    const resumed = makeAgent('a-resume', 'exec-r2', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        makeExec('exec-r1', 'RUN-9'),
+        makeExec('exec-r2', 'RUN-9'),
+      ],
+      lastExecId: 'exec-r2',
+    })
+    // 另一个 agent 也在该 run 完成过一项——不得计入 resumed 的行
+    const other = makeAgent('a-other', 'exec-o9', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-o9', 'RUN-9')],
+    })
+    const fetchRun = vi.fn(async () => runDetail([
+      { state: 'done', executorActor: 'mcp:9/exec:exec-r1' },
+      { state: 'done', executorActor: 'mcp:9/exec:exec-r1' },
+      { state: 'done', executorActor: 'mcp:9/exec:exec-r2' },
+      { state: 'done', executorActor: 'mcp:9/exec:exec-o9' },
+    ]) as never)
+    const base = await basePanelProps()
+    render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[resumed, other]} />)
+    await act(async () => { await Promise.resolve() })
+    const resumedRow = screen.getByText('Agent a-resume').closest('.agent-row') as HTMLElement
+    // 该 agent 两次 exec 合计完成 3（exec-r1×2 + exec-r2×1）；修复前只计
+    // 最新 exec（完成 1），更早的口径（run 级）会把 a-other 的也算进来
+    expect(within(resumedRow).getByText(/完成 3 \/ 失败 0/)).toBeTruthy()
+    const otherRow = screen.getByText('Agent a-other').closest('.agent-row') as HTMLElement
+    expect(within(otherRow).getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
+  })
+
   it('F-TERM-174：选中行的重连显示「重连中」（面板真实断线形态），未选中行才显示「后台运行」', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-174', 'exec-174', { status: 'running' })

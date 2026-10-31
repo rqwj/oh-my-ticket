@@ -1018,14 +1018,19 @@ export function AgentsPanel({
     const statHome = foreignHome ?? homeId
     const stat = exec?.runId ? stats[statKey(statHome, exec.runId)] : undefined
     const claimed = exec && stat ? claimedCountForExec(stat.items, exec.execId) : null
-    // F-TERM-170：行内统计只计**本 exec 认领**的项——run 级统计会把复用
-    // 该 run 的后来者完成的工作记到先失败的 agent 头上（Agent 22 什么都没
-    // 做，Agent 23 完成后它从「完成 0」变成「完成 1」）。认领判定与
-    // claimedCountForExec 同一后缀规则。
+    // F-TERM-170/175：行内统计只计**该 agent 自己认领**的项——run 级统计
+    // 会把复用该 run 的后来者完成的工作记到先失败的 agent 头上（Agent 22
+    // 什么都没做，Agent 23 完成后它从「完成 0」变成「完成 1」）。口径 =
+    // 该 agent 在这个 run 上**全部 exec**（含续跑）认领的项：只看最新
+    // exec 会丢掉前几次续跑完成的项（F-TERM-175）。别的 agent 的项不计入。
     const myItems =
       exec && stat
-        ? stat.items.filter(i =>
-          typeof i.executorActor === 'string' && i.executorActor.endsWith(`/exec:${exec.execId}`))
+        ? stat.items.filter(i => {
+          if (typeof i.executorActor !== 'string') return false
+          return agent.execs.some(
+            e => e.runId === exec.runId && i.executorActor!.endsWith(`/exec:${e.execId}`),
+          )
+        })
         : []
     const myDone = myItems.filter(i => i.state === 'done').length
     const myFailed = myItems.filter(i => i.state === 'failed').length
