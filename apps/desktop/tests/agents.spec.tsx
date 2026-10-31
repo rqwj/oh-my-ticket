@@ -853,6 +853,41 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(within(otherRow).getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
   })
 
+  it('F-TERM-176：回载按实际显示的 exec 触发——接管结束后默认为 worker 记录回载历史', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // worker 事件初始为空（重启应用后的形态）——退出接管后默认显示 worker
+    // 的执行记录，历史回载必须按 worker 的 execId 触发，而不是 latest 的
+    // 接管 exec
+    const agent = makeAgent('a-176', 'exec-t176', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('exec-w176'), mode: 'headless' as const },
+        { ...makeExec('exec-t176'), mode: 'interactive' as const, role: 'takeover' as const },
+      ],
+      lastExecId: 'exec-t176',
+    })
+    const base = await basePanelProps()
+    const loadHistoryTail = vi.fn()
+    render(
+      <AgentsPanel
+        {...base}
+        agents={[agent]}
+        selectedAgentId="a-176"
+        eventsOf={() => []}
+        loadHistoryTail={loadHistoryTail}
+      />,
+    )
+    // 默认显示 worker 的执行记录 → 为 exec-w176 回载（修复前固定用
+    // latestExecOf 的 exec-t176）
+    await waitFor(() =>
+      expect(loadHistoryTail).toHaveBeenCalledWith('exec-w176', 'h1'))
+    // 切换到接管会话 → 为该 exec 回载
+    fireEvent.click(screen.getByRole('button', { name: /接管会话/ }))
+    await waitFor(() =>
+      expect(loadHistoryTail).toHaveBeenCalledWith('exec-t176', 'h1'))
+  })
+
   it('F-TERM-174：选中行的重连显示「重连中」（面板真实断线形态），未选中行才显示「后台运行」', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-174', 'exec-174', { status: 'running' })

@@ -802,14 +802,45 @@ export function AgentsPanel({
   // F-PI-3：选中非 live 的 exec 且本会话无事件 → 从 raw.log 尾部回载一次
   //（跨重启的历史 agent；live exec 的事件由 Channel 实时推送，不走此路）。
   // P-10：live 且本会话无事件 = 重启后的存活 exec → 接回实时流（exec_attach）。
+  const selected = agents.find(a => a.id === selectedAgentId) ?? null
+  const selectedExec = selected ? latestExecOf(selected) : null
+  // §89 F-TERM-106/115：已结束的接管会话切回 transcript（F3）；master
+  // 终端保留最后一屏（R28）
+  const selectedTakeoverEnded =
+    selected !== null
+    && selectedExec !== null
+    && selectedExec.mode === 'interactive'
+    && selectedExec.role === 'takeover'
+    && selected.status !== 'running'
+    && selected.status !== 'starting'
+  // F-TERM-155：详情面板的 exec 切换——接管结束后 latest 是接管 exec（只有
+  // argv + exit 两行），原 worker 的 transcript 不可见。默认回落到最近一次
+  // 非 latest 的 exec（worker 的执行记录），顶部 chips 可切到接管会话；
+  // 换选 agent 时重置回默认。
+  const [pinnedExecId, setPinnedExecId] = useState<string | null>(null)
+  useEffect(() => { setPinnedExecId(null) }, [selectedAgentId])
+  const viewedExec = (() => {
+    if (!selected || !selectedExec) return null
+    const pinned = selected.execs.find(e => e.execId === pinnedExecId)
+    if (pinned) return pinned
+    if (selectedTakeoverEnded && selected.execs.length > 1) {
+      return [...selected.execs].reverse().find(e => e.execId !== selectedExec.execId) ?? selectedExec
+    }
+    return selectedExec
+  })()
   // 选中态在 effect 内自算——hooks 须位于提前 return 之前。
+  // F-TERM-176：回载/接回按**实际显示的** exec（viewedExec）触发——接管
+  // 结束后默认显示 worker 的执行记录，历史回载跟着它走；live 接回仍只对
+  // 最新 exec（viewed 回落到旧 exec 时不 attach）。
   useEffect(() => {
-    const selectedAgent = agents.find(a => a.id === selectedAgentId) ?? null
-    const exec = selectedAgent ? latestExecOf(selectedAgent) : null
+    const selectedAgent = selected
+    const exec = viewedExec
     if (!selectedAgent || !exec) return
+    const latest = selectedAgent ? latestExecOf(selectedAgent) : null
     const live =
       selectedAgent.attachment === 'live' &&
-      (selectedAgent.status === 'running' || selectedAgent.status === 'starting')
+      (selectedAgent.status === 'running' || selectedAgent.status === 'starting') &&
+      latest !== null && exec.execId === latest.execId
     if (live) {
       // P-10：本会话没有事件 = 重启后的存活 exec，接回实时流
       if (eventsOf(exec.execId).length === 0) attachTranscript?.(exec.execId, homeId)
@@ -819,7 +850,7 @@ export function AgentsPanel({
     loadHistoryTail(exec.execId, homeId)
     // 每个 execId 只需触发一次；eventsOf 为尾窗快照读
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedAgentId, agents, homeId])
+  }, [selectedAgentId, agents, homeId, viewedExec?.execId])
 
   // U12/KTD8：父子嵌套。本 home 的子 agent（parent 指向本 home 的存活父）
   // 与跨 home 子 agent 都挂在父行下（递归——孙辈也能显示，§89 F-TERM-112）。
@@ -929,32 +960,8 @@ export function AgentsPanel({
       setStoppingAll(false)
     }
   }
-  const selected = agents.find(a => a.id === selectedAgentId) ?? null
-  const selectedExec = selected ? latestExecOf(selected) : null
-  // §89 F-TERM-106/115：已结束的接管会话切回 transcript（F3）；master
-  // 终端保留最后一屏（R28）
-  const selectedTakeoverEnded =
-    selected !== null
-    && selectedExec !== null
-    && selectedExec.mode === 'interactive'
-    && selectedExec.role === 'takeover'
-    && selected.status !== 'running'
-    && selected.status !== 'starting'
-  // F-TERM-155：详情面板的 exec 切换——接管结束后 latest 是接管 exec（只有
-  // argv + exit 两行），原 worker 的 transcript 不可见。默认回落到最近一次
-  // 非 latest 的 exec（worker 的执行记录），顶部 chips 可切到接管会话；
-  // 换选 agent 时重置回默认。
-  const [pinnedExecId, setPinnedExecId] = useState<string | null>(null)
-  useEffect(() => { setPinnedExecId(null) }, [selectedAgentId])
-  const viewedExec = (() => {
-    if (!selected || !selectedExec) return null
-    const pinned = selected.execs.find(e => e.execId === pinnedExecId)
-    if (pinned) return pinned
-    if (selectedTakeoverEnded && selected.execs.length > 1) {
-      return [...selected.execs].reverse().find(e => e.execId !== selectedExec.execId) ?? selectedExec
-    }
-    return selectedExec
-  })()
+  //（selected / viewedExec 声明已上移到 transcript 回载 effect 之前——
+  // F-TERM-176：回载按实际显示的 exec 触发，须先于 effect 声明）
   const selectedStat = selectedExec?.runId ? stats[statKey(homeId, selectedExec.runId)] : undefined
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
