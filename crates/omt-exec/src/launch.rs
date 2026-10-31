@@ -597,6 +597,13 @@ fn is_host_session_env(key: &str) -> bool {
             | "CLAUDE_CODE_SESSION_ID"
             | "CLAUDE_CODE_CHILD_SESSION"
             | "CLAUDE_CODE_MESSAGING_SOCKET"
+            // F-TERM-178：真实 Claude Code 会话里的其余会话类变量——
+            // MESSAGING_TOKEN 是凭据，ENTRYPOINT/EXECPATH/SESSION_ATTENDED
+            // 描述宿主会话的启动形态
+            | "CLAUDE_CODE_MESSAGING_TOKEN"
+            | "CLAUDE_CODE_SESSION_ATTENDED"
+            | "CLAUDE_CODE_ENTRYPOINT"
+            | "CLAUDE_CODE_EXECPATH"
     )
 }
 
@@ -694,6 +701,11 @@ mod tests {
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_CHILD_SESSION",
             "CLAUDE_CODE_MESSAGING_SOCKET",
+            // F-TERM-178：真实 Claude Code 会话里的另外四个会话类变量
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_ATTENDED",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_EXECPATH",
         ] {
             assert!(is_host_session_env(hit), "{hit} 应命中");
         }

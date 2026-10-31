@@ -981,6 +981,11 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
     // harness 的用户配置，必须下传
     std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
     std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "cfg-token");
+    // F-TERM-178：真实会话里的另外四个会话类变量（含 MESSAGING_TOKEN 凭据）
+    std::env::set_var("CLAUDE_CODE_MESSAGING_TOKEN", "sess-token");
+    std::env::set_var("CLAUDE_CODE_SESSION_ATTENDED", "true");
+    std::env::set_var("CLAUDE_CODE_ENTRYPOINT", "cli");
+    std::env::set_var("CLAUDE_CODE_EXECPATH", "/usr/local/bin/claude");
     let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
     let fake = FakeDaemon;
     let outcome = omt_exec::launch::start(
@@ -1001,6 +1006,10 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
     std::env::remove_var("CLAUDE_EFFORT");
     std::env::remove_var("CLAUDE_CODE_USE_BEDROCK");
     std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
+    std::env::remove_var("CLAUDE_CODE_MESSAGING_TOKEN");
+    std::env::remove_var("CLAUDE_CODE_SESSION_ATTENDED");
+    std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
+    std::env::remove_var("CLAUDE_CODE_EXECPATH");
     let dump = std::fs::read_to_string(&dump_path).expect("harness env dump");
     for banned in [
         "CLAUDECODE=",
@@ -1008,6 +1017,10 @@ fn host_session_env_is_stripped_but_omt_injections_survive() {
         "CLAUDE_CODE_MESSAGING_SOCKET=",
         "CLAUDE_PID=",
         "CLAUDE_EFFORT=",
+        "CLAUDE_CODE_MESSAGING_TOKEN=",
+        "CLAUDE_CODE_SESSION_ATTENDED=",
+        "CLAUDE_CODE_ENTRYPOINT=",
+        "CLAUDE_CODE_EXECPATH=",
     ] {
         assert!(
             !dump.lines().any(|l| l.starts_with(banned)),
