@@ -615,6 +615,23 @@ fn master_dispatch_rejected_when_workspace_off_the_rail() {
             "被拒的派发不得产生子 agent：{:?}",
             agents.iter().map(|a| a.harness.clone()).collect::<Vec<_>>()
         );
+        // §104 测试缺口：「无新 run」也要断言——拒绝发生在 home 解析阶段，
+        // run 从未被创建（home A 的 run 列表为空）
+        let descriptor =
+            common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+                .expect("live daemon descriptor");
+        let (mut client, cred) =
+            common::connected_client(&descriptor.endpoint, "cli").expect("helper client");
+        let listed = client
+            .call(
+                "run/list",
+                common::authed(serde_json::json!({ "homeId": home_a }), &cred),
+            )
+            .expect("run/list");
+        assert!(
+            listed["runs"].as_array().is_none_or(|runs| runs.is_empty()),
+            "被拒的派发不得创建 run：{listed}"
+        );
     }
 
     // 未开 home（B，KTD13 解析路径）被移出列表 → 拒绝，且 daemon 没声明它

@@ -3153,6 +3153,116 @@ mod tests {
         }
     }
 
+    /// F-TERM-156（§104 测试缺口）：另一种形态——**别的 agent** 正跑别的
+    /// run，其历史 exec 碰过本 run：旧实现按「任一历史 exec 的 runId」判定
+    /// 会把它当成本 run 的活跃 exec，挡住悬空提示；只看当前 exec 后不再挡。
+    #[test]
+    fn flag_unclaimed_worker_ignores_other_agents_finished_execs() {
+        /// F-TERM-146 测试缝：探针闭包须 'static——run 快照经 Mutex 喂值
+        static DANGLING: std::sync::Mutex<serde_json::Value> =
+            std::sync::Mutex::new(serde_json::Value::Null);
+        *DANGLING.lock().unwrap() = serde_json::json!({
+            "run": { "status": "running" },
+            "items": [{ "nodeId": "T-1", "state": "pending" }],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        // agent X：E-old 跑过 RUN-1（已结束）；当前 exec E-cur 在跑 RUN-2
+        let worker = |exec_id: &str, run: &str| crate::agents::NewExec {
+            exec_id: exec_id.into(),
+            node_id: Some("T-1".into()),
+            run_id: Some(run.into()),
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
+        };
+        let other = agents::register_agent(&runtime, "h_test", "pi", worker("exec-x-old", "RUN-1"))
+            .unwrap();
+        agents::update_exec(&runtime, "h_test", &other.id, "exec-x-old", |e| {
+            e.exit_code = Some(0);
+        })
+        .unwrap();
+        agents::update_agent_status(
+            &runtime,
+            "h_test",
+            &other.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+        agents::append_exec(
+            &runtime,
+            "h_test",
+            &other.id,
+            "pi",
+            worker("exec-x-cur", "RUN-2"),
+        )
+        .unwrap();
+        agents::update_agent_status(
+            &runtime,
+            "h_test",
+            &other.id,
+            AgentRecordStatus::Running,
+            AgentAttachment::Live,
+        )
+        .unwrap();
+        // 本 agent：E-self 在 RUN-1 未认领退出——X 的当前 exec 在 RUN-2，
+        // 不构成 RUN-1 的活跃 exec，悬空要能提示
+        let agent =
+            agents::register_agent(&runtime, "h_test", "pi", worker("exec-self", "RUN-1")).unwrap();
+        let session = ExecSession {
+            exec_id: "exec-self".into(),
+            agent_id: agent.id.clone(),
+            home_id: "h_test".into(),
+            harness: "pi".into(),
+            node_id: Some("T-1".into()),
+            run_id: Some("RUN-1".into()),
+            pid: u32::MAX,
+            pgid: i32::MAX - 1,
+            program: PathBuf::from("/bin/echo"),
+            args: vec![],
+            cwd: PathBuf::from("/"),
+            started_at_epoch_ms: agents::now_epoch_ms(),
+            raw_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-self",
+                crate::layout::ExecFile::RawLog,
+            ),
+            runtime_dir: runtime.clone(),
+            mcp: McpInjection::None,
+            lease_release: None,
+            started: Instant::now(),
+            usage_totals: std::sync::Mutex::new(UsageTotals::default()),
+            harness_session_id: std::sync::Mutex::new(None),
+            events_log: crate::layout::exec_file(
+                &crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap(),
+                "exec-self",
+                crate::layout::ExecFile::Jsonl,
+            ),
+            sink: Arc::new(|_| {}),
+            seq: AtomicU64::new(0),
+            events_write: Mutex::new(()),
+            first_event_seen: AtomicBool::new(true),
+            finishing: AtomicBool::new(false),
+            stop_reason: Mutex::new(None),
+            terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
+            unclaimed_probe: Some(Arc::new(|_, _, _| {
+                Ok(std::mem::take(&mut *DANGLING.lock().unwrap()))
+            })),
+        };
+        match flag_unclaimed_worker(&session, Terminal::Exited(0)) {
+            Terminal::Failed(detail) => assert!(detail.contains("未认领任何项即退出"), "{detail}"),
+            other => panic!("别人的已结束 exec 不得挡住判定：{other:?}"),
+        }
+    }
+
     /// F-TERM-145：pi/omp 模型报错（agent_end 失败结论）但 harness exit 0 →
     /// Failed(detail)；既有优先级不变——killed_by_us 仍是 Killed(User)。
     #[test]
