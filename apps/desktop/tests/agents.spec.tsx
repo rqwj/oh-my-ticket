@@ -957,6 +957,46 @@ describe('U5 TranscriptView 自动跟随', () => {
     }
   })
 
+  it('F-TERM-180：面板走终端分支（未结束的交互 exec）时不显示切换条', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 恢复过的主 agent：两个交互 exec（首个 + 恢复），最新仍是终端——面板
+    // 固定渲染 TerminalPane，切换条是失效按钮（点了高亮切过去，面板不变）
+    const master = makeAgent('a-180', 'exec-180b', {
+      status: 'running',
+      execs: [
+        { ...makeExec('exec-180a'), mode: 'interactive' as const, role: 'master' as const },
+        { ...makeExec('exec-180b'), mode: 'interactive' as const, role: 'master' as const },
+      ],
+      lastExecId: 'exec-180b',
+    })
+    const base = await basePanelProps()
+    render(
+      <AgentsPanel
+        {...base}
+        agents={[master]}
+        selectedAgentId="a-180"
+        terminalSessions={{ 'exec-180b': { execId: 'exec-180b', agentId: 'a-180', conn: 'attached' } }}
+      />,
+    )
+    expect(document.querySelector('.terminal-pane')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /终端会话/ }), '终端分支不得显示切换条').toBeNull()
+    // 对照：takeover 结束（transcript 分支）时切换条在场
+    const tkEnded = makeAgent('a-180t', 'exec-180t', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('exec-180w'), mode: 'headless' as const },
+        { ...makeExec('exec-180t'), mode: 'interactive' as const, role: 'takeover' as const },
+      ],
+      lastExecId: 'exec-180t',
+    })
+    cleanup()
+    render(
+      <AgentsPanel {...base} agents={[tkEnded]} selectedAgentId="a-180t" eventsOf={() => []} />,
+    )
+    expect(screen.getByRole('button', { name: /接管会话/ })).toBeTruthy()
+  })
+
   it('F-TERM-179：owner 完全不在列表（切走工作区）——保留到 TTL 兜底清除', async () => {
     vi.useFakeTimers()
     try {

@@ -1305,8 +1305,17 @@ export function AgentsPanel({
         {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
         {selected && viewedExec && <OriginChip origin={viewedExec.launchedBy} />}
         {/* F-TERM-155：exec 切换——多 exec 的 agent（worker + 接管）在此切换
-            详情面板显示哪一段过程；标签按 exec 的形态命名 */}
-        {selected && selected.execs.length > 1 && viewedExec && (
+            详情面板显示哪一段过程；标签按 exec 的形态命名。
+            F-TERM-180：只在面板走 transcript 分支时显示——最新 exec 是
+            未结束的交互会话时面板固定渲染 TerminalPane（不看 viewedExec），
+            切换条是点了没反应的失效按钮 */}
+        {selected
+          && selected.execs.length > 1
+          && viewedExec
+          && !(selectedExec !== null
+            && selectedExec.mode === 'interactive'
+            && !selectedTakeoverEnded)
+          && (
           <div className="chip-row exec-switch">
             {[...selected.execs].reverse().map(e => (
               <button
