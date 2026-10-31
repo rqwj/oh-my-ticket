@@ -228,7 +228,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-178 | P3 | correctness | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §114：F-TERM-177 的精确清单不全，清单是我在 §110 给的。真实 Claude Code 会话里还有四个会话类变量未被剔除：`CLAUDE_CODE_MESSAGING_TOKEN`（凭据）、`CLAUDE_CODE_SESSION_ATTENDED`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_EXECPATH`。U14 之后更重要：主 agent 的 claude 自己就带这些变量，派发 claude 子 agent 时必然经 `omt mcp` 传下去，不再限于从终端启动桌面端的情形。证据：只列变量名核对当前会话环境，未实测子 harness 的行为 | fixed | `5806d20`：清单补入 `CLAUDE_CODE_MESSAGING_TOKEN`（凭据）/ `CLAUDE_CODE_SESSION_ATTENDED` / `CLAUDE_CODE_ENTRYPOINT` / `CLAUDE_CODE_EXECPATH`。谓词单测与 exec_pty e2e 都增设这四个（设值 + 断言剔除），配置类照旧下传（两项在旧清单下失败） |
 | F-TERM-179 | P3 | correctness | 桌面/U10 | `apps/desktop/src/store.ts`（`pruneStopping`） | §114：F-TERM-173 的清扫只在 `state.agents` 里找 owner。跨工作区子 agent 不在其中（在 `crossHomeChildren`），找不到 owner 就当作已结束，下一次 5s 清扫就清掉标记，而它可能还在停止。切换工作区后同理。探针：`state.agents` 里没有该 exec，5.3s 后 `stoppingExecs` 为 `[]` | fixed | `7c25315`：pruneStopping 的 owner 查找覆盖 `state.agents` **和** `state.crossHomeChildren`（updater 内读最新 state）；owner 谁都不认识时不再当已结束——保留到 TTL 兜底（切走工作区形态）。用例：跨工作区 running 子 agent 停止标记跨两轮清扫保留、投影报 exited 后清除；无 owner 10s 后仍在、31s+ 后 TTL 清（旧代码 5.3s 即清，失败） |
 | F-TERM-180 | P3 | ux | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx`（`exec-switch`） | §114：F-TERM-155 的切换条对终端型 agent 是失效按钮。恢复过的主 agent 有多个交互 exec，切换条会显示，但最新 exec 是交互式且未结束接管时面板固定渲染 `TerminalPane`，不看 `viewedExec`。探针：两个交互 exec，点旧 exec 后高亮切过去，面板不变 | fixed | `d8f1185`：切换条只在面板走 transcript 分支时渲染（`!(selectedExec 为 interactive 且未结束接管)`）——终端分支下面板固定 TerminalPane、切换条是失效按钮。用例：两交互 exec 的运行中 master 无切换条（旧代码显示），takeover 结束的 agent 照常有 |
-| F-TERM-181 | P2 | correctness | 执行面/daemon 启动 | `crates/omt-storage/src/home_lock.rs`（`acquire` 的 daemon 分支 TOMBSTONE 回收 / `try_create` 的 publish→flock 窗口） | §115 验证期间定位的 election_race 偶发根因（单跑 ~1/3 复现，负载越高越易）。三方同时启动同一 home 时**全部**以 `HOME_LOCKED {reason:"attempts-exhausted"}` 退出、无 daemon 服务（stderr 实证：三个 daemon 互报 already owned）。机理：contender A `create_new` 成功后先 `publish_body` 再 `try_lock`——两步之间存在窗口；B 在窗口内 inspect 到 `ownerKind:daemon` 且 `inode_is_flocked == false`，按「un-flocked TOMBSTONE」`remove_file` 回收；A 的 flock 落在被删除的 inode 上、token 确认失败后也 withdraw（又删掉 B 可能刚建的文件）——三方互相删除对方的锁文件，谁都成不了 holder，200 次重试耗尽。低负载下 A 的窗口极短故罕见；load ~5-7 时窗口拉长。影响生产：桌面端/CLI/mcp 桥同时冷启动同一工作区（如重启后立即多点）可能全员失败、无 daemon | open | 修法方向（未实现，属 daemon 核心锁语义，交用户定）：(1) contender 侧——daemon 分支在 flock=false 时**不立即删除**，先短宽限（如 50-100ms×几次重探）确认 creator 的 flock 仍未落下再按 TOMBSTONE 回收；(2) 或 creator 侧——create_new 成功后**先 flock 再 publish**（flock 不依赖 body，读者 Empty 宽限已有等待逻辑） |
+| F-TERM-181 | P1 | correctness | 执行面/daemon 启动 | `crates/omt-storage/src/home_lock.rs`（`try_create`、`acquire` 的回收分支）；`crates/omt-runtime/src/ownership.rs`（`recover_own_dead_daemon_marker`）；`server.rs`（home 在 bootstrap 选举之前打开） | §115 发现，§116 复核后由 P2 升为 P1。home 锁的目的是一个 home 只有一个写者，并发启动时这一点不成立。daemon 在选举之前就打开 home，所有并发启动的 daemon 都走 `acquire`；不带 `--home` 时打开全局 home，所以各入口都受影响。三处缺口：(1) `try_create` 先发布 body 后加 flock，竞争者在窗口内判定它是墓碑；(2) 探测与 `remove_file` 不是原子的，可能删掉别人刚建好且已加锁的文件；(3) `recover_own_dead_daemon_marker` 也是探测后直接删。结果不止 §115 写的「全员失败」，更常见的是多个持有者：胜出的 daemon 活着，锁却落在已被删除的 inode 上，或路径上的文件无人持锁。证据见 §116：真 daemon 三方启动 40 轮，9 轮锁未被持有且第二个 runtime dir 的 daemon 占了同一 home，1 轮没有 daemon；残留死 daemon 标记时（重启后的形态）28/40 轮如此。§100 曾观察到 6 个 daemon 同时拉起。未实测选举前的重叠窗口里 journal 恢复或迁移是否会真的互相破坏 | open | 修法已在临时工作树验证，未进仓库：(a) `try_create` 先 flock 后 publish；(b) 新增带校验的回收：持有 flock、确认路径仍指向该 inode、body token 与判定时一致才 unlink，`acquire` 的 daemon 回收分支和 `ownership.rs` 都走它；(c) 创建方 `try_lock` 遇 WouldBlock 时短暂重试，不再盲删路径。只做 (a) 不够：残留标记时线程压测 2000 轮仍有 20 轮多持有者。陈旧标记分支（`acquire` 的 steal 与 corrupt 路径）的 `remove_file` 同样要改用 (b)，这两处未在压测里覆盖。需要真进程回归：断言胜出后 `home.lock` 被持有，第二个 runtime dir 的 daemon 被拒 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3641,3 +3641,38 @@ dispatch.rs 未改动（本轮无 daemon 侧变更）。全量验证见提交记
 **验证环境备注**：本轮一次 workspace 全量报 9 个 bench 用例失败，错误路径指向 `dsh-plugins/wt-r114/…`——共享 target 里残留了 §114 review 用的独立工作树（已删除）编译的 omt-harness 测试二进制，`CARGO_MANIFEST_DIR` 编译期固化为已不存在的路径、fixtures 找不到。`cargo clean -p omt-harness` 后重编即恢复（9/9 通过）；与代码无关，reviewer 若复用共享 target 需注意同样情况。
 
 **election_race 偶发的根因定位（F-TERM-181）**：§110/§113 两次记录的该用例超时并非负载 flake——加 stderr dump 复现后确认是 home lock 的三方启动 TOCTOU（三个 daemon 全员 attempts-exhausted 退出、无赢家）。属 daemon 核心锁语义，本轮未动，台账新开 F-TERM-181 记录机理与修法方向。
+
+### §116. §115 修复的 review（2026-10-31，代码 `8cee6a6`）
+
+范围 `141395c..8cee6a6`。结论：F-TERM-178、179、180 通过，批次 1 的 11 项和后续修复收口。F-TERM-181 经复核升为 P1，必须在 U14 之前修。
+
+检查（`8cee6a6` 的独立工作树）：`cargo test --workspace --no-fail-fast` 665 通过 0 失败，clippy、fmt、`tsc --noEmit`、`vite build` 退出码 0，桌面 vitest 429/429。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-178 | 通过。当前会话的 `CLAUDE*` 变量已全部在清单内。回退后单测和 `exec_pty` e2e 都失败。`AI_AGENT`（值形如 `claude-code_2-1-312_agent`）不是凭据，也不是 `CLAUDE` 前缀，未剔除，记在这里不立项 |
+| F-TERM-179 | 通过。`cross_home_children` 的投影带 `execs`，silent 轮询的签名含 `crossHomeChildren`，状态回流能走到清扫。回退后两个用例都失败 |
+| F-TERM-180 | 通过。切换条的条件与面板分支的条件完全互补。回退后用例失败 |
+
+**F-TERM-181 复核。** 机理判断成立，但 §115 低估了后果，还有两处要更正：
+
+- §115 写的「§110/§113 两次记录的该用例超时」不准确。这两节记的是 `workspace-switch-cf`，`election_race` 的超时记录在更早的小节。
+- 影响面写成「同一工作区」偏窄。daemon 不带 `--home` 时打开全局 home，同样在选举之前。
+
+探针只放在临时工作树，用 `TestCtx` 和全新临时目录。`election_race` 只断言「最后活一个 daemon」，看不出下面的问题：
+
+| 场景 | 基线 `8cee6a6` | 只做 (a) | (a)+(b)+(c) |
+|---|---|---|---|
+| 真 daemon 三方启动，全新 home | 40 轮：9 轮锁未被持有且第二个 daemon 占同一 home，1 轮无 daemon | 40 轮全部正常 | 60 轮全部正常 |
+| 真 daemon 三方启动，残留死 daemon 标记 | 40 轮：28 轮同上 | 40 轮全部正常 | 60 轮全部正常 |
+| 线程抢锁 3 路，全新 home | 2000 轮：1038 轮多持有者，192 轮无持有者 | 300 轮全部正常 | 500 轮全部正常 |
+| 线程抢锁 6 路，全新 home | 2000 轮：408 轮多持有者，275 轮无持有者 | 未跑 | 未跑 |
+| 线程抢锁 3 路，残留标记 | 未跑 | 2000 轮：20 轮多持有者 | 2000 轮全部正常 |
+| 线程抢锁 6 路，残留标记 | 未跑 | 未跑 | 500 轮全部正常 |
+
+(a)+(b)+(c) 下，`omt-storage` 与 `omt-runtime` 的 lib 测试和 `election_race` 通过，全量未跑。这份补丁只验证方向，没有进仓库，实现时要按上表补真进程回归。
+
+其他：
+
+- §115 说 `workspace-switch-cf` 又闪了一次，加上 §113 共两次。本轮 429/429 通过，原因仍未知，不能按环境偶发关闭。
+- §115 把 `wt-r114` 路径残留归因于共享 target。工作树的 target 是各自独立的，构建走 `mbx` 缓存，更可能是缓存回填了带旧路径的产物，§53 也有过类似现象，这点没有查实。本轮的工作树 `wt-r116` 已删除，如果主工作树再报路径指向它，同样用 `cargo clean -p <crate>` 处理。
