@@ -373,6 +373,37 @@ fn validated_unlink(files: &DiskFiles, expected_token: Option<&str>) -> Result<b
     Ok(removed)
 }
 
+/// F-TERM-187：创建方撤回自己**从未发布**的空锁文件——只在「路径仍指向
+/// 本 fd 的 inode」且「body 仍为空」时删除。这是创建方所有权（create_new
+/// 的胜者、尚未 publish）的撤回，不是对他人锁的回收：无人能凭空文件成为
+/// 持有者，所以不要求 flock（外部探测者可能正短暂压着它）。
+fn withdraw_unpublished(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(ours) = file.metadata().map(|m| m.ino()).ok() else {
+        return false;
+    };
+    let still_ours = std::fs::metadata(path)
+        .map(|meta| meta.ino() == ours)
+        .unwrap_or(false);
+    if !still_ours {
+        return false;
+    }
+    let mut text = String::new();
+    let never_published = file
+        .try_clone()
+        .and_then(|mut clone| {
+            use std::io::{Read, Seek};
+            clone.seek(SeekFrom::Start(0))?;
+            clone.read_to_string(&mut text)
+        })
+        .map(|_| text.trim().is_empty())
+        .unwrap_or(false);
+    if !never_published {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
 /// Public probe for interop tests and takeover tooling: does any process
 /// hold an advisory flock on `<home>/home.lock` right now?
 pub fn inode_is_flocked_public(home: &std::path::Path) -> Result<bool> {
@@ -459,6 +490,10 @@ fn try_create(
             // 对方锁文件的来源）。重试耗尽按 fail closed 上报，绝不裸删。
             Err(TryLockError::WouldBlock) => {
                 if attempt >= 100 {
+                    // F-TERM-187：fail closed 前撤回自己的空文件——留在路径
+                    // 上的新鲜 Empty 会让后续启动按 mtime 回退拒绝到
+                    // stale_ms（30s）。
+                    withdraw_unpublished(&file, &path);
                     drop(file);
                     return Err(home_locked(
                         &files.root().to_string_lossy(),
@@ -691,5 +726,132 @@ mod f181_tests {
         for _ in 0..150 {
             round(&home, 6, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod f187_tests {
+    //! F-TERM-187：lock-contention 撤回——创建方的空 `home.lock` 在 flock
+    //! 争抢超时后不得留在路径上（新鲜 Empty 文件会让后续启动按 mtime 回退
+    //! 拒绝到 stale_ms=30s）。helper 三分支确定性单测 + 真并发触发用例。
+
+    use super::*;
+
+    /// 确定性单测：撤回只删「自己的 inode + 从未发布」的文件。
+    #[test]
+    fn withdraw_unpublished_only_removes_own_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // ① 自己的空文件 → 删除
+        let path = dir.join("a.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        assert!(withdraw_unpublished(&file, &path));
+        assert!(!path.exists());
+        // ② 自己的文件但 body 已发布 → 不删
+        let path = dir.join("b.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        (&file).write_all(br#"{"schemaVersion":1}"#).unwrap();
+        assert!(!withdraw_unpublished(&file, &path));
+        assert!(path.exists(), "已发布的文件不得被撤回");
+        // ③ 路径已指向别的 inode → 不删（我们的是孤儿）
+        let path = dir.join("c.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "replaced").unwrap(); // 新 inode
+        assert!(!withdraw_unpublished(&file, &path));
+        assert!(path.exists(), "别人的文件不得被删");
+    }
+
+    /// 真并发触发：外部线程紧旋 flock 刚出现的文件，压住创建方超过 200ms
+    /// 重试预算 → try_create 走 lock-contention 分支。撞上即断言错误返回
+    /// 时**自己的空文件已被撤回**（基线残留），且持有者释放后下一次
+    /// acquire 直接成功（不被新鲜 Empty 卡 30s）。
+    #[test]
+    fn lock_contention_withdraws_own_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join(LOCK_FILE_NAME);
+        let mut hit = false;
+        for _ in 0..30 {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let holder = {
+                let path = path.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    // 紧旋：文件一出现立刻抢排他 flock；抢到就压到 stop
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(3_000);
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::time::Instant::now() < deadline
+                    {
+                        if let Ok(f) = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path)
+                        {
+                            use fs4::FileExt;
+                            if FileExt::try_lock(&f).is_ok() {
+                                while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                                    && std::time::Instant::now() < deadline
+                                {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                drop(f);
+                                return;
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            let clock: Arc<dyn crate::clock::MillisClock> = Arc::new(crate::clock::SystemClock);
+            let outcome = acquire(&home, &LockConfig::default(), clock);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = holder.join();
+            match outcome {
+                Err(problem)
+                    if problem
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|r| r.as_str())
+                        == Some("lock-contention") =>
+                {
+                    hit = true;
+                    assert!(
+                        !path.exists(),
+                        "lock-contention 返回时自己的空文件必须已撤回（残留会让后续启动空转 30s）"
+                    );
+                    break;
+                }
+                Ok(handle) => {
+                    handle.release().unwrap();
+                }
+                Err(other) => panic!("非预期的错误形态：{other:?}"),
+            }
+        }
+        assert!(hit, "30 轮内应至少撞上一次 lock-contention 分支");
+        // 持有者已退场、空文件已撤回：下一次 acquire 立即成功
+        let clock: Arc<dyn crate::clock::MillisClock> = Arc::new(crate::clock::SystemClock);
+        let handle =
+            acquire(&home, &LockConfig::default(), clock).expect("撤回后下一次 acquire 应直接成功");
+        handle.release().unwrap();
     }
 }
