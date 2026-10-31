@@ -743,6 +743,40 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(turns[1].durationMs).toBe(0)
   })
 
+  it('F-TERM-170：行内统计只计本 exec 认领的项——失败行不显示后来者完成的统计', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 同一 run：Agent A 模型报错、什么都没认领；Agent B 复用该 run 认领并完成
+    const loser = makeAgent('a-loser', 'exec-loser', {
+      status: 'failed',
+      attachment: 'none',
+      execs: [{ ...makeExec('exec-loser', 'RUN-8'), failureDetail: 'model error' }],
+    })
+    const winner = makeAgent('a-winner', 'exec-winner', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [makeExec('exec-winner', 'RUN-8')],
+    })
+    const fetchRun = vi.fn(async () => runDetail([
+      { state: 'done', executorActor: 'mcp:9/exec:exec-winner' },
+    ]) as never)
+    const base = await basePanelProps()
+    render(
+      <AgentsPanel
+        {...base}
+        fetchRun={fetchRun}
+        agents={[loser, winner]}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+    const loserRow = screen.getByText('Agent a-loser').closest('.agent-row') as HTMLElement
+    const winnerRow = screen.getByText('Agent a-winner').closest('.agent-row') as HTMLElement
+    // 失败行：run 由别人完成——不得把「完成 1」记到它头上（修复前显示）
+    expect(within(loserRow).getByText(/完成 0 \/ 失败 0/)).toBeTruthy()
+    expect(within(loserRow).queryByText(/完成 1/)).toBeNull()
+    // 完成者照常显示自己的统计（F-TERM-147 不回退）
+    expect(within(winnerRow).getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
+  })
+
   it('F-TERM-169：选中的失败 agent 在详情面板显示完整 failureDetail（不截断）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const long = 'OpenAI API error (400): The model `gpt-nope` does not exist or you do not have access to it — invalid_request_error, model_not_found. 再来一点中文内容确保超过行内截断宽度：请换一个可用模型后重新派发。'
@@ -923,7 +957,7 @@ describe('U5 AgentsPanel 列表', () => {
     expect(originLabel('cli')).toEqual({ text: 'CLI', title: '由 CLI 发起' })
   })
 
-  it('run item 统计（完成 N / 失败 M）走 fetchRun 渲染', async () => {
+  it('run item 统计（完成 N / 失败 M）走 fetchRun 渲染（F-TERM-170：只计本 exec 认领的项）', async () => {
     await renderPanel({
       agents: [makeAgent('a1', 'exec-a', { execs: [makeExec('exec-a', 'RUN-1')] })],
       fetchRun: vi.fn().mockResolvedValue(runDetail([
@@ -933,7 +967,8 @@ describe('U5 AgentsPanel 列表', () => {
       ])),
     })
     await act(async () => { await Promise.resolve() })
-    expect(screen.getByText(/完成 1 \/ 失败 1/)).toBeTruthy()
+    // cli:9 的 failed 项不是本 exec 认领的——不计入（run 级口径此前是 完成 1 / 失败 1）
+    expect(screen.getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
   })
 
   it('终止两段式：首击显示 N 且不调用 stop；二击调用', async () => {

@@ -992,6 +992,17 @@ export function AgentsPanel({
     const statHome = foreignHome ?? homeId
     const stat = exec?.runId ? stats[statKey(statHome, exec.runId)] : undefined
     const claimed = exec && stat ? claimedCountForExec(stat.items, exec.execId) : null
+    // F-TERM-170：行内统计只计**本 exec 认领**的项——run 级统计会把复用
+    // 该 run 的后来者完成的工作记到先失败的 agent 头上（Agent 22 什么都没
+    // 做，Agent 23 完成后它从「完成 0」变成「完成 1」）。认领判定与
+    // claimedCountForExec 同一后缀规则。
+    const myItems =
+      exec && stat
+        ? stat.items.filter(i =>
+          typeof i.executorActor === 'string' && i.executorActor.endsWith(`/exec:${exec.execId}`))
+        : []
+    const myDone = myItems.filter(i => i.state === 'done').length
+    const myFailed = myItems.filter(i => i.state === 'failed').length
     // F-TERM-151：跨工作区行不用本地 nodes 的 titleById——工单编号也各自
     // 计数，同号工单会串标题；改用该 run 自己的 items 标题，取不到不显示
     const nodeTitle = exec?.nodeId
@@ -1117,7 +1128,7 @@ export function AgentsPanel({
           {/* A8：当前显示的最新 exec 的发起方（cli / mcp 才显示） */}
           <OriginChip origin={exec?.launchedBy} />
           {nodeTitle && <span className="node-title">{nodeTitle}</span>}
-          {stat && <span className="run-progress">完成 {stat.done} / 失败 {stat.failed}</span>}
+          {stat && <span className="run-progress">完成 {myDone} / 失败 {myFailed}</span>}
           {agent.status === 'exited' && stat && claimed === 0 && (
             <span className="agent-unclaimed">未认领任何项</span>
           )}
