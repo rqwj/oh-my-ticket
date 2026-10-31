@@ -745,6 +745,38 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(turns[1].durationMs).toBe(0)
   })
 
+  it('F-TERM-155：接管结束后默认显示 worker 的 transcript，可切换到接管会话', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    // 同一 agent：worker 的 headless exec（有产出）+ 已结束的 takeover exec（latest）
+    const workerEvents = [raw('exec-w', 1, 'WORKER-OUTPUT')]
+    const agent = makeAgent('a-tk2', 'exec-tk2', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('exec-w'), mode: 'headless' as const },
+        { ...makeExec('exec-tk2'), mode: 'interactive' as const, role: 'takeover' as const },
+      ],
+      lastExecId: 'exec-tk2',
+    })
+    const base = await basePanelProps()
+    render(
+      <AgentsPanel
+        {...base}
+        agents={[agent]}
+        selectedAgentId="a-tk2"
+        eventsOf={execId => (execId === 'exec-w' ? workerEvents : [])}
+      />,
+    )
+    // 默认：worker 的 transcript（修复前只有接管 exec 的两行 argv/exit）
+    expect(screen.getByText('WORKER-OUTPUT')).toBeTruthy()
+    // 切换入口在场；点开后显示接管会话（worker 内容退场）
+    fireEvent.click(screen.getByRole('button', { name: /接管会话/ }))
+    await waitFor(() => expect(screen.queryByText('WORKER-OUTPUT')).toBeNull())
+    // 切回 worker
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }))
+    await waitFor(() => expect(screen.getByText('WORKER-OUTPUT')).toBeTruthy())
+  })
+
   it('F-TERM-150：跨工作区行显示目标工作区名——在列表用名字、不在列表用短标注，不挤行名', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-m6', 'exec-m6')

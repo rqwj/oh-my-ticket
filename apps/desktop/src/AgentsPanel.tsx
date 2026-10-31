@@ -940,6 +940,21 @@ export function AgentsPanel({
     && selectedExec.role === 'takeover'
     && selected.status !== 'running'
     && selected.status !== 'starting'
+  // F-TERM-155：详情面板的 exec 切换——接管结束后 latest 是接管 exec（只有
+  // argv + exit 两行），原 worker 的 transcript 不可见。默认回落到最近一次
+  // 非 latest 的 exec（worker 的执行记录），顶部 chips 可切到接管会话；
+  // 换选 agent 时重置回默认。
+  const [pinnedExecId, setPinnedExecId] = useState<string | null>(null)
+  useEffect(() => { setPinnedExecId(null) }, [selectedAgentId])
+  const viewedExec = (() => {
+    if (!selected || !selectedExec) return null
+    const pinned = selected.execs.find(e => e.execId === pinnedExecId)
+    if (pinned) return pinned
+    if (selectedTakeoverEnded && selected.execs.length > 1) {
+      return [...selected.execs].reverse().find(e => e.execId !== selectedExec.execId) ?? selectedExec
+    }
+    return selectedExec
+  })()
   const selectedStat = selectedExec?.runId ? stats[statKey(homeId, selectedExec.runId)] : undefined
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
@@ -1273,7 +1288,26 @@ export function AgentsPanel({
         {resumeError && <p className="error-banner">{resumeError}</p>}
         {stopError && <p className="error-banner">{stopError}</p>}
         {/* A8：transcript 头部——当前显示的那次 exec 的发起方（cli / mcp 才显示） */}
-        {selected && selectedExec && <OriginChip origin={selectedExec.launchedBy} />}
+        {selected && viewedExec && <OriginChip origin={viewedExec.launchedBy} />}
+        {/* F-TERM-155：exec 切换——多 exec 的 agent（worker + 接管）在此切换
+            详情面板显示哪一段过程；标签按 exec 的形态命名 */}
+        {selected && selected.execs.length > 1 && viewedExec && (
+          <div className="chip-row exec-switch">
+            {[...selected.execs].reverse().map(e => (
+              <button
+                key={e.execId}
+                className={`chip${e.execId === viewedExec.execId ? ' active' : ''}`}
+                title={e.execId}
+                onClick={() => setPinnedExecId(e.execId)}
+              >
+                {e.mode === 'interactive'
+                  ? (e.role === 'takeover' ? '接管会话' : '终端会话')
+                  : '执行记录'}
+                <span className="exec-switch-id">·{e.execId.slice(-6)}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {selected && selectedExec && selectedExec.mode === 'interactive'
           && !selectedTakeoverEnded ? (
           <TerminalPane
@@ -1290,11 +1324,11 @@ export function AgentsPanel({
               onResumeTerminalSession ? execId => void onResumeTerminalSession(execId) : undefined
             }
           />
-        ) : selected && selectedExec ? (
+        ) : selected && viewedExec && selectedExec ? (
           <TranscriptView
-            key={selectedExec.execId}
+            key={viewedExec.execId}
             agent={selected}
-            events={eventsOf(selectedExec.execId)}
+            events={eventsOf(viewedExec.execId)}
             claimed={selectedClaimed}
             onStopAgent={() => onStopAgent(selectedExec.execId)}
             awaitingCount={selectedAwaiting}
