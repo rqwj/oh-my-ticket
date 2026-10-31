@@ -888,6 +888,105 @@ describe('U5 TranscriptView 自动跟随', () => {
       expect(loadHistoryTail).toHaveBeenCalledWith('exec-t176', 'h1'))
   })
 
+  it('F-TERM-179：跨工作区子 agent 停止中——清扫在 crossHomeChildren 里找 owner，5s 清扫不清标记', async () => {
+    vi.useFakeTimers()
+    try {
+      // 该 exec 的 agent 不在 state.agents（跨工作区子 agent），在
+      // crossHomeChildren 且仍 running——旧实现只在 agents 里找 owner，
+      // 5s 清扫把「停止中」当已结束清掉
+      const crossRunning = makeAgent('a-x179', 'exec-x179', {
+        status: 'running',
+        parent: { homeId: 'h1', agentId: 'a-any' },
+      })
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'exec_stop') return Promise.resolve({})
+        if (cmd === 'agents_list') {
+          return Promise.resolve({ agents: [], agentSeq: 1, parseFailed: false })
+        }
+        if (cmd === 'omt_call') return Promise.resolve({ crossHomeChildren: [] })
+        return Promise.resolve({})
+      })
+      const { useTreeStore } = await import('../src/store')
+      const { renderHook } = await import('@testing-library/react')
+      const { result } = renderHook(() => useTreeStore())
+      await act(async () => {
+        await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+      })
+      // 注入跨工作区子 agent（refreshAgents 的 crossHomeChildren 投影路径）
+      invokeMock.mockImplementation((cmd: string, args?: { method?: string }) => {
+        if (cmd === 'agents_list') {
+          return Promise.resolve({
+            agents: [],
+            crossHomeChildren: [{ homeId: 'h_far', agent: crossRunning }],
+            agentSeq: 2,
+            parseFailed: false,
+          })
+        }
+        if (cmd === 'exec_stop') return Promise.resolve({})
+        return Promise.resolve({})
+      })
+      await act(async () => { await result.current.refreshAgents() })
+      let stopping!: Promise<void>
+      act(() => { stopping = result.current.stopAgent('exec-x179') })
+      await act(async () => { await stopping })
+      expect(result.current.state.stoppingExecs).toEqual(['exec-x179'])
+      // 5s 清扫 ×2：owner 在 crossHomeChildren 且 running → 标记保留
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+      expect(result.current.state.stoppingExecs, '跨工作区 running 的停止标记不得被清').toEqual(['exec-x179'])
+      // crossHomeChildren 报告它已退出（回流）→ 清除
+      const crossDone = makeAgent('a-x179', 'exec-x179', {
+        status: 'exited',
+        attachment: 'none',
+        parent: { homeId: 'h1', agentId: 'a-any' },
+      })
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'agents_list') {
+          return Promise.resolve({
+            agents: [],
+            crossHomeChildren: [{ homeId: 'h_far', agent: crossDone }],
+            agentSeq: 3,
+            parseFailed: false,
+          })
+        }
+        return Promise.resolve({})
+      })
+      await act(async () => { await result.current.refreshAgents() })
+      expect(result.current.state.stoppingExecs).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F-TERM-179：owner 完全不在列表（切走工作区）——保留到 TTL 兜底清除', async () => {
+    vi.useFakeTimers()
+    try {
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'exec_stop') return Promise.resolve({})
+        if (cmd === 'agents_list') {
+          return Promise.resolve({ agents: [], agentSeq: 1, parseFailed: false })
+        }
+        return Promise.resolve({})
+      })
+      const { useTreeStore } = await import('../src/store')
+      const { renderHook } = await import('@testing-library/react')
+      const { result } = renderHook(() => useTreeStore())
+      await act(async () => {
+        await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+      })
+      let stopping!: Promise<void>
+      act(() => { stopping = result.current.stopAgent('exec-gone-179') })
+      await act(async () => { await stopping })
+      // 谁都不认识它（切走工作区后的形态）——不得当作已结束立刻清，
+      // 保留到 TTL（防它其实还在停止）
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+      expect(result.current.state.stoppingExecs).toEqual(['exec-gone-179'], '无 owner 时保留到 TTL')
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000) })
+      expect(result.current.state.stoppingExecs).toEqual([], 'TTL 兜底清除')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-174：选中行的重连显示「重连中」（面板真实断线形态），未选中行才显示「后台运行」', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-174', 'exec-174', { status: 'running' })

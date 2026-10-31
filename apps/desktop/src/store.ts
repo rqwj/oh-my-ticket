@@ -1347,17 +1347,27 @@ export function useTreeStore() {
     }
   }, [applyError])
 
-  /** F-TERM-173：清扫停止中标记——agent 已离开 running/starting、exec 记录
-   * 消失、或超过 STOPPING_MARK_TTL_MS（兜底，防永久「停止中」）。 */
-  const pruneStopping = useCallback((agents: AgentRecord[]) => {
+  /**
+   * F-TERM-173/179：清扫停止中标记。owner 在 state.agents **和**
+   * crossHomeChildren 里找（跨工作区子 agent 只在后者的投影里）；owner 已
+   * 离开 running/starting → 清除。owner 谁都不认识（切走工作区后的形态）
+   * 不得当作已结束立刻清——保留到 STOPPING_MARK_TTL_MS 兜底（防它其实
+   * 还在停止）。
+   */
+  const pruneStopping = useCallback(() => {
     setState(s => {
       if (s.stoppingExecs.length === 0) return s
+      const candidates = [
+        ...s.agents,
+        ...s.crossHomeChildren.map(entry => entry.agent),
+      ]
       const still = s.stoppingExecs.filter(execId => {
         if (Date.now() - (stoppingSinceRef.current[execId] ?? 0) > STOPPING_MARK_TTL_MS) {
           return false
         }
-        const owner = agents.find(a => a.execs.some(e => e.execId === execId))
-        return owner?.status === 'running' || owner?.status === 'starting'
+        const owner = candidates.find(a => a.execs.some(e => e.execId === execId))
+        if (!owner) return true // 无 owner：保留到 TTL（F-TERM-179）
+        return owner.status === 'running' || owner.status === 'starting'
       })
       if (still.length === s.stoppingExecs.length) return s
       for (const id of s.stoppingExecs) {
@@ -1367,9 +1377,9 @@ export function useTreeStore() {
     })
   }, [])
   // 状态回流驱动的主清除路径；TTL 兜底（agent 永不回流时也要清）
-  useEffect(() => { pruneStopping(state.agents) }, [state.agents, pruneStopping])
+  useEffect(() => { pruneStopping() }, [state.agents, state.crossHomeChildren, pruneStopping])
   useEffect(() => {
-    const timer = setInterval(() => pruneStopping(agentsRef.current), 5000)
+    const timer = setInterval(pruneStopping, 5000)
     return () => clearInterval(timer)
   }, [pruneStopping])
 
