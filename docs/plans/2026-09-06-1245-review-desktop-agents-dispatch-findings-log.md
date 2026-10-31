@@ -220,11 +220,11 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-170 | P3 | ux | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（行内统计按 `runId`） | §108 GUI 复测：同一 run 被后续 agent 复用完成后，先失败的 agent 行也显示 run 级统计。Agent 22 模型报错、什么都没做，复用 RUN-0008 的 Agent 23 完成后，Agent 22 从「完成 0」变成「failed · 完成 1 / 失败 0」，读起来像它完成了工作。修复方向：行内统计只计本 exec 认领的项，或标明这是 run 级统计 | fixed | `3f73ee0`（阶段 D）：行内「完成/失败」只计 `executorActor` 以 `/exec:<execId>` 结尾的项（与 claimedCountForExec 同判据）——复用 run 的后来者完成不再记到先失败 agent 头上；F-TERM-147（完成 1）/F-TERM-146（未认领）不回退。用例：同 run 双 agent，失败行完成 0（旧代码完成 1）、完成者照常 |
 | F-TERM-171 | P2 | correctness | 桌面/U14 / U5 | `apps/desktop/src/AgentsPanel.tsx`（`scanOnce` 的 `if (throttled(key)) continue`） | §109：`a751380` 引入的回归，F-TERM-158/161 的失败重试实际失效。`scanOnce` 开头清零 `retryPendingRef`，退避中的键 `continue` 时不再置位；首次失败的退避是 5s，而失败发生在两次 tick 之间，下一次 tick 必在退避期内，于是待重试标记丢失、定时器停转。此后只有 agents 引用变化才会再拉，而 §49 的静默轮询在数据不变时不更新引用。后果：worker 退出瞬间的一次 `run/get` 失败，行上就停留在旧统计（如「未认领任何项」）；F-TERM-164 说的「冷却后由重试自愈」同样不成立。现有用例的失败都落在定时器相位 0，fake timer 下 `retryAt` 恰等于下一次 tick，所以测不出 | fixed | `42e650b`：退避分支 `continue` 前置 `retryPendingRef.current = true`。新增用例让失败落在 tick 周期第 2s，修复前失败。桌面 vitest 412/412，`pnpm build` 通过 |
 | F-TERM-172 | P3 | manual | 执行面/U11 | 主 agent 的权限配置（`mcp__omt-exec__exec__start`） | §108 GUI 复测：主 agent 的 claude 处于 auto mode 时，`exec__start` 还没到 OMT 就被 Claude Code 分类器拦下（`[Modify Shared Resources]`），派发失败，错误里也没有 OMT 的信息。用户在 `ws/.claude/settings.local.json` 加 allow 规则后恢复。派发开关打开的用户可能都会遇到。是否由 OMT 在启动主 agent 时注入放行规则属于权限决策，等用户决定；只出现过这一次，未验证其他权限模式 | open | — |
-| F-TERM-173 | P3 | correctness | 桌面/U10 | `apps/desktop/src/store.ts`（`stopAgent`） | §110：F-TERM-140 的修复（`6ee1883`）没有达到效果。`stoppingExecs` 在 `execStop` 返回时清除，而 `stop_exec` 发完 SIGTERM 立即返回，不等 3s 宽限和 KILL。所以「停止中…」只闪一下，等待期间仍然没有反馈。用例用挂起的 mock 模拟「真实窗口」，这个形态在生产里不存在。探针：`exec_stop` 立即返回后 `stoppingExecs` 为 `[]`，agent 仍是 running | open | 修复方向：标记保留到该 agent 离开 running/starting，失败时清除，并加上限防止卡住 |
-| F-TERM-174 | P3 | correctness | 桌面/U10 / R28 | `apps/desktop/src/AgentsPanel.tsx`（行内 `terminal-status`） | §110：F-TERM-143(2) 的修复（`627e9cd`）没有区分选中行。`TerminalPane.tsx` 在真实断线和手动重连时也写 `conn: 'reconnecting'`，这时选中行显示「后台运行」，面板显示「重连中…」，违反 R28 的三处一致。探针：选中 + `conn: 'reconnecting'`，行上是「后台运行」 | open | 修复方向：判定加上 `agent.id !== selectedAgentId` |
-| F-TERM-175 | P3 | correctness | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（`myItems`） | §110：`3f73ee0`（F-TERM-170）引入的回归。行内统计只计最新 exec，同一 agent 续跑时，前面 exec 完成的项不计入。探针：两个 exec 同一 run，第一个完成 2 项、第二个完成 1 项，`fe66e1d` 上是「完成 3」，`3f73ee0` 上是「完成 1」 | open | 修复方向：按该 agent 在这个 run 上的全部 exec 统计，F-TERM-170 的场景（别的 agent 完成）仍不计入。任务单写的「只计本 exec」没有考虑续跑，这一点是我的疏漏 |
-| F-TERM-176 | P3 | correctness | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx:806`（transcript 回载 effect） | §110：F-TERM-155 的修复（`99490e1`）只切换了显示，没有接加载。回载 effect 固定用 `latestExecOf`，`viewedExec` 不触发 `loadHistoryTail`。事件不在内存时（如重启应用后），退出接管后默认显示的 worker 记录是空的，切到其他旧 exec 也一样。用例直接给了 worker 事件，所以测不出。代码阅读得出，未跑探针 | open | 修复方向：回载 effect 按 `viewedExec` 判断，补一条 worker 事件初始为空、断言触发回载的用例 |
-| F-TERM-177 | P3 | advisory | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §110：F-TERM-139 按任务单剔除整个 `CLAUDE_CODE_*` 前缀，范围过大。这也会剔除用户的配置类变量，如 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_OAUTH_TOKEN`。从终端启动桌面端时，这类变量对 headless claude（U14）不再下传。前缀是我在任务单里定的，台账原文只点名会话类变量。代码阅读得出，未实测 | open | 修复方向：U14 前改成只剔除会话类变量（`CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_CHILD_SESSION`、`CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_PID`、`CLAUDE_EFFORT`） |
+| F-TERM-173 | P3 | correctness | 桌面/U10 | `apps/desktop/src/store.ts`（`stopAgent`） | §110：F-TERM-140 的修复（`6ee1883`）没有达到效果。`stoppingExecs` 在 `execStop` 返回时清除，而 `stop_exec` 发完 SIGTERM 立即返回，不等 3s 宽限和 KILL。所以「停止中…」只闪一下，等待期间仍然没有反馈。用例用挂起的 mock 模拟「真实窗口」，这个形态在生产里不存在。探针：`exec_stop` 立即返回后 `stoppingExecs` 为 `[]`，agent 仍是 running | fixed | `db7977b`：标记保留到 agent 离开 running/starting（agents 回流驱动的 pruneStopping），exec_stop 失败立即清除，30s TTL + 5s 清扫兜底（shim 失联）。用例改用生产形态——exec_stop 立即返回 + agent 仍 running，断言保留/回流清除/失败清除/TTL 兜底（旧代码立即清空而失败） |
+| F-TERM-174 | P3 | correctness | 桌面/U10 / R28 | `apps/desktop/src/AgentsPanel.tsx`（行内 `terminal-status`） | §110：F-TERM-143(2) 的修复（`627e9cd`）没有区分选中行。`TerminalPane.tsx` 在真实断线和手动重连时也写 `conn: 'reconnecting'`，这时选中行显示「后台运行」，面板显示「重连中…」，违反 R28 的三处一致。探针：选中 + `conn: 'reconnecting'`，行上是「后台运行」 | fixed | `dbffe1c`：后台运行判定加 `agent.id !== selectedAgentId`——TerminalPane 真实断线/手动重连写的 reconnecting 在选中行显示「重连中」（R28 一致），未选中行才显示「后台运行」。用例：选中 reconnecting → 重连中，取消选中 → 后台运行（旧代码失败） |
+| F-TERM-175 | P3 | correctness | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（`myItems`） | §110：`3f73ee0`（F-TERM-170）引入的回归。行内统计只计最新 exec，同一 agent 续跑时，前面 exec 完成的项不计入。探针：两个 exec 同一 run，第一个完成 2 项、第二个完成 1 项，`fe66e1d` 上是「完成 3」，`3f73ee0` 上是「完成 1」 | fixed | `bd659ec`：认领过滤改为「该 agent 在该 run 上**全部 exec**」（任一 `runId` 相同的 exec 的 `/exec:<id>` 后缀都算）——续跑 agent 的历史完成计入合计；别的 agent 的项仍不计（F-TERM-170 场景不回退）。用例：同 run 两 exec 完成 2+1 → 行显示完成 3（旧代码完成 1），兄弟 agent 只显示自己的 1 |
+| F-TERM-176 | P3 | correctness | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx:806`（transcript 回载 effect） | §110：F-TERM-155 的修复（`99490e1`）只切换了显示，没有接加载。回载 effect 固定用 `latestExecOf`，`viewedExec` 不触发 `loadHistoryTail`。事件不在内存时（如重启应用后），退出接管后默认显示的 worker 记录是空的，切到其他旧 exec 也一样。用例直接给了 worker 事件，所以测不出。代码阅读得出，未跑探针 | fixed | `55d147b`：selected/viewedExec 声明上移到回载 effect 之前，effect 按 viewedExec 触发——接管结束默认显示的 worker 记录会 loadHistoryTail 回载；live 接回仍限最新 exec（pinned 旧 exec 不 attach）。用例：worker 事件初始为空，断言回载以 worker execId 触发、切换后以接管 execId 触发（旧代码两次都用 latest 的 execId，失败） |
+| F-TERM-177 | P3 | advisory | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §110：F-TERM-139 按任务单剔除整个 `CLAUDE_CODE_*` 前缀，范围过大。这也会剔除用户的配置类变量，如 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_OAUTH_TOKEN`。从终端启动桌面端时，这类变量对 headless claude（U14）不再下传。前缀是我在任务单里定的，台账原文只点名会话类变量。代码阅读得出，未实测 | fixed | `c7a5bc2`：`is_host_session_env` 改精确清单（CLAUDECODE / CLAUDE_PID / CLAUDE_EFFORT / CLAUDE_CODE_SESSION_ID / CLAUDE_CODE_CHILD_SESSION / CLAUDE_CODE_MESSAGING_SOCKET），不再前缀匹配——配置类（USE_BEDROCK / OAUTH_TOKEN / OMT 注入的 NO_FLICKER）保留。谓词单测改精确断言 + e2e 增设两个配置类变量并断言下传（前缀规则下均失败） |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3529,7 +3529,7 @@ review 时实现 agent 仍在同一工作区提交：11 项完成 10 项，F-TER
 
 | 编号 | 结论 |
 |---|---|
-| F-TERM-137 + 57 | 通过。「未变化」按成功处理，exec 不存在仍报错。`exec-hook` 重复上报没有端到端用例，单测覆盖到 `set_harness_session_ref` |
+| F-TERM-137 + 57 | 通过。「未变化」按成功处理，exec 不存在仍报错。单测和 `exec_pty` 的 `exec-hook` compact e2e 都有覆盖（本行原写「没有端到端用例」，有误，§112 更正） |
 | F-TERM-139 | 主体通过，e2e 证实宿主变量被剔除、`NO_FLICKER` 保留。范围过大，见 F-TERM-177 |
 | F-TERM-149 | 通过。没有代码按拒绝信息文本匹配，提示只给 master，读取范围未扩大 |
 | F-TERM-144 | 通过。主按钮改为「移除但保留运行」，停止项用危险色 |
@@ -3550,7 +3550,7 @@ review 时实现 agent 仍在同一工作区提交：11 项完成 10 项，F-TER
 
 共同原因：F-TERM-173、176 的用例都用 mock 提前给出了生产里不存在的条件（挂起的 `exec_stop`、已在内存的事件），所以用例通过而真实路径未修。
 
-### §110. 阶段 D 批次 1：验收遗留 11 项（2026-10-31，分支 feat/desktop-terminal-phase-d）
+### §111. 阶段 D 批次 1：验收遗留 11 项（2026-10-31，分支 feat/desktop-terminal-phase-d）
 
 按 `docs/plans/2026-10-31-1125-feat-desktop-terminal-phase-d-handoff.md` 批次 1 顺序，每项一个提交：
 
@@ -3575,3 +3575,33 @@ review 时实现 agent 仍在同一工作区提交：11 项完成 10 项，F-TER
 **没做的**：
 - F-TERM-150 的**树徽标按认领者**：需要逐 run item 的 executorActor 数据源——TreePanel 只有 run/list（无 items），引入它属新数据面拉取，超出本项取舍；台账改 partial，方案留待用户定（候选：AgentsPanel 的 stats 上提、或 daemon 在 run/list 附认领摘要）。
 - F-TERM-149 的工具描述方案：描述来自 schema（handoff 约束不动 schema），只做了拒绝信息——对「先读再派」的模型，拒绝出现在它放弃的那一刻，时机更准。
+
+### §112. 阶段 D 批次 1 的 review（2026-10-31，代码 `dab4e13`）
+
+范围 `99490e1..dab4e13`：F-TERM-168（`06c2bbc`）和文档（`dab4e13`）。结论：F-TERM-168 通过，批次 1 的 11 项都已提交；**F-TERM-173–177 没有修**，`99490e1` 之后没有改动 `AgentsPanel.tsx`、`store.ts` 和 Rust 代码，§110 的结论不变。修完这五项再进入 U14。
+
+检查：`dab4e13` 的独立工作树里桌面 vitest 422/422，`tsc --noEmit`、`vite build` 通过。Rust 自 `3f73ee0` 起未变，沿用 §110 的 665 通过。根目录 `pnpm typecheck`、`pnpm build:daemon`、`pnpm test` 447/447 通过。
+
+| 项 | 结论 |
+|---|---|
+| F-TERM-168 | 通过。折叠时只留搜索框、筛选按钮、新建、`# ID`、P0–P3，隐藏的筛选继续生效。`SavedFilters` 在 schema 里是不透明对象，daemon 按键合并，`filtersRef` 加载后同步，`collapsed` 能持久化。用例标题写「隐藏的筛选仍生效」，实际只断言了 ● 标记。未在 GUI 上看过布局 |
+| F-TERM-150 徽标 | §111 已记录未做的部分和候选方案，台账改 partial，等用户决定 |
+| F-TERM-149 | 只改拒绝信息，符合任务单 |
+| 台账 | F-TERM-140、155、170、139 标 `fixed`，但各自的遗留在 F-TERM-173、176、175、177，以后者为准 |
+| §111 的验证说明 | 「未改 daemon」不成立，`dispatch.rs` 是 daemon 代码，任务单要求的 `build:daemon` 和根目录测试它没跑。本轮已补跑并通过 |
+
+小节编号：实现方也用了 §110，已改为 §111。
+
+### §113. §110 批次 1 的 review 修复（2026-10-31，分支 feat/desktop-terminal-phase-d）
+
+按 §112 的五项逐项修复，每项一个提交，用例先在真实条件下失败：
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-173 | `db7977b` | 停止中标记保留到状态回流（失败即清、30s TTL 兜底）；用例改生产形态（exec_stop 立即返回） |
+| F-TERM-174 | `dbffe1c` | 「后台运行」只对未选中行；选中行显示真实连接状态（R28） |
+| F-TERM-175 | `bd659ec` | 行内统计按该 agent 在该 run 的全部 exec 认领项合计（别的 agent 不计入） |
+| F-TERM-176 | `55d147b` | transcript 回载按实际显示的 exec 触发（接管结束默认回载 worker 记录） |
+| F-TERM-177 | `c7a5bc2` | 宿主环境剔除改精确会话类清单（配置类 CLAUDE_CODE_* 保留） |
+
+dispatch.rs 未改动（本轮无 daemon 侧变更）。全量验证见提交记录；期间 workspace-switch-cf 的「超时提示可关闭」出现一次间歇失败，单独与全量复跑均通过，未再复现。
