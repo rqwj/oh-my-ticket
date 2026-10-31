@@ -215,6 +215,10 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-165 | P3 | efficiency | 桌面/U14 / U5 | `apps/desktop/src/AgentsPanel.tsx`（F-TERM-161 的 5s 定时器） | §106：定时器不看窗口是否可见，也没有上限。`d87acc7` 引入。agents 轮询有 `visibilityState` 判断，这里没有。拉取一直失败（如跨工作区 home 未打开）或存在没有 agent 的孤儿 running run 时，窗口隐藏也永远每 5s 一次 `run/list` + `run/get`。探针：隐藏 10 分钟，两种情况各 120 次 `run/list`、120 次 `run/get`（各 1 个 run，随 run 数增长） | fixed | `a751380`：定时器 tick 加 `visibilityState !== "visible"` 早退（与 agents 轮询同款判定）；失败的 run/get 按键记指数退避（5s→10s→20s→40s…封顶 60s，成功清零），退避中的键在扫描决策处让路且不动签名（F-TERM-158 的失败重试语义在退避到期后恢复）。用例：隐藏 15s 不扫 run/list、恢复可见继续（旧代码失败）；持续失败 60s 内 run/get ≤5 次（无退避约 13 次，旧代码失败） |
 | F-TERM-166 | P3 | correctness | 桌面/U14 / R29 | `apps/desktop/src/AgentsPanel.tsx`（`scanOnce`） | §106：F-TERM-161 说缓存里有待确认项时定时器负责收口，但 `scanOnce` 只在「本 home 的 run 已结束」时重拉。跨工作区 run，以及本 home 挂有 agent 且仍 running 的 run，待确认项在别处解决后，弹窗一直留着，定时器只空转 `run/list`（探针 60s：12 次 `run/list`、0 次 `run/get`）。弹窗滞留是既有行为，空转是本轮新增。`hasAwaiting` 不分 home，切走后也不停 | fixed | `8300b13`：scanOnce 每轮直接按键重拉缓存里仍带待确认项的 run（`splitStatKey` 取所属 home，跨工作区与本 home 仍 running 的 run 都覆盖）——项在别处解决后下一轮弹窗收口，条件不再命中即自停；退避键让路。§106 两个探针场景（跨工作区子 agent 的 run、本 home 挂 agent 且 run running）各有用例，旧代码上失败核实 |
 | F-TERM-167 | P3 | ux | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`railSyncNoticeOf`） | §106：提示只写「派发可能被误拒」。移除工作区时同步失败的后果相反：旧列表还留着，master 仍能派发进已移除的工作区，文案没有说。代码阅读得出 | fixed | `c7de7a7`：文案改为「图标栏列表未生效（err）：主 agent 可能无法派发到新加的工作区，或仍能派进已移除的工作区——将自动重试，也可重启桌面端」，两种后果都写明；用例断言「未生效」「已移除」两个要素 |
+| F-TERM-168 | P3 | feature | 桌面/工单树 | `apps/desktop/src/TreePanel.tsx`（`filters-bar`） | 用户需求（2026-10-31，GUI 复测时提出）：工单树的筛选面板加折叠效果。折叠时只显示新建按钮、`# ID` 按钮和 4 个优先级按钮（P0–P3） | open | — |
+| F-TERM-169 | P3 | ux | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（`agent-failure`）；选中 agent 后的详情面板 | §108 GUI 复测：失败详情在行上单行截断，关键内容看不到——F-TERM-145 的行止于 `invalid_request_e…`，`model_not_found` 被截掉；F-TERM-146 的行止于 `run 仍有待处理项；可…`，「重新派发」的操作提示被截掉。完整文本只在 `title` 悬停里。选中该 agent 后，详情面板只显示 `failed · 5.3s`，也没有错误内容。修复方向：行内允许换行，或在详情面板显示完整 `failureDetail` | open | — |
+| F-TERM-170 | P3 | ux | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（行内统计按 `runId`） | §108 GUI 复测：同一 run 被后续 agent 复用完成后，先失败的 agent 行也显示 run 级统计。Agent 22 模型报错、什么都没做，复用 RUN-0008 的 Agent 23 完成后，Agent 22 从「完成 0」变成「failed · 完成 1 / 失败 0」，读起来像它完成了工作。修复方向：行内统计只计本 exec 认领的项，或标明这是 run 级统计 | open | — |
+| F-TERM-171 | P2 | correctness | 桌面/U14 / U5 | `apps/desktop/src/AgentsPanel.tsx`（`scanOnce` 的 `if (throttled(key)) continue`） | §109：`a751380` 引入的回归，F-TERM-158/161 的失败重试实际失效。`scanOnce` 开头清零 `retryPendingRef`，退避中的键 `continue` 时不再置位；首次失败的退避是 5s，而失败发生在两次 tick 之间，下一次 tick 必在退避期内，于是待重试标记丢失、定时器停转。此后只有 agents 引用变化才会再拉，而 §49 的静默轮询在数据不变时不更新引用。后果：worker 退出瞬间的一次 `run/get` 失败，行上就停留在旧统计（如「未认领任何项」）；F-TERM-164 说的「冷却后由重试自愈」同样不成立。现有用例的失败都落在定时器相位 0，fake timer 下 `retryAt` 恰等于下一次 tick，所以测不出 | fixed | `42e650b`：退避分支 `continue` 前置 `retryPendingRef.current = true`。新增用例让失败落在 tick 周期第 2s，修复前失败。桌面 vitest 412/412，`pnpm build` 通过 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3467,3 +3471,46 @@ GUI 复测尚未进行。
 | F-TERM-167 | `c7de7a7` | rail 提示文案写明「列表未生效」的两个方向后果 |
 
 **每项先写失败用例并核实**（165 两用例、166 两探针场景、167 文案断言）。§105 遗留不变：冷却 60s 拍板值、`revoke_expired` 无调用方。
+
+### §108. GUI 复测（2026-10-31，代码 `18412dd`，环境 `~/omt-accept-bc/`）
+
+应用和 daemon 都重启到 `18412dd` 后复测，主 agent 为 claude（Agent 21，`agent-exec-43258-3`），子 agent 为 pi。§107 的三项修复尚未 review；桌面 vitest 411/411 通过。第 1–3 项由用户操作，第 4、5 项经用户同意由验收 session 用 macOS 自动化操作窗口。
+
+| 编号 | 结果 | 证据 |
+|---|---|---|
+| F-TERM-113 | 通过 | 列表内派发 ws2 成功（RUN-0003）；移出后 10:11:53 返回 `POLICY_DENIED: 工作区 ws2 不在桌面端列表中，主 agent 不能向它派发——请先在图标栏加回该工作区`，ws2 这段时间没有新 run；10:12:29 加回后派发成功（RUN-0004） |
+| F-TERM-147 | 通过 | Agent 3 行上是「完成 1 / 失败 0」，没有「未认领任何项」 |
+| F-TERM-151 | 通过 | 跨工作区子 agent 的统计和标题都是它自己的（「跨工作区写文件」），对应 ws2 的 RUN-0003 |
+| F-TERM-145 | 通过，遗留 F-TERM-169 | 不传 model，pi 默认 `gpt-5.5`：Agent 22（`exec-46592-8`）5.3s 后 failed，`failureDetail` 为 `OpenAI API error (400): ... model_not_found ...`，行上红字显示。完整错误只能悬停查看 |
+| F-TERM-146 | 通过，遗留 F-TERM-169、170 | 复用：Agent 23 带 k3 重派，复用 RUN-0008，TICKET-0001 done，ws 的 run 总数不变，`notes/hello.md` 内容正确。原因文案：Agent 24（`exec-46592-12`）用假 pi 退出 0 且不认领，复用悬空的 RUN-0006 后 failed，`failureDetail` 为「worker 未认领任何项即退出，run 仍有待处理项；可重新派发复用该 run」，行上红字显示 |
+| F-TERM-153 | 通过（模拟） | 未重启电脑。独立起 daemon 后 `kill -9`（pid 58292），留下旧 descriptor，连接确认返回 errno 61（`Connection refused`）。启动应用后未做任何操作：无错误横幅，图标栏显示全部工作区；日志只有一条 `STARTUP`（pid 59301，generation 2），`OWNERSHIP_RECOVERY` 清掉死 daemon 的 owner marker。§100 里 6 个 daemon 同时拉起的现象本轮没有出现。真实开机才有的条件（开机时机、系统清理临时文件）未覆盖，与该 bug 的根因无关 |
+
+假 pi 的做法：临时把验收环境 `rt/harness/config.json` 的 pi 改为 manual 路径，无需重启应用；Agent 24 结束后已恢复配置并删除脚本（`cmp` 一致）。Agent 24 之后没有再次重派，TICKET-0008 / RUN-0006 仍是 running + pending，「未认领后再派发」这一路径由 RUN-0008 的同类复用和真二进制 e2e 覆盖。
+
+模拟 F-TERM-153 时，用 harness 的后台任务停止功能结束 `tauri dev` 后，daemon 正常收尾退出（`drain complete`），Agent 21 的 shim 也不在了。原因未查，这种停止方式不等同于用户退出应用，不能据此判断「后台继续」的行为。应用再次启动时，对账把 Agent 21 标为 failed（`exec shim exited before finishing`），与重启电脑后的结果一致。
+
+验收中有三次失败与 OMT 无关：master 的 Claude Code auto mode 拦下 `exec__start`（`[Modify Shared Resources]`，用户放行后恢复）；我把已归档的 ws2 TICKET-0001 当成可派发目标，OMT 正确返回 `无未完成可执行成员`；TICKET-0006 未改回 open 时，OMT 正确拒绝重复派发。
+
+### §109. §107 修复的 review（2026-10-31，代码 `18412dd`）
+
+范围 `2dc77ee..18412dd`。结论：F-TERM-166、167 通过；F-TERM-165 的可见性判定通过，退避引入回归 F-TERM-171（P2）。建议修掉 171 再提 PR。
+
+全量检查：`cargo test --workspace` 661 通过 0 失败；clippy、fmt、`pnpm build` 退出码 0；桌面 vitest 411/411。这些检查都测不到 F-TERM-171。§106 那次无法复现的 vitest 失败本轮没有出现，原因仍未知。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-165 | 部分通过。隐藏窗口不扫，持续失败不再每 5s 一次 `run/get`。退避与 `retryPendingRef` 配合有误，见 F-TERM-171 |
+| F-TERM-166 | 通过。带待确认项的 run 每轮按键重拉，含跨工作区；项消失后自然停止。同一轮签名变化时同一 run 可能多拉一次，无害 |
+| F-TERM-167 | 通过。文案写明两种后果 |
+
+探针（临时工作树，已删除）：在 F-TERM-158/161 用例的基础上，把失败时刻后移 2s，其余不变，再推进 120s。
+
+| 代码 | `run/get` 次数 | 行上统计 |
+|---|---|---|
+| `2dc77ee`（修复前） | 3 | 更新为「完成 1 / 失败 0」 |
+| `18412dd` | 2 | 停留在旧值 |
+| `18412dd` + 候选修复 | 3 | 更新为「完成 1 / 失败 0」 |
+
+另测了「孤儿 run 在退避期内结束」：`2dc77ee` 上同样不再拉取，不是这轮引入的；孤儿 run 没有对应的行，用户看不到影响，不记录。修复 171 后，持续失败时 `run/get` 退避，但窗口可见期间 `run/list` 仍每 5s 一次，开销可接受。
+
+**F-TERM-171 已修复（`42e650b`，用户要求由验收 session 直接修）。** 修复后未重跑 Rust 检查（该提交只改桌面前端），也未在 GUI 上复测。
