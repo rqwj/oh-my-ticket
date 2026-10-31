@@ -309,11 +309,22 @@ pub fn set_harness_session_ref(
     if session_ref.trim().is_empty() {
         return Err("session ref 不能为空".into());
     }
+    // F-TERM-57 / F-TERM-137：`update_exec` 把「值未变化」和「exec 未找到」
+    // 都返回 false，而 hook 上报的 session_id 常常就是预分配的 `--session-id`
+    //（启动）或 compact 后的同 ID——重复上报被误报「exec 不存在」，用户每次
+    // 打开 claude 主 agent、每次 compact 都看到一条 hook error。这里先确认
+    // exec 存在；返回值语义改为「exec 是否找到」（值没变按成功处理）。
+    if get_agent(runtime_dir, home_id, agent_id)?
+        .is_none_or(|agent| !agent.execs.iter().any(|e| e.exec_id == exec_id))
+    {
+        return Ok(false);
+    }
     update_exec(runtime_dir, home_id, agent_id, exec_id, |exec| {
         if exec.exec_id == exec_id {
             exec.harness_session_ref = Some(session_ref.to_string());
         }
     })
+    .map(|_| true)
 }
 
 /// U13 / KTD18：接管 exec 的待裁决标记在用户完成 ticket 状态裁决（或对应
@@ -1201,6 +1212,54 @@ pub fn bindings_gc_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json
 #[allow(dead_code)]
 mod tests {
     use super::*;
+
+    /// F-TERM-57 / F-TERM-137：同一 session_id 重复上报（预分配的
+    /// `--session-id`、compact 的同 ID resume）——「未变化」不是「未找到」：
+    /// 返回 true（exec 找到），hook 不再每次都报「exec 不存在」；exec
+    /// 真不存在时才返回 false。
+    #[test]
+    fn session_ref_report_is_idempotent_when_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        let home = tmp.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home).unwrap();
+        let agent = register_agent(
+            &runtime,
+            "h_t",
+            "claude",
+            NewExec {
+                exec_id: "exec-h".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Interactive,
+                role: crate::agents::ExecRole::Master,
+            },
+        )
+        .unwrap();
+        // 预分配的 --session-id 已在记录里：重复上报同一 id
+        update_exec(&runtime, "h_t", &agent.id, "exec-h", |e| {
+            e.harness_session_ref = Some("s-1".into());
+        })
+        .unwrap();
+        let changed = set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-h", "s-1").unwrap();
+        assert!(changed, "未变化≠未找到：重复上报按成功处理");
+        // 变化的 id 照常写入
+        assert!(set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-h", "s-2").unwrap());
+        let got = get_agent(&runtime, "h_t", &agent.id)
+            .unwrap()
+            .unwrap()
+            .execs[0]
+            .harness_session_ref
+            .clone();
+        assert_eq!(got.as_deref(), Some("s-2"));
+        // exec 不存在：false
+        assert!(!set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-gone", "s-3").unwrap());
+    }
 
     /// F-BENCH-20：da9c376 之前归档的记录没有 usageCaliber——必须可读，
     /// 且 usage_caliber 反序列化为 None（= 旧口径：只含末条消息，少报）。

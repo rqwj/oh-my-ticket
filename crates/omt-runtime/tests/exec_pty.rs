@@ -994,6 +994,33 @@ fn exec_hook_session_start_records_the_session_ref() {
         "session_id 应写入 harnessSessionRef"
     );
 
+    // F-TERM-57/137：同一 session_id 重复上报（预分配的 --session-id、
+    // compact 的同 ID resume）——「未变化」不是「未找到」，hook 必须成功
+    let mut child = std::process::Command::new(&omt)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .args(["exec-hook", "session-start"])
+        .env(
+            "OMT_MASTER_EXEC",
+            format!("h_test/{}/{}", outcome.agent_id, outcome.exec_id),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"session_id":"S2","hook_event_name":"SessionStart","source":"compact"}"#)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "同 session_id 重复上报应成功（未变化≠未找到）：{status:?}"
+    );
+
     // 指向不存在的 exec：拒绝且不写
     let mut child = std::process::Command::new(&omt)
         .arg("--runtime-dir")
