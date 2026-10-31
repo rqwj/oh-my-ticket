@@ -3772,3 +3772,23 @@ F-TERM-181 的真 daemon 探针，每轮再用另一个 runtime dir 的 daemon �
 F-TERM-186 的真实严格模型回归仍由用户执行（§119 指示在 U14 前修完即做）。
 
 全量验证：workspace 全量（含 f187 新用例）、clippy、fmt、根目录 typecheck / build:daemon / pnpm test、桌面 vitest 与 build 全部通过。
+
+### §121. §120 修复的 review（2026-11-01，代码 `e18d82a`）
+
+范围 `38b6932..e18d82a`。结论：F-TERM-186、187 通过，没有新问题。F-TERM-184、186 的真实模型回归还没做，通过后才进 U14。
+
+检查（`e18d82a` 的独立工作树）：`cargo test --workspace --no-fail-fast` 673 通过 0 失败；clippy、fmt、`pnpm build`、根目录 typecheck 与 build:daemon 退出码 0；根目录 vitest 447/447；桌面 vitest 430/430。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-186 | 措辞层面通过。防线覆盖全部文本，含 ticket 正文，豁免已删除；工作区内普通工作明确不算注入；第 4 条只禁止仅因先前备注而拒绝。模板断言只比对字符串，模型实际行为未验证 |
+| F-TERM-187 | 通过。回退撤回调用后用例连续 3 次失败；去掉 body 为空的判断后确定性用例失败 |
+
+`lock_contention_withdraws_own_empty_file` 靠线程抢微秒级窗口触发，我原本担心不稳定：单跑 20 次、4 路并发 40 次、12 路并发 48 次、12 路加 10 个 CPU 占满进程 48 次，共 156 次全部通过，不立项。
+
+残余窗口，不立项：`withdraw_unpublished` 是唯一不持 flock 的 unlink。要删到别人的锁，需要创建方先耗尽 200ms 争用，同时另一路带着旧的 corrupt 判定删掉它的文件，第三方又在校验与删除之间建好新锁，并且残留文件已经陈旧。这种组合的概率极低。
+
+Windows 不算新问题：`validated_unlink` 里的 `std::os::unix` 没加 cfg，但仓库已有多处同类用法，发布目标也只有 macOS。
+
+下一步的回归要先重建 `omt`、`omt-daemon` 并重启应用：派发提示词在 `omt-exec` 里，sidecar 还是 22:10 构建的，早于提示词修复，`tauri dev` 自动重编只覆盖桌面进程。
+
