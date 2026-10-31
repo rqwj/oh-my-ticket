@@ -582,14 +582,22 @@ fn wait_ready(
     }
 }
 
-/// F-TERM-139：宿主 harness 的会话类环境变量名（claude 一族）。
-/// `CLAUDE_CODE_` 前缀整体命中——OMT 经 interactive_env 的注入发生在
-/// shim 内部（spawn harness 时），此处的剔除只作用于「宿主继承」。
+/// F-TERM-139 / F-TERM-177：宿主 harness 的**会话类**环境变量名（精确
+/// 清单）。台账只点名会话类——此前按 `CLAUDE_CODE_` 前缀整体剔除会把
+/// 用户的配置类变量（`CLAUDE_CODE_USE_BEDROCK`、
+/// `CLAUDE_CODE_OAUTH_TOKEN` 等）一并吞掉，从终端启动桌面端时它们对该
+/// harness 是有效配置。OMT 经 interactive_env 的注入（如
+/// `CLAUDE_CODE_NO_FLICKER`）同样不在清单内。
 fn is_host_session_env(key: &str) -> bool {
-    key == "CLAUDECODE"
-        || key == "CLAUDE_PID"
-        || key == "CLAUDE_EFFORT"
-        || key.starts_with("CLAUDE_CODE_")
+    matches!(
+        key,
+        "CLAUDECODE"
+            | "CLAUDE_PID"
+            | "CLAUDE_EFFORT"
+            | "CLAUDE_CODE_SESSION_ID"
+            | "CLAUDE_CODE_CHILD_SESSION"
+            | "CLAUDE_CODE_MESSAGING_SOCKET"
+    )
 }
 
 /// 以新会话（setsid）拉起 shim；stdout/stderr 写 shim.log。发起方存活时由
@@ -676,23 +684,27 @@ mod tests {
     /// F-TERM-139：宿主会话类变量名判定——claude 一族命中（含
     /// CLAUDE_CODE_ 前缀），其余变量不命中。
     #[test]
-    fn host_session_env_predicate_matches_claude_family_only() {
+    fn host_session_env_predicate_matches_session_vars_only() {
+        // F-TERM-177：只剔除台账点名的会话类清单；配置类
+        // （USE_BEDROCK / OAUTH_TOKEN / OMT 注入的 NO_FLICKER）不命中
         for hit in [
             "CLAUDECODE",
             "CLAUDE_PID",
             "CLAUDE_EFFORT",
             "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_CHILD_SESSION",
             "CLAUDE_CODE_MESSAGING_SOCKET",
-            "CLAUDE_CODE_NO_FLICKER", // 谓词按名命中；注入在剔除之后
         ] {
             assert!(is_host_session_env(hit), "{hit} 应命中");
         }
         for miss in [
             "CLAUDE",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_NO_FLICKER",
             "ANTHROPIC_API_KEY",
             "OMT_RUNTIME_DIR",
             "HOME",
-            "MY_CLAUDE_CODE_X",
         ] {
             assert!(!is_host_session_env(miss), "{miss} 不应命中");
         }
