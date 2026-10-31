@@ -225,6 +225,10 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-175 | P3 | correctness | 桌面/U14 | `apps/desktop/src/AgentsPanel.tsx`（`myItems`） | §110：`3f73ee0`（F-TERM-170）引入的回归。行内统计只计最新 exec，同一 agent 续跑时，前面 exec 完成的项不计入。探针：两个 exec 同一 run，第一个完成 2 项、第二个完成 1 项，`fe66e1d` 上是「完成 3」，`3f73ee0` 上是「完成 1」 | fixed | `bd659ec`：认领过滤改为「该 agent 在该 run 上**全部 exec**」（任一 `runId` 相同的 exec 的 `/exec:<id>` 后缀都算）——续跑 agent 的历史完成计入合计；别的 agent 的项仍不计（F-TERM-170 场景不回退）。用例：同 run 两 exec 完成 2+1 → 行显示完成 3（旧代码完成 1），兄弟 agent 只显示自己的 1 |
 | F-TERM-176 | P3 | correctness | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx:806`（transcript 回载 effect） | §110：F-TERM-155 的修复（`99490e1`）只切换了显示，没有接加载。回载 effect 固定用 `latestExecOf`，`viewedExec` 不触发 `loadHistoryTail`。事件不在内存时（如重启应用后），退出接管后默认显示的 worker 记录是空的，切到其他旧 exec 也一样。用例直接给了 worker 事件，所以测不出。代码阅读得出，未跑探针 | fixed | `55d147b`：selected/viewedExec 声明上移到回载 effect 之前，effect 按 viewedExec 触发——接管结束默认显示的 worker 记录会 loadHistoryTail 回载；live 接回仍限最新 exec（pinned 旧 exec 不 attach）。用例：worker 事件初始为空，断言回载以 worker execId 触发、切换后以接管 execId 触发（旧代码两次都用 latest 的 execId，失败） |
 | F-TERM-177 | P3 | advisory | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §110：F-TERM-139 按任务单剔除整个 `CLAUDE_CODE_*` 前缀，范围过大。这也会剔除用户的配置类变量，如 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_OAUTH_TOKEN`。从终端启动桌面端时，这类变量对 headless claude（U14）不再下传。前缀是我在任务单里定的，台账原文只点名会话类变量。代码阅读得出，未实测 | fixed | `c7a5bc2`：`is_host_session_env` 改精确清单（CLAUDECODE / CLAUDE_PID / CLAUDE_EFFORT / CLAUDE_CODE_SESSION_ID / CLAUDE_CODE_CHILD_SESSION / CLAUDE_CODE_MESSAGING_SOCKET），不再前缀匹配——配置类（USE_BEDROCK / OAUTH_TOKEN / OMT 注入的 NO_FLICKER）保留。谓词单测改精确断言 + e2e 增设两个配置类变量并断言下传（前缀规则下均失败） |
+| F-TERM-178 | P3 | correctness | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §114：F-TERM-177 的精确清单不全，清单是我在 §110 给的。真实 Claude Code 会话里还有四个会话类变量未被剔除：`CLAUDE_CODE_MESSAGING_TOKEN`（凭据）、`CLAUDE_CODE_SESSION_ATTENDED`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_EXECPATH`。U14 之后更重要：主 agent 的 claude 自己就带这些变量，派发 claude 子 agent 时必然经 `omt mcp` 传下去，不再限于从终端启动桌面端的情形。证据：只列变量名核对当前会话环境，未实测子 harness 的行为 | fixed | `5806d20`：清单补入 `CLAUDE_CODE_MESSAGING_TOKEN`（凭据）/ `CLAUDE_CODE_SESSION_ATTENDED` / `CLAUDE_CODE_ENTRYPOINT` / `CLAUDE_CODE_EXECPATH`。谓词单测与 exec_pty e2e 都增设这四个（设值 + 断言剔除），配置类照旧下传（两项在旧清单下失败） |
+| F-TERM-179 | P3 | correctness | 桌面/U10 | `apps/desktop/src/store.ts`（`pruneStopping`） | §114：F-TERM-173 的清扫只在 `state.agents` 里找 owner。跨工作区子 agent 不在其中（在 `crossHomeChildren`），找不到 owner 就当作已结束，下一次 5s 清扫就清掉标记，而它可能还在停止。切换工作区后同理。探针：`state.agents` 里没有该 exec，5.3s 后 `stoppingExecs` 为 `[]` | fixed | `7c25315`：pruneStopping 的 owner 查找覆盖 `state.agents` **和** `state.crossHomeChildren`（updater 内读最新 state）；owner 谁都不认识时不再当已结束——保留到 TTL 兜底（切走工作区形态）。用例：跨工作区 running 子 agent 停止标记跨两轮清扫保留、投影报 exited 后清除；无 owner 10s 后仍在、31s+ 后 TTL 清（旧代码 5.3s 即清，失败） |
+| F-TERM-180 | P3 | ux | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx`（`exec-switch`） | §114：F-TERM-155 的切换条对终端型 agent 是失效按钮。恢复过的主 agent 有多个交互 exec，切换条会显示，但最新 exec 是交互式且未结束接管时面板固定渲染 `TerminalPane`，不看 `viewedExec`。探针：两个交互 exec，点旧 exec 后高亮切过去，面板不变 | fixed | `d8f1185`：切换条只在面板走 transcript 分支时渲染（`!(selectedExec 为 interactive 且未结束接管)`）——终端分支下面板固定 TerminalPane、切换条是失效按钮。用例：两交互 exec 的运行中 master 无切换条（旧代码显示），takeover 结束的 agent 照常有 |
+| F-TERM-181 | P2 | correctness | 执行面/daemon 启动 | `crates/omt-storage/src/home_lock.rs`（`acquire` 的 daemon 分支 TOMBSTONE 回收 / `try_create` 的 publish→flock 窗口） | §115 验证期间定位的 election_race 偶发根因（单跑 ~1/3 复现，负载越高越易）。三方同时启动同一 home 时**全部**以 `HOME_LOCKED {reason:"attempts-exhausted"}` 退出、无 daemon 服务（stderr 实证：三个 daemon 互报 already owned）。机理：contender A `create_new` 成功后先 `publish_body` 再 `try_lock`——两步之间存在窗口；B 在窗口内 inspect 到 `ownerKind:daemon` 且 `inode_is_flocked == false`，按「un-flocked TOMBSTONE」`remove_file` 回收；A 的 flock 落在被删除的 inode 上、token 确认失败后也 withdraw（又删掉 B 可能刚建的文件）——三方互相删除对方的锁文件，谁都成不了 holder，200 次重试耗尽。低负载下 A 的窗口极短故罕见；load ~5-7 时窗口拉长。影响生产：桌面端/CLI/mcp 桥同时冷启动同一工作区（如重启后立即多点）可能全员失败、无 daemon | open | 修法方向（未实现，属 daemon 核心锁语义，交用户定）：(1) contender 侧——daemon 分支在 flock=false 时**不立即删除**，先短宽限（如 50-100ms×几次重探）确认 creator 的 flock 仍未落下再按 TOMBSTONE 回收；(2) 或 creator 侧——create_new 成功后**先 flock 再 publish**（flock 不依赖 body，读者 Empty 宽限已有等待逻辑） |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3605,3 +3609,35 @@ review 时实现 agent 仍在同一工作区提交：11 项完成 10 项，F-TER
 | F-TERM-177 | `c7a5bc2` | 宿主环境剔除改精确会话类清单（配置类 CLAUDE_CODE_* 保留） |
 
 dispatch.rs 未改动（本轮无 daemon 侧变更）。全量验证见提交记录；期间 workspace-switch-cf 的「超时提示可关闭」出现一次间歇失败，单独与全量复跑均通过，未再复现。
+
+### §114. §113 修复的 review（2026-10-31，代码 `141395c`）
+
+范围 `dab4e13..141395c`。结论：F-TERM-174、175、176 通过；F-TERM-173、177 主体通过，各留一个问题（F-TERM-179、178）；F-TERM-155 另有 F-TERM-180。批次 1 修完这三项后收口，其中 F-TERM-178 必须在 U14 之前完成。
+
+检查（`141395c` 的独立工作树）：`cargo test --workspace` 665 通过 0 失败；clippy、fmt、`tsc --noEmit`、`vite build` 退出码 0；桌面 vitest 426/426。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-173 | 主体通过。标记保留到 agent 离开 running/starting，失败立即清，有 30s 上限；用例改为 `exec_stop` 立即返回。跨工作区遗留 F-TERM-179 |
+| F-TERM-174 | 通过。探针：选中行 `reconnecting` 显示「重连中」 |
+| F-TERM-175 | 通过。探针：两个 exec 共完成 3 项显示「完成 3」，别的 agent 的项不计入 |
+| F-TERM-176 | 通过。回载按 `viewedExec` 触发，实时接回仍限最新 exec。这一项未跑我自己的探针，依据是代码和实现方的用例 |
+| F-TERM-177 | 配置类变量已保留，e2e 有覆盖。清单不全，见 F-TERM-178 |
+
+§113 提到 `workspace-switch-cf` 的「超时提示可关闭」间歇失败一次。本轮单文件 6 轮、6 路并发下全量 18 轮，共 24 轮全部通过，未复现。这个用例是否就是 §106 那次没留下名字的失败，无法确认。
+
+### §115. §114 三项的修复（2026-10-31，分支 feat/desktop-terminal-phase-d）
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-178 | `5806d20` | 会话类清单补四个真实变量（MESSAGING_TOKEN / SESSION_ATTENDED / ENTRYPOINT / EXECPATH） |
+| F-TERM-179 | `7c25315` | 停止标记的 owner 查找含 crossHomeChildren；无 owner 保留到 TTL |
+| F-TERM-180 | `d8f1185` | exec 切换条只在 transcript 分支显示（终端分支不再有失效按钮） |
+
+每项先写失败用例并核实（178：谓词 + e2e；179：两个 store 用例；180：面板分支用例）。桌面 vitest 429/429、build 通过；workspace 全量（`--test-threads=2`，本机持续高负载）61 套件 ok、clippy/fmt/typecheck 通过。
+
+§114 复查过的 `workspace-switch-cf「超时提示可关闭」`在本轮全量又闪了一次（单跑 8 连过、全量复跑通过）——事件与 DOM 断言都无竞态路径，暂记为环境负载下的偶发，未再复现出稳定触发方式。
+
+**验证环境备注**：本轮一次 workspace 全量报 9 个 bench 用例失败，错误路径指向 `dsh-plugins/wt-r114/…`——共享 target 里残留了 §114 review 用的独立工作树（已删除）编译的 omt-harness 测试二进制，`CARGO_MANIFEST_DIR` 编译期固化为已不存在的路径、fixtures 找不到。`cargo clean -p omt-harness` 后重编即恢复（9/9 通过）；与代码无关，reviewer 若复用共享 target 需注意同样情况。
+
+**election_race 偶发的根因定位（F-TERM-181）**：§110/§113 两次记录的该用例超时并非负载 flake——加 stderr dump 复现后确认是 home lock 的三方启动 TOCTOU（三个 daemon 全员 attempts-exhausted 退出、无赢家）。属 daemon 核心锁语义，本轮未动，台账新开 F-TERM-181 记录机理与修法方向。
