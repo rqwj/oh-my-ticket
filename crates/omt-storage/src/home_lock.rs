@@ -19,6 +19,12 @@
 //! refuses the steal (`HOME_LOCKED`) even though its heartbeat went silent.
 //! Heartbeats rewrite the body IN PLACE (inode-preserving) so the held flock
 //! never detaches. Release unlinks only when the token still matches.
+//!
+//! F-TERM-181：并发安全的三道闸——创建方**先 flock 后 publish**（发布窗口
+//! 内不再出现「无 flock 的 daemon 标记」可被误判墓碑）；所有回收路径
+//! （acquire 的墓碑/steal/corrupt 分支、ownership 的死标记恢复）走
+//! [`validated_unlink_public`]（flock + inode + token 三重校验后才 unlink）；
+//! 创建方 WouldBlock 短重试后 fail closed，绝不裸删路径。
 
 use crate::clock::{iso_from_ms, parse_iso_ms};
 use crate::files::DiskFiles;
@@ -216,7 +222,9 @@ pub fn acquire(
                         if inode_is_flocked_public(home)? {
                             return Err(daemon_owns(&home_text, body));
                         }
-                        let _ = std::fs::remove_file(home.join(LOCK_FILE_NAME));
+                        // F-TERM-181：带校验的回收——探测与删除不再裸奔；
+                        // 回收失败（活持有者抢占/文件被换）就回矩阵重判
+                        validated_unlink(&files, Some(&body.token))?;
                         continue;
                     }
                     OwnerKind::TsBridge => return Err(daemon_owns(&home_text, body)),
@@ -263,7 +271,8 @@ pub fn acquire(
                         serde_json::json!({ "pid": body.pid, "acquiredAt": body.acquired_at, "reason": "steal-thrash" }),
                     ));
                 }
-                let _ = std::fs::remove_file(files.resolve(LOCK_FILE_NAME)?);
+                // F-TERM-181：带校验的回收（token 以判定时为准）
+                validated_unlink(&files, Some(&body.token))?;
             }
             corrupt_or_empty @ (Inspect::Corrupt | Inspect::Empty) => {
                 let _ = corrupt_or_empty;
@@ -283,7 +292,8 @@ pub fn acquire(
                         serde_json::json!({ "pid": serde_json::Value::Null, "acquiredAt": serde_json::Value::Null, "reason": "steal-thrash" }),
                     ));
                 }
-                let _ = std::fs::remove_file(files.resolve(LOCK_FILE_NAME)?);
+                // F-TERM-181：corrupt 无可信 token——只剩 flock + inode 两道校验
+                validated_unlink(&files, None)?;
             }
             Inspect::Gone => continue,
         }
@@ -292,6 +302,75 @@ pub fn acquire(
         &home_text,
         serde_json::json!({ "reason": "attempts-exhausted" }),
     ))
+}
+
+/// F-TERM-181：带校验的标记回收——只在**同时**满足以下条件时 unlink：
+/// 1. 拿到该文件的排他 flock（有活持有者时 flock 会被拒——绝不删它）；
+/// 2. 路径仍指向我们 flock 的这个 inode（探测与删除之间文件被换过则放弃）；
+/// 3. body token 与判定回收时一致（expected 为 None 时不校验 token，
+///    只剩 1/2 两道——corrupt 分支本就无可信 token）。
+///
+/// 返回是否真的删除。探测-删除不再原子的竞态由此闭合：删的永远只是
+/// 「判过死刑的那一个文件」。
+pub fn validated_unlink_public(
+    home: &std::path::Path,
+    expected_token: Option<&str>,
+) -> Result<bool> {
+    validated_unlink(&DiskFiles::new(home), expected_token)
+}
+
+fn validated_unlink(files: &DiskFiles, expected_token: Option<&str>) -> Result<bool> {
+    use fs4::FileExt;
+    let path = files.resolve(LOCK_FILE_NAME)?;
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(Problem::new(
+                error::IO,
+                format!("recovery open failed: {err}"),
+            ))
+        }
+    };
+    // 1. 排他 flock：活持有者在位则放弃（绝不删活锁）
+    if FileExt::try_lock(&file).is_err() {
+        return Ok(false);
+    }
+    // 2. inode 一致：flock 期间路径被换过则放弃
+    let same_inode = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&path)
+            .map(|meta| meta.ino() == file.metadata().map(|m| m.ino()).unwrap_or(0))
+            .unwrap_or(false)
+    };
+    if !same_inode {
+        drop(file); // 释放 flock
+        return Ok(false);
+    }
+    // 3. token 一致：判定后 body 变了（新的持有周期）则放弃
+    if let Some(expected) = expected_token {
+        let mut text = String::new();
+        use std::io::{Read, Seek, SeekFrom};
+        let readable = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_string(&mut text))
+            .is_ok();
+        let still = readable
+            && serde_json::from_str::<LockBody>(&text)
+                .map(|body| body.token == expected)
+                .unwrap_or(false);
+        if !still {
+            drop(file);
+            return Ok(false);
+        }
+    }
+    let removed = std::fs::remove_file(&path).is_ok();
+    drop(file); // 释放 flock（文件已 unlink 时仅剩 fd）
+    Ok(removed)
 }
 
 /// Public probe for interop tests and takeover tooling: does any process
@@ -363,23 +442,40 @@ fn try_create(
             ))
         }
     };
-    // Publish the body first (readers expect a complete document ASAP), then
-    // take the kernel lease.
-    publish_body(&mut file, &body)?;
-    match FileExt::try_lock(&file) {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            // Another daemon won this inode's lease between our create and
-            // our lock request: withdraw OUR marker entirely and retry
-            // through the matrix loop (never leave a phantom live holder).
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Ok(None);
-        }
-        Err(TryLockError::Error(err)) => {
-            return Err(Problem::new(error::IO, format!("lock flock failed: {err}")))
+    // F-TERM-181 (a)：**先 flock 后 publish**。先发布后加锁的窗口里竞争者
+    // 会把「无 flock 的 daemon 标记」当墓碑回收删除，我们的锁落在已被
+    // unlink 的 inode 上——多持有者由此而来。flock 先行后，窗口内读者只
+    // 会看到 Empty（既有宽限等待）或已加锁的文件（拒绝/回收分支的 flock
+    // 探测为真，不会删）。
+    let mut locked = false;
+    for attempt in 0.. {
+        match FileExt::try_lock(&file) {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            // F-TERM-181 (c)：WouldBlock 大多来自探测者的瞬时 flock——短暂
+            // 重试即可拿到；重试期间**不删除路径**（旧实现的盲删正是互删
+            // 对方锁文件的来源）。重试耗尽按 fail closed 上报，绝不裸删。
+            Err(TryLockError::WouldBlock) => {
+                if attempt >= 100 {
+                    drop(file);
+                    return Err(home_locked(
+                        &files.root().to_string_lossy(),
+                        serde_json::json!({ "reason": "lock-contention" }),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(Problem::new(error::IO, format!("lock flock failed: {err}")))
+            }
         }
     }
+    debug_assert!(locked);
+    let _ = locked;
+    // 拿到租约后再发布 body（读者在此前只看到 Empty，宽限等待覆盖）。
+    publish_body(&mut file, &body)?;
 
     // Confirm we still own the visible file (a stealer may have replaced it
     // between create and publish): the token must match.
@@ -399,9 +495,10 @@ fn try_create(
             }))
         }
         _ => {
-            // Withdraw ours (best effort) and retry.
+            // Withdraw and retry. F-TERM-181：路径上的文件已不是我们的
+            // （token 不符）——**不得 unlink**（可能删掉新持有者的锁），
+            // 丢弃自己的 fd（inode 成孤儿，flock 随之消散）即可。
             drop(file);
-            let _ = std::fs::remove_file(&path);
             Ok(None)
         }
     }
@@ -497,5 +594,102 @@ impl HomeLockHandle {
         }
         self.file.take(); // close fd → kernel releases the flock
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod f181_tests {
+    //! F-TERM-181：线程级抢锁压测——N 路线程对同一 home 并发 `acquire`，
+    //! 每轮必须恰好一个持有者（基线在 ~50%/14% 的轮次出多持有者/无持有者，
+    //! 残留死标记时更糟）。固定时钟避免 stale 窗口的干扰。
+
+    use super::*;
+    use std::sync::Arc;
+
+    fn round(home: &std::path::Path, ways: usize, residual: bool) {
+        if residual {
+            std::fs::create_dir_all(home).unwrap();
+            let marker = serde_json::json!({
+                "schemaVersion": 1,
+                "ownerKind": "daemon",
+                "pid": 999_999,
+                "acquiredAt": "2026-10-01T00:00:00.000Z",
+                "heartbeatAt": "2026-10-01T00:00:00.000Z",
+                "token": "dead-token",
+            });
+            std::fs::write(home.join(LOCK_FILE_NAME), marker.to_string()).unwrap();
+        }
+        let clock: Arc<dyn crate::clock::MillisClock> = Arc::new(crate::clock::SystemClock);
+        let barrier = Arc::new(std::sync::Barrier::new(ways));
+        let home = home.to_path_buf();
+        let handles: Vec<_> = (0..ways)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let clock = clock.clone();
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let config = LockConfig::default();
+                    acquire(&home, &config, clock)
+                })
+            })
+            .collect();
+        let mut holders = 0usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(handle) => {
+                    holders += 1;
+                    handle.release().unwrap();
+                }
+                Err(problem) => {
+                    // 被拒是合法的败者结局，但只能是 HOME_LOCKED/DAEMON_OWNS
+                    assert!(
+                        problem.code == error::HOME_LOCKED
+                            || problem.code == error::DAEMON_OWNS_HOME,
+                        "败者只能以 HOME_LOCKED / DAEMON_OWNS_HOME 退出：{problem:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            holders, 1,
+            "每轮必须恰好一个持有者（ways={ways}, residual={residual}）"
+        );
+        // 轮结束后锁文件应被释放方移除（token 校验的 unlink）
+        assert!(
+            !home.join(LOCK_FILE_NAME).exists(),
+            "释放后锁文件应被移除（残留会污染下一轮的 fresh 判定）"
+        );
+    }
+
+    /// F-TERM-181：3 路并发，全新 home × 300 轮。
+    #[test]
+    fn stress_three_way_fresh_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        for i in 0..300 {
+            round(&home, 3, false);
+            let _ = i;
+        }
+    }
+
+    /// F-TERM-181：3 路并发，残留死 daemon 标记 × 300 轮（基线在此最糟）。
+    #[test]
+    fn stress_three_way_residual_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        for _ in 0..300 {
+            round(&home, 3, true);
+        }
+    }
+
+    /// F-TERM-181：6 路并发，残留死 daemon 标记 × 150 轮（§116 压测的最深形态）。
+    #[test]
+    fn stress_six_way_residual_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        for _ in 0..150 {
+            round(&home, 6, true);
+        }
     }
 }

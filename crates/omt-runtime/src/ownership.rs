@@ -25,6 +25,9 @@ struct MarkerProbe {
     owner_kind: String,
     #[serde(default)]
     pid: Option<i64>,
+    /// F-TERM-181：带校验回收要按判定时的 token 复核
+    #[serde(default)]
+    token: Option<String>,
 }
 
 /// Read `<home>/home.lock`, tolerating absence/corruption (the storage
@@ -72,13 +75,24 @@ pub fn recover_own_dead_daemon_marker(home: &std::path::Path) -> Result<()> {
             if alive && flocked {
                 return Err(daemon_owns_problem(home, marker.pid));
             }
-            let path = home.join(omt_storage::home_lock::LOCK_FILE_NAME);
-            let _ = std::fs::remove_file(&path);
+            // F-TERM-181：带校验的回收——flock + inode + token 三重校验后才
+            // unlink（裸删在并发启动时会删掉别人刚建好且已加锁的文件）。
+            // 回收失败（活持有者抢占/文件已换）按新状态重判：有活 flock 则
+            // 拒绝，否则放行（后续 acquire 自会按矩阵处理现状）。
+            let removed = omt_storage::home_lock::validated_unlink_public(
+                home,
+                marker.token.as_deref(),
+            )?;
+            if !removed
+                && omt_storage::home_lock::inode_is_flocked_public(home).unwrap_or(true)
+            {
+                return Err(daemon_owns_problem(home, marker.pid));
+            }
             crate::logging::log(
                 "info",
                 "OWNERSHIP_RECOVERY",
                 &format!(
-                    "removed dead-daemon owner marker (pid {:?}) from {}",
+                    "removed dead-daemon owner marker (pid {:?}, removed={removed}) from {}",
                     marker.pid,
                     home.display()
                 ),
