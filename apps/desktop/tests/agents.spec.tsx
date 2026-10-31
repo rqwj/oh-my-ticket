@@ -1569,6 +1569,49 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     }
   })
 
+  it('F-TERM-171：失败落在两次 tick 之间——退避期内不丢待重试，到期后仍重拉', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      let detail: RunDetail = runDetail([{ state: 'pending' }])
+      let fail = false
+      const fetchRun = vi.fn(async () => {
+        if (fail) throw new Error('connection closed')
+        return detail as never
+      })
+      const base = await basePanelProps()
+      const running = makeAgent('a-w3', 'exec-w3', {
+        status: 'running',
+        execs: [makeExec('exec-w3', 'RUN-3')],
+      })
+      const exited = makeAgent('a-w3', 'exec-w3', {
+        status: 'exited',
+        attachment: 'none',
+        execs: [makeExec('exec-w3', 'RUN-3')],
+      })
+      const { rerender } = render(<AgentsPanel {...base} fetchRun={fetchRun} agents={[running]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledTimes(1)
+      // 真实形态：失败不在定时器相位 0。下一个 tick 必落在 5s 退避期内，
+      // 这一轮什么都不拉，但待重试不能丢——否则定时器停转、行上一直是旧统计
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      fail = true
+      detail = runDetail([{ state: 'done', executorActor: 'mcp:9/exec:exec-w3' }])
+      rerender(<AgentsPanel {...base} fetchRun={fetchRun} agents={[exited]} />)
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledTimes(2)
+      fail = false
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(fetchRun, '退避期内不发请求').toHaveBeenCalledTimes(2)
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      await act(async () => { for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0) })
+      expect(fetchRun).toHaveBeenCalledTimes(3)
+      expect(screen.getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-151：跨工作区 run 的信任门裁决发往 item 所属的 home', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-m4', 'exec-m4')

@@ -649,7 +649,12 @@ export function AgentsPanel({
     }
     for (const [key, sig] of sigs) {
       if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
-      if (throttled(key)) continue // F-TERM-165：退避中——不写 sig、不发请求
+      if (throttled(key)) {
+        // F-TERM-165：退避中——不写 sig、不发请求。F-TERM-171：scanOnce 开头
+        // 清零了待重试，这里要保住，否则定时器停转、到期后没有下一轮
+        retryPendingRef.current = true
+        continue
+      }
       const { homeId: homeOfRun, runId } = splitStatKey(key)
       statSigsRef.current[key] = sig
       void pull(homeOfRun, runId)
