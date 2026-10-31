@@ -208,6 +208,10 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-158 | P3 | correctness | 桌面/U5 | `apps/desktop/src/AgentsPanel.tsx`（`pull` 与 `statSigsRef`） | §102：签名在 `pull` 发出前写入。已有缓存的 run 在 worker 退出那一刻 `run/get` 失败时，新签名已记下，之后不再重试，行上停留在旧统计（如「未认领任何项」），直到签名再变。代码阅读得出，未复现。修法：`catch` 里删掉该键的签名 | fixed | `ae6bc8c`：`pull` 的 `catch` 删掉该键的签名——失败不落定，下一轮 effect 重拉（顺带让 F-TERM-157 的收口拉在失败后也能重试）。用例：worker 退出瞬间 run/get 失败 → 恢复后重试并更新统计（旧代码上失败核实） |
 | F-TERM-159 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`fetchRun`）；`crates/omt-runtime/src/dispatch.rs`（home scope）；`apps/desktop/src-tauri/src/state.rs`（`call`） | §102：待复测确认。桌面端凭据的 home 范围在 enroll 时确定，`call` 不处理 `requiresRehandshake`。目标工作区由 master 走 KTD13 声明、桌面端本轮没打开过时，`run/get` 预计返回 `FORBIDDEN home-not-scoped`，行上统计和标题空白（不串号），且每次 agents 刷新都重试失败。F-TERM-151 的测试 mock 了 `fetchRun`，没有覆盖这条路径。修法方向：遇到 `requiresRehandshake` 时重握手一次 | fixed | `c295df9`：`DaemonSession::call` 新增手臂——FORBIDDEN/NOT_FOUND 带 `requiresRehandshake:true`（判据与 CLI 的 `home_scope_rehandshake_hint` 同源，`daemon.rs` 持有并单测）时丢弃缓存会话、重握手、重试一次；鉴权拒绝发生在执行前，重放安全；不带提示的拒绝原样上抛、不重握手。接线级测试用假 daemon（首条业务调用回带提示的 FORBIDDEN → 重握手后重试成功；不带提示 → 上抛且只握手一次），禁用手臂后失败核实 |
 | F-TERM-160 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（rail 同步 effect） | §102：`rail_sync` 失败被静默吞掉，下次列表变化才重写。桌面端开着时，master 仍被拒并提示「请先打开桌面端」，用户看不到原因。另外两次快速变更的 `rail_sync` 在线程池里可能乱序，旧列表可能覆盖新列表。代码阅读得出，未复现。修法：失败时提示并重试，写入按顺序串行 | fixed | `091884c`：rail_sync 写入经 promise 链串行（末次写入即最新列表）；失败不再静默——全局错误横幅说明后果与去向，5s 定时经同一链重试上次失败的 paths 直到收敛；成功路径只在提示确实在屏时才 setState（无条件空 setState 会驱动渲染循环，调试中实测并修复）。两个新用例（挂起的首次写不并发、失败序列提示+重试+收敛清提示，fake timers）。§102 测试缺口另由 `1865a53` 补齐（F-113 的无新 run/agent 断言、已开他区用例、F-146 用户停止 e2e） |
+| F-TERM-161 | P2 | correctness | 桌面/U14 / U5 | `apps/desktop/src/AgentsPanel.tsx`（统计 effect 的依赖）；`apps/desktop/src/store.ts`（`refreshAgents` 的静默跳过） | §104：F-TERM-157/158 的修复依赖「每轮 effect 重拉」，但 effect 只随 `agents` / `crossHomeChildren` 引用变化重跑；5s 静默轮询在数据不变时跳过 setState（§49 有意为之），引用不变，effect 不重跑。所以外部执行者的待确认项在首拉后出现时仍不弹窗，弹窗不收口，worker 退出时失败的 `run/get` 也不重试，都要等 agent 列表变化或窗口重新聚焦。三个新用例靠每次传新数组才通过，改成稳定引用后全部失败 | fixed | `d87acc7`：拉取决策（scanOnce，经 ref 读最新输入）与触发解耦——effect 只在引用变化时跑，新增 5s **条件定时器**：仅在有「无 agent 的 running run（每轮 run/list 重建）/待重试的失败拉取/缓存里的待确认项」时工作，全部收敛后停转。三个用例改为**稳定引用**（只有定时器能带来下一轮，旧代码上失败核实），另加「无事不扫 run/list」用例 |
+| F-TERM-162 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（rail 同步提示） | §104：`rail_sync` 失败提示多数情况下用户看不到。(1) `railSyncAliveRef` 只在 cleanup 置 false、mount 不置 true，StrictMode 下永远是 false，`tauri:dev` 不显示提示，线上构建不受影响；(2) 提示写在普通 `error`，启动时失败、移除当前工作区时失败都被随后的成功路径 `error: null` 抹掉；(3) 抹掉后 `railSyncNoticeShownRef` 仍是 true，重试继续失败也不再显示。§57 已写明 `error` 不适合放这类提示。探针全部复现 | fixed | `714f2d2`：提示移到独立粘性字段 `railNotice`（照 timeoutNotice 模式：成功刷新不清、收敛或手动关闭才清、再失败能回屏——App 顶部新增可关闭横幅）；存活 effect 改为 mount 置 true / cleanup 置 false（StrictMode 的 remount 后不再恒 false）。§104 三个探针各有用例（StrictMode 显示、refreshHomes 不清、收敛后再失败回屏，旧代码上失败核实） |
+| F-TERM-163 | P3 | correctness | 桌面/U12 / R29 | `apps/desktop/src/store.ts`（`railSyncEnqueue`、5s 重试定时器） | §104：`091884c` 引入。上次失败的列表 X 在 `railSyncFailedRef` 里，新列表 B 在途时定时器读到 X 并排到 B 之后；B 成功清掉标记，X 随后写入成功，旧列表成为最终内容且不再重试。工作区已移除却回到 `rail.json`，F-TERM-113 的闸门放行。需要先有一次 `rail_sync` 失败；`rail::save` 的锁等待最长 10s，大于 5s 定时周期，锁竞争时窗口不小。探针复现 | fixed | `b364fdc`：`railSyncFailedRef` 改纯布尔标志，链上每一步与重试都写 `railSyncLatestRef`（enqueue 入口同步更新）——排队的旧轮次写的内容也是最新列表，旧列表不可能成为最终内容。§104 探针复现用例（失败→移除写入挂起→5s 重试排队→放行）：重试携带移除后的列表，回退「重试用捕获 paths」后失败核实 |
+| F-TERM-164 | P3 | efficiency | 桌面/U12 / R29 | `apps/desktop/src-tauri/src/state.rs`（`call` 的重握手分支） | §104：未打开的 home 回 NOT_FOUND 也带 `requiresRehandshake`，重握手无法让它打开，因此这类 `run/get` 每次都多一次重新 enroll 再失败（如 daemon 重启后，跨工作区子 agent 的 home 未打开）。每次在 Registry 多留一条凭据，12 小时才过期，且 `revoke_expired` 没有调用方。功能不受影响，数量不大。代码阅读得出，未复现 | fixed | `0d5c39f`：`DaemonSession` 记录同 home 的「重握手后仍被拒」冷却（60s，测试可注入短值）——冷却期内带提示的拒绝直接上抛，不再每次调用多一次 enroll（Registry 不再堆 12h 凭据）。假 daemon 用例覆盖全周期（首次重握手×1、冷却期内不再握手、过期后恢复），禁用冷却后失败核实。§104 的两个测试缺口另由 `0ccece7` 补齐 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3381,3 +3385,47 @@ F-TERM-156 由临时用例复现，用例在临时工作树里运行，已删除
 **每项先写失败用例并核实**：156（单测，§102 的临时用例复现）、157/158（vitest，旧代码上失败）、159（假 daemon 接线级测试，禁用手臂后失败）、160（vitest；调试中还发现并修复了「成功路径无条件空 setState 驱动渲染循环」的自身缺陷——组合运行 vitest 挂死即其表现）。
 
 **没做的**：F-TERM-159 的真实场景（master 经 KTD13 声明、桌面本轮未打开该工作区）仍待 GUI 复测确认——修复按代码阅读的预判实现并做了接线级验证；F-TERM-160 的乱序保护在 JS 侧串行（invoke 顺序排队），Rust 侧 rail::save 仍有文件锁兜底。
+
+### §104. §103 修复的 review（2026-10-31，代码 `688ecc6`）
+
+范围 `272bbfb..688ecc6`。结论：F-TERM-156、159 通过；F-TERM-157、158、160 的修复没有达到台账写的效果，台账的 fixed 以本节和 F-TERM-161–163 为准。
+
+全量检查：`cargo test --workspace` 659 通过 0 失败；clippy、fmt 通过；桌面 vitest 403/403；`pnpm build` 通过。
+
+| 编号 | 结论 |
+|---|---|
+| F-TERM-156 | 通过。`last_exec_id` 在 register 和 append 时都写入，只看当前 exec 的判定成立 |
+| F-TERM-157 | 未达成，见 F-TERM-161。分支逻辑本身正确，但真实应用里那一轮 effect 不会发生 |
+| F-TERM-158 | 部分达成。失败时删签名是对的，重试要等 agent 列表变化或窗口聚焦，不是下一个 5s，见 F-TERM-161 |
+| F-TERM-159 | 通过代码审查。拒绝都发生在执行前，重放安全；enroll 不传 homes，新凭据覆盖全部已开 home。真实场景待 GUI 复测。遗留 F-TERM-164 |
+| F-TERM-160 | 串行写入成立；失败提示和定时重试有问题，见 F-TERM-162、163 |
+| 测试缺口（`1865a53`） | F-146 用户停止 e2e 成立，`exec start --node` 会建 run，用例不是空转。F-113 已开他区用例成立；「无新 run」仍未断言，只断言了 home A 无 pi 子 agent |
+
+复现方式（临时工作树，已删除）：
+
+| 编号 | 探针 | 结果 |
+|---|---|---|
+| F-TERM-161 | store 层 fake timers 跑 20s | `agents_list` 调了 4 次，`state.agents` 引用不变 |
+| F-TERM-161 | 把 F-157/158 三个用例改成稳定引用 | 三个全部失败 |
+| F-TERM-162 | 移除时失败，普通 vs StrictMode | 普通有提示；StrictMode 无提示 |
+| F-TERM-162 | 启动时失败；移除当前工作区时失败 | 都无提示 |
+| F-TERM-162 | 提示出现后调 `refreshHomes`，再重试 3 次都失败 | 提示消失且不再出现 |
+| F-TERM-163 | 失败后新列表在途，定时器到期，再放行新列表 | 写入顺序为 `[ws1]`、`[ws1, ws2]`，ws2 已移除却留在 rail |
+
+其他测试缺口：F-TERM-156 的第二种形态（agent 正跑别的 run，旧 exec 属于本 run）没有用例；§103 说 rail::save 的文件锁能兜底乱序，这个说法不成立，锁只防并发写，不保证顺序。
+
+F-TERM-161 定 P2：弹窗不出现时，外部执行者的待确认项没有其他提示。F-TERM-162–164 是 P3。GUI 复测尚未进行。
+
+### §105. §104 四项的修复（2026-10-31）
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-161 | `d87acc7` | run 统计重扫由 5s 条件定时器驱动（决策与触发解耦；稳定引用用例锁定） |
+| F-TERM-162 | `714f2d2` | rail 同步提示改粘性 `railNotice` 字段 + StrictMode 存活修复 + 可关闭横幅 |
+| F-TERM-163 | `b364fdc` | 链上每一步与重试都写最新列表——旧列表不可能成为 rail.json 最终内容 |
+| F-TERM-164 | `0d5c39f` | 同 home「重握手后仍拒」进入 60s 冷却，不再每次调用堆 enroll |
+| （测试缺口） | `0ccece7` | F-113 e2e 补「无新 run」断言（run/list 为空）；F-TERM-156 第二形态单测（他 agent 正跑别的 run、旧 exec 属于本 run） |
+
+**每项先写失败用例并核实**：161（三个用例改稳定引用后旧代码全失败）、162（§104 三探针用例旧代码失败）、163（回退「重试用捕获 paths」后失败）、164（禁用冷却后失败）。
+
+**没做的**：F-TERM-164 的冷却时长 60s 是拍板值（无复现数据支撑更长/更短）；`revoke_expired` 仍无调用方（daemon 侧既有状态，不在本轮范围）。
