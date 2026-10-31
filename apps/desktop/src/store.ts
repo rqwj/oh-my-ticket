@@ -101,6 +101,9 @@ const RAW_FLUSH_MS = 50 // raw 行合并刷新窗口（避免每行一渲染）
 const EXIT_REPULL_MS = 400 // exit 后 agents_list 防抖重拉（等 Rust 侧落盘收敛）
 // A8 / Q-10：窗口可见时的 agents_list 静默轮询周期（外部 CLI / MCP 发起的
 // 执行由此在桌面端无需切换焦点即可见）
+/** F-TERM-173：停止中标记的上限——TERM(3s 宽限)→KILL→shim 收尾→状态回流
+ * 正常在 ~10s 内；超过 30s 视为回流失联，兜底清除防永久「停止中」。 */
+const STOPPING_MARK_TTL_MS = 30_000
 const AGENTS_POLL_MS = 5_000
 // §51 attach-retry：exec_attach 瞬时失败后的有界重试——§49 让 silent 轮询
 // 结果结构未变时跳过 setState（agents 引用稳定），失败后 AgentsPanel 键在
@@ -1321,21 +1324,54 @@ export function useTreeStore() {
     setState(s => ({ ...s, leaseNotices: s.leaseNotices.filter(n => n.agentId !== agentId) }))
   }, [])
 
+  // F-TERM-173：停止中标记的发出时刻（上限兜底用）
+  const stoppingSinceRef = useRef<Record<string, number>>({})
+  /**
+   * F-TERM-140/173：exec_stop 的行内反馈。`stop_exec` 发出 SIGTERM 后**立即
+   * 返回**（不等 3s 宽限与 KILL）——标记在返回时清除会让「停止中…」只闪
+   * 一下，等待期仍然没有反馈。标记保留到该 agent 离开 running/starting
+   * （agents 刷新带来状态回流时由 pruneStopping 清除）；exec_stop 失败
+   * 立即清除；超过 TTL（shim 失联、状态永不回流）由兜底清扫清除。
+   */
   const stopAgent = useCallback(async (execId: string) => {
-    // F-TERM-140：execStop 在途标记——TERM → 3s 宽限 → KILL 的真实窗口里
-    // 行内要立即有反馈（状态回流要等 shim 收尾），失败也如实清掉
     setState(s => ({ ...s, stoppingExecs: [...s.stoppingExecs, execId] }))
+    stoppingSinceRef.current[execId] = Date.now()
     try {
       await execStop(execId)
+      // 成功：保留标记——TERM → 宽限 → KILL → shim 收尾 → 状态回流期间
+      // 行内持续显示「停止中…」
     } catch (error) {
       applyError(error)
-    } finally {
-      setState(s =>
-        s.stoppingExecs.includes(execId)
-          ? { ...s, stoppingExecs: s.stoppingExecs.filter(id => id !== execId) }
-          : s)
+      setState(s => ({ ...s, stoppingExecs: s.stoppingExecs.filter(id => id !== execId) }))
+      delete stoppingSinceRef.current[execId]
     }
   }, [applyError])
+
+  /** F-TERM-173：清扫停止中标记——agent 已离开 running/starting、exec 记录
+   * 消失、或超过 STOPPING_MARK_TTL_MS（兜底，防永久「停止中」）。 */
+  const pruneStopping = useCallback((agents: AgentRecord[]) => {
+    setState(s => {
+      if (s.stoppingExecs.length === 0) return s
+      const still = s.stoppingExecs.filter(execId => {
+        if (Date.now() - (stoppingSinceRef.current[execId] ?? 0) > STOPPING_MARK_TTL_MS) {
+          return false
+        }
+        const owner = agents.find(a => a.execs.some(e => e.execId === execId))
+        return owner?.status === 'running' || owner?.status === 'starting'
+      })
+      if (still.length === s.stoppingExecs.length) return s
+      for (const id of s.stoppingExecs) {
+        if (!still.includes(id)) delete stoppingSinceRef.current[id]
+      }
+      return { ...s, stoppingExecs: still }
+    })
+  }, [])
+  // 状态回流驱动的主清除路径；TTL 兜底（agent 永不回流时也要清）
+  useEffect(() => { pruneStopping(state.agents) }, [state.agents, pruneStopping])
+  useEffect(() => {
+    const timer = setInterval(() => pruneStopping(agentsRef.current), 5000)
+    return () => clearInterval(timer)
+  }, [pruneStopping])
 
   /** P-10 / review F14 / R2-7 / F-EXEC-12 / §43 P3：停止当前 home 的全部运行中
    * exec。返回 `{ signaled, failed }`（部分失败如实上抛供面板提示「N 个停止

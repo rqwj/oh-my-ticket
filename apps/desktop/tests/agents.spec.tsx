@@ -1120,30 +1120,90 @@ describe('U5 AgentsPanel 列表', () => {
     expect(screen.queryByRole('button', { name: '终止' })).toBeNull()
   })
 
-  it('F-TERM-140：stopAgent 在途期间 state.stoppingExecs 标记该 exec，返回后清除', async () => {
-    // execStop 挂起：TERM → 3s 宽限 → KILL 的真实窗口里标记必须在场
-    let release!: () => void
+  it('F-TERM-173：exec_stop 立即返回后「停止中」保留，agent 离开 running 才清除', async () => {
+    // 生产形态：exec_stop 发出 SIGTERM 后立即返回（不等 3s 宽限与 KILL），
+    // agent 停留 running 直到状态回流——F-TERM-140 的修复在返回即清，
+    // 「停止中…」只闪一下
     invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === 'exec_stop') return new Promise<void>(resolve => { release = resolve })
+      if (cmd === 'exec_stop') return Promise.resolve({}) // 立即返回
+      if (cmd === 'agents_list') {
+        return Promise.resolve({
+          agents: [makeAgent('a-173', 'exec-173', { status: 'running' })],
+          agentSeq: 1,
+          parseFailed: false,
+        })
+      }
       return Promise.resolve({})
     })
     const { result } = await setupStore()
+    await act(async () => {
+      await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+    })
     let stopping!: Promise<void>
-    act(() => { stopping = result.current.stopAgent('exec-slow') })
-    await waitFor(() => expect(result.current.state.stoppingExecs).toEqual(['exec-slow']))
-    release()
+    act(() => { stopping = result.current.stopAgent('exec-173') })
     await act(async () => { await stopping })
-    expect(result.current.state.stoppingExecs).toEqual([])
-    // 失败路径：标记也如实清除（不留永久「停止中」）
+    // 立即返回 + agent 仍 running：标记必须保留（旧代码这里已清空）
+    expect(result.current.state.stoppingExecs).toEqual(['exec-173'])
+    // 状态回流（agents 刷新见 killed）→ 清除
     invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === 'exec_stop') return Promise.reject(new Error('CONFLICT: boom'))
+      if (cmd === 'agents_list') {
+        return Promise.resolve({
+          agents: [makeAgent('a-173', 'exec-173', { status: 'killed', attachment: 'none' })],
+          agentSeq: 2,
+          parseFailed: false,
+        })
+      }
       return Promise.resolve({})
     })
-    let failed!: Promise<void>
-    act(() => { failed = result.current.stopAgent('exec-slow') })
-    await waitFor(() => expect(result.current.state.stoppingExecs).toEqual(['exec-slow']))
-    await act(async () => { await failed })
+    await act(async () => { await result.current.refreshAgents() })
     expect(result.current.state.stoppingExecs).toEqual([])
+  })
+
+  it('F-TERM-173：exec_stop 失败立即清除；agent 永不停时上限兜底清除', async () => {
+    vi.useFakeTimers()
+    try {
+      // 失败路径：不留「停止中」
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'exec_stop') return Promise.reject(new Error('CONFLICT: boom'))
+        if (cmd === 'agents_list') {
+          return Promise.resolve({
+            agents: [makeAgent('a-173b', 'exec-173b', { status: 'running' })],
+            agentSeq: 1,
+            parseFailed: false,
+          })
+        }
+        return Promise.resolve({})
+      })
+      const { result } = await setupStore()
+      await act(async () => {
+        await result.current.selectHome({ homeId: 'h1', kind: 'workspace', path: '/tmp/ws/.omt' })
+      })
+      let failed!: Promise<void>
+      act(() => { failed = result.current.stopAgent('exec-173b') })
+      await act(async () => { await failed })
+      expect(result.current.state.stoppingExecs).toEqual([], '失败立即清除')
+      // 上限：exec_stop 成功但 agent 永远 running（shim 失联等）——超时后
+      // 兜底清除，行内不卡在「停止中」
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'exec_stop') return Promise.resolve({})
+        if (cmd === 'agents_list') {
+          return Promise.resolve({
+            agents: [makeAgent('a-173c', 'exec-173c', { status: 'running' })],
+            agentSeq: 1,
+            parseFailed: false,
+          })
+        }
+        return Promise.resolve({})
+      })
+      let stopping!: Promise<void>
+      act(() => { stopping = result.current.stopAgent('exec-173c') })
+      await act(async () => { await stopping })
+      expect(result.current.state.stoppingExecs).toEqual(['exec-173c'])
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000) })
+      expect(result.current.state.stoppingExecs, '上限兜底清除').toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('确认态 3s 无操作还原', async () => {
