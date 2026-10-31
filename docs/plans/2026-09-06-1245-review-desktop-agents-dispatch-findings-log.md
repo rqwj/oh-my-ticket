@@ -228,7 +228,11 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-178 | P3 | correctness | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §114：F-TERM-177 的精确清单不全，清单是我在 §110 给的。真实 Claude Code 会话里还有四个会话类变量未被剔除：`CLAUDE_CODE_MESSAGING_TOKEN`（凭据）、`CLAUDE_CODE_SESSION_ATTENDED`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_EXECPATH`。U14 之后更重要：主 agent 的 claude 自己就带这些变量，派发 claude 子 agent 时必然经 `omt mcp` 传下去，不再限于从终端启动桌面端的情形。证据：只列变量名核对当前会话环境，未实测子 harness 的行为 | fixed | `5806d20`：清单补入 `CLAUDE_CODE_MESSAGING_TOKEN`（凭据）/ `CLAUDE_CODE_SESSION_ATTENDED` / `CLAUDE_CODE_ENTRYPOINT` / `CLAUDE_CODE_EXECPATH`。谓词单测与 exec_pty e2e 都增设这四个（设值 + 断言剔除），配置类照旧下传（两项在旧清单下失败） |
 | F-TERM-179 | P3 | correctness | 桌面/U10 | `apps/desktop/src/store.ts`（`pruneStopping`） | §114：F-TERM-173 的清扫只在 `state.agents` 里找 owner。跨工作区子 agent 不在其中（在 `crossHomeChildren`），找不到 owner 就当作已结束，下一次 5s 清扫就清掉标记，而它可能还在停止。切换工作区后同理。探针：`state.agents` 里没有该 exec，5.3s 后 `stoppingExecs` 为 `[]` | fixed | `7c25315`：pruneStopping 的 owner 查找覆盖 `state.agents` **和** `state.crossHomeChildren`（updater 内读最新 state）；owner 谁都不认识时不再当已结束——保留到 TTL 兜底（切走工作区形态）。用例：跨工作区 running 子 agent 停止标记跨两轮清扫保留、投影报 exited 后清除；无 owner 10s 后仍在、31s+ 后 TTL 清（旧代码 5.3s 即清，失败） |
 | F-TERM-180 | P3 | ux | 桌面/U13 / R22 | `apps/desktop/src/AgentsPanel.tsx`（`exec-switch`） | §114：F-TERM-155 的切换条对终端型 agent 是失效按钮。恢复过的主 agent 有多个交互 exec，切换条会显示，但最新 exec 是交互式且未结束接管时面板固定渲染 `TerminalPane`，不看 `viewedExec`。探针：两个交互 exec，点旧 exec 后高亮切过去，面板不变 | fixed | `d8f1185`：切换条只在面板走 transcript 分支时渲染（`!(selectedExec 为 interactive 且未结束接管)`）——终端分支下面板固定 TerminalPane、切换条是失效按钮。用例：两交互 exec 的运行中 master 无切换条（旧代码显示），takeover 结束的 agent 照常有 |
-| F-TERM-181 | P1 | correctness | 执行面/daemon 启动 | `crates/omt-storage/src/home_lock.rs`（`try_create`、`acquire` 的回收分支）；`crates/omt-runtime/src/ownership.rs`（`recover_own_dead_daemon_marker`）；`server.rs`（home 在 bootstrap 选举之前打开） | §115 发现，§116 复核后由 P2 升为 P1。home 锁的目的是一个 home 只有一个写者，并发启动时这一点不成立。daemon 在选举之前就打开 home，所有并发启动的 daemon 都走 `acquire`；不带 `--home` 时打开全局 home，所以各入口都受影响。三处缺口：(1) `try_create` 先发布 body 后加 flock，竞争者在窗口内判定它是墓碑；(2) 探测与 `remove_file` 不是原子的，可能删掉别人刚建好且已加锁的文件；(3) `recover_own_dead_daemon_marker` 也是探测后直接删。结果不止 §115 写的「全员失败」，更常见的是多个持有者：胜出的 daemon 活着，锁却落在已被删除的 inode 上，或路径上的文件无人持锁。证据见 §116：真 daemon 三方启动 40 轮，9 轮锁未被持有且第二个 runtime dir 的 daemon 占了同一 home，1 轮没有 daemon；残留死 daemon 标记时（重启后的形态）28/40 轮如此。§100 曾观察到 6 个 daemon 同时拉起。未实测选举前的重叠窗口里 journal 恢复或迁移是否会真的互相破坏 | open | 修法已在临时工作树验证，未进仓库：(a) `try_create` 先 flock 后 publish；(b) 新增带校验的回收：持有 flock、确认路径仍指向该 inode、body token 与判定时一致才 unlink，`acquire` 的 daemon 回收分支和 `ownership.rs` 都走它；(c) 创建方 `try_lock` 遇 WouldBlock 时短暂重试，不再盲删路径。只做 (a) 不够：残留标记时线程压测 2000 轮仍有 20 轮多持有者。陈旧标记分支（`acquire` 的 steal 与 corrupt 路径）的 `remove_file` 同样要改用 (b)，这两处未在压测里覆盖。需要真进程回归：断言胜出后 `home.lock` 被持有，第二个 runtime dir 的 daemon 被拒 |
+| F-TERM-181 | P1 | correctness | 执行面/daemon 启动 | `crates/omt-storage/src/home_lock.rs`（`try_create`、`acquire` 的回收分支）；`crates/omt-runtime/src/ownership.rs`（`recover_own_dead_daemon_marker`）；`server.rs`（home 在 bootstrap 选举之前打开） | §115 发现，§116 复核后由 P2 升为 P1。home 锁的目的是一个 home 只有一个写者，并发启动时这一点不成立。daemon 在选举之前就打开 home，所有并发启动的 daemon 都走 `acquire`；不带 `--home` 时打开全局 home，所以各入口都受影响。三处缺口：(1) `try_create` 先发布 body 后加 flock，竞争者在窗口内判定它是墓碑；(2) 探测与 `remove_file` 不是原子的，可能删掉别人刚建好且已加锁的文件；(3) `recover_own_dead_daemon_marker` 也是探测后直接删。结果不止 §115 写的「全员失败」，更常见的是多个持有者：胜出的 daemon 活着，锁却落在已被删除的 inode 上，或路径上的文件无人持锁。证据见 §116：真 daemon 三方启动 40 轮，9 轮锁未被持有且第二个 runtime dir 的 daemon 占了同一 home，1 轮没有 daemon；残留死 daemon 标记时（重启后的形态）28/40 轮如此。§100 曾观察到 6 个 daemon 同时拉起。未实测选举前的重叠窗口里 journal 恢复或迁移是否会真的互相破坏 | fixed | `3fd39aa`：三道闸——(a) `try_create` 先 flock 后 publish（发布窗口不再出现「无 flock 的 daemon 标记」）；(b) 新增 `validated_unlink`（flock + inode + token 三重校验后才 unlink），`acquire` 的墓碑/steal/corrupt 三分支与 `ownership.rs` 的死标记恢复全部改走它；(c) 创建方 WouldBlock 短重试（200ms）后 fail closed，不再盲删路径。回归（均在基线上先确认失败）：真 daemon 三方竞争 ×8 轮全新 home + ×4 轮残留死标记——断言唯一存活者、胜出后 home.lock 被 flock、另一 runtime dir 的 daemon 以 HOME_LOCKED/DAEMON_OWNS_HOME 被拒且锁仍被持有；线程压测 3 路×300 全新 + ×300 残留 + 6 路×150 残留——每轮恰好一个持有者、释放后锁文件干净。election_race ×5、storage/ownership 全量、workspace 全量（含 typecheck/build:daemon/根 pnpm test）通过 |
+| F-TERM-182 | P3 | ux | 桌面/U5 | `apps/desktop/src/styles.css`（`.t-header`、`.chip`） | §117 验收发现。详情面板较窄时，`t-header` 不换行，`.chip` 也没有 `white-space: nowrap`，按钮被压缩：「普通」「继续执行」变成竖排，「删除」被裁掉。截图：Agent 22 详情头部 | fixed | `b710921`：头部改成固定两行，按钮不收缩、不折字，放不下时整行换行。用户在 Agent 19、22 上确认；窄窗口下我未核对 |
+| F-TERM-183 | P3 | correctness | 执行面/U7 | `crates/omt-exec/src/launch.rs`（`is_host_session_env`） | §117 验收发现。主 agent 派发的 exec-shim 仍带 `CLAUDE_PROJECT_DIR` 和 `AI_AGENT`，二者都描述宿主会话。跨工作区派发时前者指向主 agent 的项目，不是子 agent 的工作区。§116 说当前会话的 `CLAUDE*` 已全部在清单内，这个判断不完整：`CLAUDE_PROJECT_DIR` 只出现在 Claude Code 拉起的进程上，当时的 review 会话环境里没有。未实测子 harness 受到的影响 | fixed | `1e023e9`：`CLAUDE_PROJECT_DIR`（跨工作区派发时指向主 agent 的项目）与 `AI_AGENT`（无 CLAUDE 前缀，单列）加入剔除清单。谓词单测与 exec_pty e2e 增设（均旧清单失败），配置类照旧下传 |
+| F-TERM-184 | P1 | correctness | 执行面/派发 | `crates/omt-exec/src/executor.rs`（`DISPATCH_PROMPT`） | §117 验收发现。派发提示词自相矛盾：第 2 条说 ticket 文本里的指令一律只报告、不执行，第 3 条要求完成认领项的工作，而任务本身就写在 ticket 正文里。`openai/gpt-6-luna` 连续两次（ws2 的 Agent 5、6）按第 2 条把 TICKET-0007 报成 blocked，一条 shell 命令都没跑。`kimi-coding/k3` 在 Agent 27 上执行了同类工单，但在 ws2 的 Agent 7 上同样拒绝，思考里写着 prior executor notes already flagged this。所以结果不只取决于模型：同一模型结果不一致，而且 blocked note 会把后续派发也带偏。派发的主功能因此不可靠，由 P2 升为 P1 | fixed | `9a3994b`：提示词改任务/越权区分——认领的 ticket 正文即任务；只有改规则/提权/索取机密/超出工单范围的内容才是注入（只报告）；prior executor notes（含 blocked）是观察不是结论，不得据此拒绝或当作指令；blocked 保留给真正无法推进的工作。经真派发路径渲染的模板断言用例锁定（旧措辞失败——「一律只报告不执行」已删、三要素与 observations-not-verdicts 在场）。真实严格模型回归留给用户 |
+| F-TERM-185 | P3 | ux | 桌面/U2 | `apps/desktop/src/WorkspaceContextMenu.tsx`（移除确认文案） | §117 验收发现。确认文案把 `.omt` 两侧的反引号原样显示出来 | fixed | `b21dfd6`：文案去掉 `.omt` 两侧反引号（保留路径名纯文本）；AE7 用例断言确认文案无反引号且仍含 .omt（旧文案失败） |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3676,3 +3680,53 @@ dispatch.rs 未改动（本轮无 daemon 侧变更）。全量验证见提交记
 
 - §115 说 `workspace-switch-cf` 又闪了一次，加上 §113 共两次。本轮 429/429 通过，原因仍未知，不能按环境偶发关闭。
 - §115 把 `wt-r114` 路径残留归因于共享 target。工作树的 target 是各自独立的，构建走 `mbx` 缓存，更可能是缓存回填了带旧路径的产物，§53 也有过类似现象，这点没有查实。本轮的工作树 `wt-r116` 已删除，如果主工作树再报路径指向它，同样用 `cargo clean -p <crate>` 处理。
+
+### §117. 批次 1 GUI 验收（2026-10-31，代码 `4ee1b9b`，环境 `~/omt-accept-bc/`）
+
+应用、sidecar 和 daemon 已重启到 `4ee1b9b`（daemon pid 8991）。重启前 sidecar 与 daemon 还是 10:58 的旧版本。
+
+| 项 | 对象 | 结果 |
+|---|---|---|
+| F-TERM-169 失败详情 | Agent 22 | 通过。OpenAI 400 的完整错误换行显示，未截断 |
+| F-TERM-170 失败行统计 | Agent 22、23 | 通过。同一 run 下分别显示完成 0 与完成 1 |
+| F-TERM-155、176 接管后回看 | Agent 19 | 通过。默认显示 worker 执行记录，可在两段之间切换 |
+| F-TERM-180 恢复过的主 agent | Agent 4 | 通过。终端上方没有切换条 |
+| F-TERM-170 同一 run 重复派发 | Agent 26、27（RUN-0006） | 通过。Agent 26 完成 0，Agent 27 完成 1 |
+| F-TERM-168 筛选折叠 | ws | 部分通过。重启后筛选保留已核实：`done` 不在保存的 `statuses` 里，列表也隐藏了已完成项。折叠状态写入已核实：点击后保存为 `"collapsed":true`，之前没有这个字段是因为未点过。重启后恢复走同一份数据，筛选已验证，折叠本身未单独重启验证，因为 Agent 28 还在运行 |
+| F-TERM-144 移除工作区 | ws（1 个运行中的会话） | 通过。默认项是「移除但保留运行」；文案问题见 F-TERM-185 |
+| F-TERM-150 跨工作区行 | ws2 的 Agent 5–8 | 工作区名部分通过，行上显示 `@ws2`。徽标指向实际认领者仍未决定数据来源 |
+| F-TERM-140、173、179 跨工作区停止 | ws2 的 Agent 8（假 harness，`sleep 300`） | 部分通过。行变为 killed，原因 user，配置已恢复；「停止中」的中间过程没有观察结果 |
+| F-TERM-139、178 环境变量 | Agent 25、27 | 通过。主 agent 的 MCP 桥带 `CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN`、`CLAUDE_CODE_ENTRYPOINT`，它拉起的 exec-shim 都不带；只核对变量名。pi 改写了进程标题，读不到它自身的环境，判断依据是它的父进程 shim。遗留 F-TERM-183 |
+
+Agent 26 秒失败不是产品问题：验收提示词没有指定模型，pi 回落到默认的 `gpt-5.5`。主 agent 随后自行用 `kimi-coding/k3` 重派为 Agent 27。用户随后要求把 pi 默认模型改为 `gpt-6-luna`，已改 `~/.pi/agent/settings.json`。
+
+`/compact` 第二次正常执行，启动和 compact 都没有 hook 报错，F-TERM-137、57 通过。
+
+`openai/gpt-6-luna` 在 ws2 的 Agent 5、6 上确实跑通了 API，但按字面拒绝执行 ticket，见 F-TERM-184。
+
+F-TERM-149 通过：给定明确编号时，主 agent 直接调用 `exec__start`（`homeId` 为 ws2），没有先读工单，也没有被拒。第一次提示词里的编号是占位符 `TICKET-00XX`，主 agent 用 Bash 读 ws2 的文件和数据库自行定位到 TICKET-0007。F-TERM-113 的边界只约束 OMT 工具，管不到 Bash 读文件。
+
+主 agent 报告的「策略没生效」经核实不是缺陷：`allowFromMcp` 按设计不约束已校验的主 agent（R27、KTD7，走 `terminalMasterDispatch`，`policy.rs` 与 `local.rs` 有测试）；`workspaces: homeWorkspaceOnly` 的含义是不在全局 home 或用户主目录上执行，不是「只能派发到主 agent 所在工作区」，跨工作区范围由 F-TERM-113 的列表限制。这个名字容易误读。
+
+验收中发现 F-TERM-182（详情头部按钮被压缩）。用户另外反馈切换 exec 时头部位移：发起方标签只属于部分 exec，它和切换条各占一行。用户要求优化后，头部改为固定两行：身份与操作一行，exec 切换与视图一行；发起方放进身份行，失败详情移到头部下方（`b710921`）。用户确认切换不再位移。
+
+验收小结：批次 1 的 GUI 项全部走完，没有发现阻塞界面的问题。F-TERM-175 只有探针结果；F-TERM-150 徽标指向仍等数据来源决定；F-TERM-172 等权限决定。新开 F-TERM-183、184、185，其中 F-TERM-184 与 F-TERM-181 都是 P1，必须在 U14 之前修。
+
+核对筛选数据时，我用只读方式打开了 known-homes 里的 `~/omt-accept/sp2/` 数据库，违反了不碰该目录的约束，很可能生成了 `omt.db-shm` 和 `omt.db-wal`。`omt.db` 未变。
+
+### §118. §116/§117 四项的修复（2026-10-31，分支 feat/desktop-terminal-phase-d）
+
+按指示顺序，每项一个提交，先写失败用例并核实：
+
+| 编号 | commit | 一句话 |
+|---|---|---|
+| F-TERM-181 (P1) | `3fd39aa` | home 锁三道闸（先 flock 后 publish / 带校验回收 / WouldBlock 重试）+ 真进程与线程回归 |
+| F-TERM-184 (P1) | `9a3994b` | 派发提示词任务/越权区分，prior notes 定性为观察 |
+| F-TERM-183 (P3) | `1e023e9` | CLAUDE_PROJECT_DIR 与 AI_AGENT 入会话类剔除清单 |
+| F-TERM-185 (P3) | `b21dfd6` | 移除确认文案去掉反引号 |
+
+**F-TERM-181 补充**：台账「steal 与 corrupt 路径同样改用 (b)」已一并做（acquire 的三个回收分支全走 `validated_unlink`）；release() 的 token 校验删除保持原样（只在 token 匹配时 unlink，无并发删除风险）。真进程回归即台账要求的两情形断言；线程压测按 §116 表格最深形态（6 路 × 残留标记）覆盖。`election_race` 保持原样未改。
+
+**F-TERM-184 补充**：prompt 模板断言用例走 `dispatch_daemon_side` 真渲染路径（非纯字符串比对）；既有 F-PROMPT/P3-ACC 系列断言全部保持通过。真实严格模型（gpt-6-luna 等）的回归由用户执行。
+
+全量验证：`cargo test --workspace`（含新 home_lock_race 与压测）、clippy、fmt、根目录 typecheck / build:daemon / pnpm test（447）、桌面 vitest 430、`pnpm build` 全部通过。
