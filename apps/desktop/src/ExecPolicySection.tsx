@@ -11,7 +11,9 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { desktopSettingsGet, desktopSettingsSet, execPolicyGet, execPolicySet } from './bridge'
 import type { DesktopSettings, DesktopSettingsView, ExecPolicy, ExecPolicyView } from './types'
 
-const HARNESS_IDS = ['pi', 'omp', 'opencode'] as const
+// F-TERM-188：claude 进勾选项（U14）——存量 policy.json 的 harnesses 不自动
+// 改写，用户在界面上勾回即可
+const HARNESS_IDS = ['pi', 'omp', 'opencode', 'claude'] as const
 
 type FieldError = { field: 'maxConcurrent' | 'maxDurationSec' | 'desktopMaxDurationSec' | 'interactiveMaxDurationSec'; text: string }
 

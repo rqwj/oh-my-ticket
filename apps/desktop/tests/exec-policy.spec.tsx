@@ -235,3 +235,26 @@ describe('ExecPolicySection', () => {
     expect((screen.getByLabelText('桌面端派发时长上限（秒）') as HTMLInputElement).value).toBe('7200')
   })
 })
+
+
+describe('F-TERM-188：派发策略白名单含 claude', () => {
+  it('HARNESS_IDS 勾选项含 claude——存量 policy.json（pi/omp/opencode）在设置页可勾回 claude', async () => {
+    // 存量文件形态：harnesses 不含 claude（不自动改写），界面必须提供勾选
+    invokeMock.mockImplementation(bothMocks({
+      policy: ok({ policy: { ...defaults, harnesses: ['pi', 'omp', 'opencode'] } }),
+    }))
+    render(<ExecPolicySection />)
+    await waitFor(() => {
+      const group = screen.getByRole('group', { name: '允许的 harness' })
+      const labels = [...group.querySelectorAll('label')].map(l => l.textContent)
+      expect(labels).toContain('claude')
+    })
+    // 勾选 claude → harnesses 数组带上 claude（可保存）
+    const claudeLabel = [...screen.getByRole('group', { name: '允许的 harness' }).querySelectorAll('label')]
+      .find(l => l.textContent === 'claude')!
+    fireEvent.click(claudeLabel.querySelector('input')!)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /保存/ })).toBeEnabled()
+    })
+  })
+})
