@@ -1227,6 +1227,35 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(raws.some(r => r.text.includes('orphan-out')), '配不上的结果独立 raw 呈现').toBe(true)
   })
 
+  it('F-TERM-210：普通视图启动行默认缩略（程序名+pid+prompt 开头），可展开全文', async () => {
+    const { TranscriptView, groupTurns } = await import('../src/TranscriptView')
+    const prompt = `${'p'.repeat(40)}-HEAD${'x'.repeat(260)}-TAIL`
+    const start = {
+      execId: 'e-f210', seq: 0, ts: '900', kind: 'session_start' as const,
+      harness: 'claude', program: '/usr/local/bin/claude',
+      args: ['-p', '--output-format', 'stream-json', prompt, '--mcp-config', '/tmp/m.json'],
+      cwd: '/ws', pid: 4242,
+    }
+    // groupTurns：缩略行 + 全文都挂在 start 条目上
+    const turns = groupTurns([start])
+    const entry = turns[0].entries[0] as { kind: 'start'; text: string; fullText: string }
+    expect(entry.text).toContain('claude')
+    expect(entry.text).toContain('pid 4242')
+    expect(entry.text).toContain('-HEAD')
+    expect(entry.text, '缩略行不含 prompt 尾部').not.toContain('-TAIL')
+    expect(entry.fullText, '全文保留完整 argv 与 prompt').toContain(prompt)
+    // 渲染：默认缩略；点击展开见全文
+    const { container } = render(
+      <TranscriptView agent={makeAgent('agent-a', 'e-f210', { status: 'exited' })} events={[start]} />,
+    )
+    const startRow = container.querySelector('.msg-start') as HTMLElement
+    expect(startRow).toBeTruthy()
+    expect(startRow.textContent).toContain('-HEAD')
+    expect(startRow.textContent, '默认不渲染 prompt 尾部').not.toContain('-TAIL')
+    fireEvent.click(within(startRow).getByRole('button'))
+    expect(startRow.textContent, '展开后显示全文').toContain('-TAIL')
+  })
+
   it('U-VIEW 回归：store 尾窗同引用原地追加事件 → 普通视图实时更新（运行中不动 bug）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-live', 'exec-live', { status: 'running' })

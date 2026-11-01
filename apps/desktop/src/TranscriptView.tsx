@@ -158,13 +158,27 @@ export function flattenEvents(events: TranscriptEvent[]): TranscriptLine[] {
  * tool_call 与其后的 tool_result 配对一个条目；thinking 块独立可折叠；
  * start/exit 保持单行。纯函数供测试。 */
 export type MessageGroup =
-  | { kind: 'start'; text: string }
+  | { kind: 'start'; text: string; fullText: string }
   | { kind: 'exit'; text: string; failed: boolean }
   | { kind: 'thinking'; text: string }
   | { kind: 'text'; text: string }
   | { kind: 'tool'; name: string; input: string; summary: string; isError: boolean; pendingResult?: boolean; toolId?: string }
   | { kind: 'error'; text: string }
   | { kind: 'raw'; stream: string; text: string }
+
+/** F-TERM-210：普通视图启动行的缩略——程序名 + pid + prompt 开头（完整
+ * argv 挂 fullText，可展开）。prompt 取最长的不以 `-` 开头的参数——
+ * claude/pi 的 argv 里 prompt 是唯一的长位置参数（§136 实测约 2300 字符，
+ * 占掉大半屏）；无 prompt 时就是程序名 + pid。Raw 视图与 session_start
+ * 事件本身不受影响。 */
+const startHead = (program: string, args: string[], pid: number): string => {
+  const name = program.split('/').pop() ?? program
+  const prompt = [...args].filter(a => !a.startsWith('-')).sort((a, b) => b.length - a.length)[0] ?? ''
+  if (prompt === '') return `▶ ${name} · pid ${pid}`
+  const head = prompt.split('\n')[0].slice(0, 60)
+  const clipped = head.length < prompt.length ? `${head}…` : head
+  return `▶ ${name} · pid ${pid} · ${clipped}`
+}
 
 
 /** 普通视图的轮次结构（U-VIEW2，对齐 dsh Turn 语义）：一轮 = 一段过程
@@ -223,7 +237,12 @@ export function groupTurns(events: TranscriptEvent[]): Turn[] {
       sealTurn()
       current.entries.push(
         event.kind === 'session_start'
-          ? { kind: 'start', text: `▶ ${event.program} ${event.args.join(' ')} · pid ${event.pid}` }
+          ? {
+              kind: 'start',
+              // F-TERM-210：默认缩略行；fullText 是完整 argv（展开显示）
+              text: startHead(event.program, event.args, event.pid),
+              fullText: `▶ ${event.program} ${event.args.join(' ')} · pid ${event.pid}`,
+            }
           : {
               kind: 'exit',
               text: `■ ${event.status}${event.code !== null ? ` · code ${event.code}` : ''}${event.killReason ? ` · ${event.killReason}` : ''} · ${(event.durationMs / 1000).toFixed(1)}s`,
@@ -561,10 +580,24 @@ function NormalTranscriptView({ events, live }: { events: TranscriptEvent[]; liv
               turn.entries.length === 1 && (first.kind === 'start' || first.kind === 'exit')
             if (isSeparator) {
               const entry = first as Extract<MessageGroup, { kind: 'start' | 'exit' }>
+              const startOpen = expanded[String(i)] === true
               return entry.kind === 'start' ? (
                 <div key={i} className="msg-row msg-start">
                   <span className="msg-icon"><IconPlay /></span>
-                  <span className="msg-text-body">{entry.text}</span>
+                  {entry.fullText !== entry.text ? (
+                    // F-TERM-210：有 prompt 时默认缩略，点击切换全文
+                    <button
+                      className="msg-fold msg-start-fold"
+                      onClick={() => setExpanded(s => ({ ...s, [String(i)]: !startOpen }))}
+                      aria-expanded={startOpen}
+                    >
+                      <span className="msg-text-body">
+                        {startOpen ? entry.fullText : entry.text} {startOpen ? '▾' : '▸'}
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="msg-text-body">{entry.text}</span>
+                  )}
                 </div>
               ) : (
                 <div key={i} className={`msg-row msg-exit${entry.failed ? ' msg-failed' : ''}`}>
