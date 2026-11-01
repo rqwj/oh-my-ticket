@@ -910,3 +910,34 @@ describe('U6 App 派发警告条随 workspace 切换清除', () => {
     await waitFor(() => expect(screen.queryByText(/绑定写入失败：boom/)).toBeNull())
   })
 })
+
+
+// ── F-TERM-190：后台派发弹窗可选 claude ───────────────────────────────
+
+describe('F-TERM-190：后台派发弹窗可选 claude', () => {
+  it('claude 出现在 harness 下拉中、可选并渲染知情确认勾选框', async () => {
+    const routes = baseDialogRoutes()
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+    ]
+    await renderDialog({}, invokeRoutesOf(routes, harnesses))
+    // 下拉里两个 harness 都在（修复前 claude 被过滤，只剩 omp）——先等
+    // harness 列表异步落地
+    const select = await waitFor(() => {
+      const el = document.querySelector('select.detail-select') as HTMLSelectElement
+      expect(el.querySelectorAll('option').length).toBeGreaterThan(0)
+      return el
+    })
+    const options = [...select.querySelectorAll('option')]
+      .map(o => o.getAttribute('value'))
+    expect(options).toContain('omp')
+    expect(options, 'claude 不得被过滤').toContain('claude')
+    // 选中 claude：知情确认勾选框渲染（selectedEntry 非空——修复前对
+    // claude 恒空，勾选框不出现、提交按钮无法启用）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    await waitFor(() => {
+      expect(screen.getAllByRole('checkbox').length).toBeGreaterThan(0)
+    })
+  })
+})
