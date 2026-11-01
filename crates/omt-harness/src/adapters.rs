@@ -382,7 +382,16 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
                         }));
                     }
                     "tool_result" => {
-                        let mut summary = block["content"].as_str().unwrap_or_default().to_string();
+                        // F-TERM-191：content 两种形状——字符串，或内容块
+                        // 数组（Agent/Read 等工具产出，按 text 块拼接）
+                        let mut summary = match &block["content"] {
+                            serde_json::Value::Array(blocks) => blocks
+                                .iter()
+                                .filter_map(|b| b["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            value => value.as_str().unwrap_or_default().to_string(),
+                        };
                         if summary.is_empty() {
                             summary = "(no output)".to_string();
                         }
@@ -682,7 +691,38 @@ mod tests {
         );
     }
 
-    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论
+    /// F-TERM-191：tool_result 的 content 有两种形状——字符串，或内容块
+    /// 数组（`[{"type":"text","text":...}]`，本机 Claude Code 会话记录里
+    /// ~6% 来自 Agent/Read/ToolSearch/SendMessage）。数组按 text 块拼接，
+    /// 不再记成 `(no output)`。
+    #[test]
+    fn claude_tool_result_content_array_is_joined() {
+        let array = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"part-1"},{"type":"text","text":"part-2"}],"is_error":false}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", array),
+            vec![serde_json::json!({
+                "kind": "tool_result", "summary": "part-1\npart-2", "isError": false
+            })]
+        );
+        // 空数组 / 无 text 块 → (no output)
+        let empty = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[]}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", empty),
+            vec![serde_json::json!({
+                "kind": "tool_result", "summary": "(no output)", "isError": false
+            })]
+        );
+        // 字符串形状不受影响
+        let string = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"plain","is_error":true}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", string),
+            vec![serde_json::json!({
+                "kind": "tool_result", "summary": "plain", "isError": true
+            })]
+        );
+    }
+
+    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论
     /// ——claude 进程仍 exit 0，必须产出错误摘要供 classify 转 Failed；
     /// 成功的 result 清除结论；`is_error` 缺省视为成功。
     #[test]
