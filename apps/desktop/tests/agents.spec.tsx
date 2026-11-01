@@ -1167,6 +1167,23 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(tools.find(t => t.name === 'A')?.pendingResult).toBe(true)
   })
 
+  it('F-TERM-207(2)：toolId 配不上时不回退顺序配对，独立 raw 呈现', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const base = { execId: 'e-f207', ts: '1' }
+    const events = [
+      { ...base, seq: 1, kind: 'tool_call' as const, name: 'A', input: {}, toolId: 'tu-A' },
+      { ...base, seq: 2, kind: 'tool_call' as const, name: 'B', input: {}, toolId: 'tu-B' },
+      // 带 ID 但 ID 对不上任何工具（流截断/跨轮残留）——不得错配给 B
+      { ...base, seq: 3, kind: 'tool_result' as const, summary: 'orphan-out', isError: false, toolId: 'tu-X' },
+      { ...base, seq: 4, kind: 'assistant_text' as const, text: 'done' },
+    ]
+    const turns = groupTurns(events)
+    const tools = turns[0].entries.filter(e => e.kind === 'tool') as Array<{ name: string; pendingResult?: boolean }>
+    expect(tools.every(t => t.pendingResult === true), '配不上 ID 时两个工具都保持待结果').toBe(true)
+    const raws = turns[0].entries.filter(e => e.kind === 'raw') as Array<{ text: string }>
+    expect(raws.some(r => r.text.includes('orphan-out')), '配不上的结果独立 raw 呈现').toBe(true)
+  })
+
   it('U-VIEW 回归：store 尾窗同引用原地追加事件 → 普通视图实时更新（运行中不动 bug）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-live', 'exec-live', { status: 'running' })

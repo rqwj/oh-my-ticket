@@ -260,16 +260,16 @@ export function groupTurns(events: TranscriptEvent[]): Turn[] {
       }
       case 'tool_result': {
         // F-TERM-201：结果带 toolId 时按 ID 配对（一轮并行多个工具时结果
-        // 可能乱序，按顺序猜会错位）；无 ID / 配不上时保留既有行为——
-        // 配对到本轮最后一个待结果工具，仍配不上则独立 raw 呈现
+        // 可能乱序，按顺序猜会错位）；无 ID 时保留既有行为——配对到本轮
+        // 最后一个待结果工具。F-TERM-207(2)：带 ID 但配不上（流截断/跨轮
+        // 残留）时**不得回退**顺序配对——错配比不配更糟，独立 raw 呈现
         const entries = [...current.entries].reverse()
         type ToolGroup = Extract<MessageGroup, { kind: 'tool' }>
         const tools = entries.filter((g): g is ToolGroup => g.kind === 'tool')
         const pending: ToolGroup | undefined =
-          (event.toolId !== undefined
+          event.toolId !== undefined
             ? tools.find(g => g.toolId === event.toolId && g.pendingResult)
-            : undefined)
-          ?? tools.find(g => g.pendingResult)
+            : tools.find(g => g.pendingResult)
         if (pending) {
           pending.summary = event.summary
           pending.isError = event.isError
