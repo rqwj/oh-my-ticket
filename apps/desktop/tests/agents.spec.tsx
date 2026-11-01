@@ -1132,6 +1132,41 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(detail.className).toContain('t-failure-detail')
   })
 
+  it('F-TERM-201：并行两个工具按 toolId 配对——正序与乱序结果都不错位', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const base = { execId: 'e-f201', ts: '1' }
+    const toolA = { ...base, seq: 1, kind: 'tool_call' as const, name: 'A', input: {}, toolId: 'tu-A' }
+    const toolB = { ...base, seq: 2, kind: 'tool_call' as const, name: 'B', input: {}, toolId: 'tu-B' }
+    const resA = { ...base, seq: 3, kind: 'tool_result' as const, summary: 'A-out', isError: false, toolId: 'tu-A' }
+    const resB = { ...base, seq: 4, kind: 'tool_result' as const, summary: 'B-out', isError: true, toolId: 'tu-B' }
+    const answer = { ...base, seq: 5, kind: 'assistant_text' as const, text: 'done' }
+    // 正序
+    const inOrder = groupTurns([toolA, toolB, resA, resB, answer])
+    const toolsIn = inOrder[0].entries.filter(e => e.kind === 'tool') as Array<{ name: string; summary: string; isError: boolean }>
+    expect(toolsIn.find(t => t.name === 'A')).toMatchObject({ summary: 'A-out', isError: false })
+    expect(toolsIn.find(t => t.name === 'B')).toMatchObject({ summary: 'B-out', isError: true })
+    // 乱序：B 的结果先回
+    const outOfOrder = groupTurns([toolA, toolB, resB, resA, answer])
+    const toolsOut = outOfOrder[0].entries.filter(e => e.kind === 'tool') as Array<{ name: string; summary: string; isError: boolean }>
+    expect(toolsOut.find(t => t.name === 'A')).toMatchObject({ summary: 'A-out', isError: false }, 'A 的结果配回 A')
+    expect(toolsOut.find(t => t.name === 'B')).toMatchObject({ summary: 'B-out', isError: true }, 'B 的结果配回 B')
+  })
+
+  it('F-TERM-201：无 toolId 时保留按顺序配对的既有行为', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const base = { execId: 'e-f201b', ts: '1' }
+    const events = [
+      { ...base, seq: 1, kind: 'tool_call' as const, name: 'A', input: {} },
+      { ...base, seq: 2, kind: 'tool_call' as const, name: 'B', input: {} },
+      { ...base, seq: 3, kind: 'tool_result' as const, summary: 'only-out', isError: false },
+      { ...base, seq: 4, kind: 'assistant_text' as const, text: 'done' },
+    ]
+    const turns = groupTurns(events)
+    const tools = turns[0].entries.filter(e => e.kind === 'tool') as Array<{ name: string; summary: string; pendingResult?: boolean }>
+    expect(tools.find(t => t.name === 'B')).toMatchObject({ summary: 'only-out' }, '无 ID：配到最后一个待结果工具')
+    expect(tools.find(t => t.name === 'A')?.pendingResult).toBe(true)
+  })
+
   it('U-VIEW 回归：store 尾窗同引用原地追加事件 → 普通视图实时更新（运行中不动 bug）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-live', 'exec-live', { status: 'running' })

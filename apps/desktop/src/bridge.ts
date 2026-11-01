@@ -295,6 +295,8 @@ interface ToolCallEvent {
   kind: 'tool_call'
   name: string
   input: unknown
+  /** F-TERM-201：claude 的 tool_use.id——按 ID 与结果配对（缺省按顺序） */
+  toolId?: string
 }
 
 interface ToolResultEvent {
@@ -304,6 +306,8 @@ interface ToolResultEvent {
   kind: 'tool_result'
   summary: string
   isError: boolean
+  /** F-TERM-201：claude 的 tool_use_id——配对回对应的 tool_call */
+  toolId?: string
 }
 
 interface UsageEvent {

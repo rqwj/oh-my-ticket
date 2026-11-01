@@ -392,11 +392,17 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
                         }
                     }
                     "tool_use" => {
-                        out.push(serde_json::json!({
+                        // F-TERM-201：带上工具 ID（tool_use.id）——并行多
+                        // 工具时 TranscriptView 按 ID 配对，不靠顺序猜
+                        let mut event = serde_json::json!({
                             "kind": "tool_call",
                             "name": block["name"].as_str().unwrap_or("tool"),
                             "input": block["input"].clone(),
-                        }));
+                        });
+                        if let Some(id) = block["id"].as_str() {
+                            event["toolId"] = serde_json::json!(id);
+                        }
+                        out.push(event);
                     }
                     "tool_result" => {
                         // F-TERM-191：content 两种形状——字符串，或内容块
@@ -419,11 +425,16 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
                             .collect::<String>()
                             .trim_end()
                             .to_string();
-                        out.push(serde_json::json!({
+                        // F-TERM-201：带上工具 ID（tool_use_id）供配对
+                        let mut event = serde_json::json!({
                             "kind": "tool_result",
                             "summary": summary,
                             "isError": block["is_error"].as_bool().unwrap_or(false),
-                        }));
+                        });
+                        if let Some(id) = block["tool_use_id"].as_str() {
+                            event["toolId"] = serde_json::json!(id);
+                        }
+                        out.push(event);
                     }
                     _ => {}
                 }
@@ -709,7 +720,7 @@ mod tests {
         assert_eq!(
             parse_line("claude", tool_use),
             vec![
-                serde_json::json!({ "kind": "tool_call", "name": "Bash", "input": {"command": "echo TOOLPROBE"} })
+                serde_json::json!({ "kind": "tool_call", "toolId": "toolu_1", "name": "Bash", "input": {"command": "echo TOOLPROBE"} })
             ]
         );
 
@@ -717,7 +728,7 @@ mod tests {
         assert_eq!(
             parse_line("claude", tool_result),
             vec![
-                serde_json::json!({ "kind": "tool_result", "summary": "TOOLPROBE", "isError": false })
+                serde_json::json!({ "kind": "tool_result", "toolId": "toolu_1", "summary": "TOOLPROBE", "isError": false })
             ]
         );
 
@@ -803,7 +814,36 @@ mod tests {
         );
     }
 
-    /// F-TERM-191：tool_result 的 content 有两种形状——字符串，或内容块
+    /// F-TERM-201：tool_call 带 `toolId`（tool_use.id）、tool_result 带
+    /// `toolId`（tool_use_id）——并行多工具时 TranscriptView 按 ID 配对，
+    /// 结果乱序不错位。形状来自文档与假脚本流，仓库无真实 claude 采样。
+    #[test]
+    fn claude_tool_events_carry_ids() {
+        let use_a = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu-A","name":"Bash","input":{"command":"echo A"}}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", use_a),
+            vec![serde_json::json!({
+                "kind": "tool_call", "toolId": "tu-A",
+                "name": "Bash", "input": {"command": "echo A"}
+            })]
+        );
+        let res_b = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-B","content":"B out","is_error":true}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", res_b),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "tu-B",
+                "summary": "B out", "isError": true
+            })]
+        );
+        // 无 id 的形态（其他来源）：不带 toolId 字段——TranscriptView 回退
+        // 到「最后一个待结果工具」的既有行为
+        let no_id = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"bare"}]},"session_id":"s"}"#;
+        let parsed = parse_line("claude", no_id);
+        assert_eq!(parsed[0]["kind"], "tool_result");
+        assert!(parsed[0].get("toolId").is_none());
+    }
+
+    /// F-TERM-191：tool_result 的 content 有两种形状    /// F-TERM-191：tool_result 的 content 有两种形状——字符串，或内容块
     /// 数组（`[{"type":"text","text":...}]`，本机 Claude Code 会话记录里
     /// ~6% 来自 Agent/Read/ToolSearch/SendMessage）。数组按 text 块拼接，
     /// 不再记成 `(no output)`。
@@ -813,7 +853,8 @@ mod tests {
         assert_eq!(
             parse_line("claude", array),
             vec![serde_json::json!({
-                "kind": "tool_result", "summary": "part-1\npart-2", "isError": false
+                "kind": "tool_result", "toolId": "t1",
+                "summary": "part-1\npart-2", "isError": false
             })]
         );
         // 空数组 / 无 text 块 → (no output)
@@ -821,7 +862,8 @@ mod tests {
         assert_eq!(
             parse_line("claude", empty),
             vec![serde_json::json!({
-                "kind": "tool_result", "summary": "(no output)", "isError": false
+                "kind": "tool_result", "toolId": "t1",
+                "summary": "(no output)", "isError": false
             })]
         );
         // 字符串形状不受影响
@@ -829,7 +871,7 @@ mod tests {
         assert_eq!(
             parse_line("claude", string),
             vec![serde_json::json!({
-                "kind": "tool_result", "summary": "plain", "isError": true
+                "kind": "tool_result", "toolId": "t1", "summary": "plain", "isError": true
             })]
         );
     }

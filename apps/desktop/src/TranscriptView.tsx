@@ -162,7 +162,7 @@ export type MessageGroup =
   | { kind: 'exit'; text: string; failed: boolean }
   | { kind: 'thinking'; text: string }
   | { kind: 'text'; text: string }
-  | { kind: 'tool'; name: string; input: string; summary: string; isError: boolean; pendingResult?: boolean }
+  | { kind: 'tool'; name: string; input: string; summary: string; isError: boolean; pendingResult?: boolean; toolId?: string }
   | { kind: 'error'; text: string }
   | { kind: 'raw'; stream: string; text: string }
 
@@ -253,19 +253,27 @@ export function groupTurns(events: TranscriptEvent[]): Turn[] {
           summary: '',
           isError: false,
           pendingResult: true,
+          // F-TERM-201：记下工具 ID，结果按 ID 配对（并行多工具不错位）
+          toolId: event.toolId,
         })
         break
       }
       case 'tool_result': {
-        // 配对到本轮最后一个待结果工具；配不上则独立 raw 呈现
-        const pending = [...current.entries].reverse().find(
-          g => g.kind === 'tool' && g.pendingResult,
-        ) as { kind: 'tool'; pendingResult?: boolean } | undefined
+        // F-TERM-201：结果带 toolId 时按 ID 配对（一轮并行多个工具时结果
+        // 可能乱序，按顺序猜会错位）；无 ID / 配不上时保留既有行为——
+        // 配对到本轮最后一个待结果工具，仍配不上则独立 raw 呈现
+        const entries = [...current.entries].reverse()
+        type ToolGroup = Extract<MessageGroup, { kind: 'tool' }>
+        const tools = entries.filter((g): g is ToolGroup => g.kind === 'tool')
+        const pending: ToolGroup | undefined =
+          (event.toolId !== undefined
+            ? tools.find(g => g.toolId === event.toolId && g.pendingResult)
+            : undefined)
+          ?? tools.find(g => g.pendingResult)
         if (pending) {
-          const tool = pending as Extract<MessageGroup, { kind: 'tool' }>
-          tool.summary = event.summary
-          tool.isError = event.isError
-          tool.pendingResult = false
+          pending.summary = event.summary
+          pending.isError = event.isError
+          pending.pendingResult = false
         } else {
           current.entries.push({ kind: 'raw', stream: 'stdout', text: `↳ ${event.summary}` })
         }
