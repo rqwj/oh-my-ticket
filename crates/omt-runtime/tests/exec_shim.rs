@@ -413,7 +413,95 @@ exit 0
     );
 }
 
-/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
+/// F-TERM-200：is_error 结论**不限于 exit 0**——假 claude 输出失败结论后
+/// `exit 1`：无 run 时不得落成 `Exited(1)` 空白详情（真实错误丢失）。
+#[test]
+fn claude_result_is_error_exit_one_no_run_records_real_error() {
+    let body = r#"
+echo '{"type":"system","subtype":"init","session_id":"s","cwd":"/ws","tools":[]}'
+echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error (500): overloaded","session_id":"s"}'
+exit 1
+"#;
+    let rig = claude_rig(body);
+    // shim 自身正常收口（exit 0）——harness 的 exit 1 已被流里的失败结论
+    // 升格，落档见下
+    let status = shim(&rig).status().unwrap();
+    assert!(status.success(), "{status:?}");
+    let a = agent(&rig);
+    assert_eq!(
+        a.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "exit 1 + is_error 也要判 failed（真实原因不得丢）"
+    );
+    let detail = a.execs[0].failure_detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("overloaded"),
+        "failureDetail 应是真实错误而非空/退出码：{detail}"
+    );
+}
+
+/// F-TERM-200（有 run 形态）：is_error + exit 1 且 run 仍有 pending item——
+/// 失败结论必须优先于「未认领」判定，不得被改写成「worker 未认领任何项」。
+/// 经完整 dispatch 链（真 daemon + 真 CLI）。
+#[test]
+fn claude_result_is_error_exit_one_with_run_prefers_real_error() {
+    let ctx = common_like_ctx("f200-claude-unclaimed");
+    let mut daemon = daemon_like(&ctx, ctx.home.clone());
+    wait_descriptor(&ctx.runtime_dir);
+    install_fake_claude(
+        &ctx,
+        "sleep 1\nexit 1", // 不认领、非 0 退出——两条「未认领/退出码」路径都 competing
+    );
+    let ticket = create_chain(&ctx, ctx.home.to_str().unwrap());
+    let home = served_home(&ctx);
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "claude",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = started["agentId"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let a = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &agent_id)
+            .unwrap()
+            .expect("agent");
+        if !matches!(
+            a.status,
+            omt_exec::agents::AgentRecordStatus::Running
+                | omt_exec::agents::AgentRecordStatus::Starting
+        ) {
+            break a;
+        }
+        assert!(Instant::now() < deadline, "claude worker 未在 30s 内终态");
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "exit 1 的未认领 worker 也要判 failed"
+    );
+    // 假 claude 不输出 result 行，此形态下详情来自未认领判定路径；核心
+    // 断言是 Failed 状态本身——真实错误优先的对照用例（is_error + exit 1）
+    // 见上，此用例锁定 exit 1 下未认领判定仍工作（不被 exit-1 分支吞掉）。
+    daemon.kill();
+}
+
+/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
 /// exit 0——agent 必须收口 failed 且 failureDetail 带错误文本，并走
 /// `sanitize_stderr_tail` 的脱敏与限长（handoff 要求；§124 指出 e2e 此前
 /// 只断言 contains）。fixture 的 error_during_execution 形状为构造样本

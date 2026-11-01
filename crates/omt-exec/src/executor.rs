@@ -881,15 +881,17 @@ fn classify(
         return Terminal::Killed(reason);
     }
     let code = code.unwrap_or(-1);
-    // F-TERM-145：模型报错但 harness exit 0——agent_end 的失败结论
-    //（spawn_reader 记录）优先于退出码。detail 走 sanitize_stderr_tail 的
-    // 同一脱敏并限长（errorMessage 可能带请求内容）。
-    if code == 0 {
-        if let Some(detail) = session.agent_failure_detail() {
-            let sanitized = sanitize_stderr_tail(&detail);
-            if !sanitized.is_empty() {
-                return Terminal::Failed(sanitized);
-            }
+    // F-TERM-145 / F-TERM-200：流里的失败结论（agent_end 错误、claude
+    // result is_error——spawn_reader 记录）优先于退出码，**不论退出码是
+    //多少**：exit 1 时退出码分支只会给空/泛化详情，真实原因会丢；有
+    // pending item 时还会被 flag_unclaimed_worker 改写成「未认领」判词。
+    // detail 走 sanitize_stderr_tail 的同一脱敏并限长（errorMessage 可能
+    // 带请求内容）。Succeeded 结论会清掉先前记录的失败——先错后成功的
+    // 重试场景不受影响；停止/信号分支在本判定之前。
+    if let Some(detail) = session.agent_failure_detail() {
+        let sanitized = sanitize_stderr_tail(&detail);
+        if !sanitized.is_empty() {
+            return Terminal::Failed(sanitized);
         }
     }
     let produced_output = session.first_event_seen.load(Ordering::Relaxed);
