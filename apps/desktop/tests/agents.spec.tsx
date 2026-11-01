@@ -1167,6 +1167,49 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(tools.find(t => t.name === 'A')?.pendingResult).toBe(true)
   })
 
+  it('F-TERM-208：文本封口后回到的乱序结果仍按 ID 配回已封口轮的工具', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const base = { execId: 'e-f208', ts: '1' }
+    const events = [
+      { ...base, seq: 1, kind: 'tool_call' as const, name: 'A', input: {}, toolId: 'tu-A' },
+      // 文本回答封口第一轮；B 开新轮
+      { ...base, seq: 2, kind: 'assistant_text' as const, text: 'mid answer' },
+      { ...base, seq: 3, kind: 'tool_call' as const, name: 'B', input: {}, toolId: 'tu-B' },
+      // 乱序：B 的结果先回（当前轮配对），A 的结果后回——A 在已封口轮
+      { ...base, seq: 4, kind: 'tool_result' as const, summary: 'B-out', isError: false, toolId: 'tu-B' },
+      { ...base, seq: 5, kind: 'tool_result' as const, summary: 'A-out', isError: false, toolId: 'tu-A' },
+    ]
+    const turns = groupTurns(events)
+    const toolOf = (name: string) =>
+      turns.flatMap(t => t.entries).find(e => e.kind === 'tool' && e.name === name) as
+        { name: string; summary: string; pendingResult?: boolean }
+    expect(toolOf('A'), 'A 的结果配回已封口轮的 A').toMatchObject({ summary: 'A-out', pendingResult: false })
+    expect(toolOf('B')).toMatchObject({ summary: 'B-out', pendingResult: false })
+    const raws = turns.flatMap(t => t.entries).filter(e => e.kind === 'raw')
+    expect(raws.length, '两个结果都配对，不产生 raw 行').toBe(0)
+  })
+
+  it('F-TERM-208：子 agent 先写文本再调工具——Agent 工具的结果跨封口轮配回', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const base = { execId: 'e-f208b', ts: '1' }
+    const events = [
+      // 父流内联的 Agent（Task）工具调用
+      { ...base, seq: 1, kind: 'tool_call' as const, name: 'Agent', input: {}, toolId: 'tu-AG' },
+      // 子 agent 内联输出：先文本（封口 Agent 所在轮），再它自己的工具
+      { ...base, seq: 2, kind: 'assistant_text' as const, text: 'child text' },
+      { ...base, seq: 3, kind: 'tool_call' as const, name: 'child-tool', input: {}, toolId: 'tu-CH' },
+      // 父工具的结果最后才回
+      { ...base, seq: 4, kind: 'tool_result' as const, summary: 'agent done', isError: false, toolId: 'tu-AG' },
+    ]
+    const turns = groupTurns(events)
+    const toolOf = (name: string) =>
+      turns.flatMap(t => t.entries).find(e => e.kind === 'tool' && e.name === name) as
+        { name: string; summary: string; pendingResult?: boolean }
+    expect(toolOf('Agent'), 'Agent 的结果配回封口轮里的 Agent').toMatchObject({ summary: 'agent done', pendingResult: false })
+    expect(toolOf('child-tool')?.pendingResult, '子工具未被误配').toBe(true)
+    expect(turns.flatMap(t => t.entries).filter(e => e.kind === 'raw').length).toBe(0)
+  })
+
   it('F-TERM-207(2)：toolId 配不上时不回退顺序配对，独立 raw 呈现', async () => {
     const { groupTurns } = await import('../src/TranscriptView')
     const base = { execId: 'e-f207', ts: '1' }
