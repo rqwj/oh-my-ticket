@@ -930,9 +930,6 @@ mod policy_gate_tests {
         }
     }
 
-    /// F-TERM-56：claude 暂拒绝 headless 派发（终端主 agent 专属，U14 落地
-    /// 子 agent 接入后移除）——被拒时不发起任何 daemon 调用；交互模式放行。
-    #[test]
     /// U14：F-TERM-56 的 claude headless 闸门已移除——headless 派发不再
     /// 以「后台派发」拒绝（原断言反向：拒绝发生在后续 daemon 调用的
     /// unreachable 上，而非闸门文案）。
