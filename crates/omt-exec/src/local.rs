@@ -671,7 +671,9 @@ pub fn exec_status(ctx: &Ctx, exec_id: &str) -> Result<Value, Problem> {
             "status": loc.agent.status,
             "attachment": loc.agent.attachment,
             "parent": loc.agent.parent,
-            "parentAgentId": loc.agent.parent_agent_id,
+            // F-TERM-211：读 agent.parent（KTD8 字段；旧记录的
+            // parentAgentId 已在读取时经 migrate_parent_compat 折算进来）
+            "parentAgentId": loc.agent.parent.as_ref().map(|p| p.agent_id.clone()),
         },
         "exec": exec,
         "active": active,
@@ -1161,6 +1163,54 @@ mod tests {
         assert!(
             !args.contains("abc.def"),
             "Authorization: Bearer 漏网：{args}"
+        );
+    }
+
+    /// F-TERM-211：exec_status 的 parentAgentId 读 agent.parent（KTD8 字
+    /// 段；旧记录的 parentAgentId 经 migrate_parent_compat 折算进
+    /// parent）。§136：master 派发的 worker 父 agent 正确，状态却显示 null。
+    #[test]
+    fn exec_status_parent_agent_id_reads_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = register_agent(
+            tmp.path(),
+            "h_t",
+            "pi",
+            NewExec {
+                exec_id: "exec-w".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: Some(LaunchOrigin::Cli),
+                parent: Some(crate::agents::AgentParent {
+                    home_id: "h_m".into(),
+                    agent_id: "agent-master".into(),
+                }),
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let status = exec_status(&ctx(tmp.path()), "exec-w").unwrap();
+        assert_eq!(
+            status["agent"]["parentAgentId"], "agent-master",
+            "master 派发的 worker 父 agent 不得为 null"
+        );
+
+        // 旧记录形态：只写 parentAgentId（KTD8 之前）——migrate 折算进
+        // parent 后同样返回
+        let path = crate::layout::agent_file(tmp.path(), "h_t", &agent.id).unwrap();
+        let mut rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        rec["parent"] = serde_json::Value::Null;
+        rec["parentAgentId"] = "agent-old".into();
+        std::fs::write(&path, rec.to_string()).unwrap();
+        let status = exec_status(&ctx(tmp.path()), "exec-w").unwrap();
+        assert_eq!(
+            status["agent"]["parentAgentId"], "agent-old",
+            "旧记录折算进 parent 后照常返回"
         );
     }
 
