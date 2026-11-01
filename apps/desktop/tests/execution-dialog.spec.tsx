@@ -914,6 +914,30 @@ describe('U6 App 派发警告条随 workspace 切换清除', () => {
 
 // ── F-TERM-190：后台派发弹窗可选 claude ───────────────────────────────
 
+describe('F-TERM-198：主 agent 不能以后台派发续跑', () => {
+  it('含 master exec 的空闲 agent 选项置灰并写明原因；普通空闲 agent 可选', async () => {
+    const master = idleMasterAgent()
+    const worker = idleWorkerAgent()
+    await renderDialog(
+      { agents: [master, worker] },
+      invokeRoutesOf(baseDialogRoutes()),
+    )
+    const select = await waitFor(() => {
+      const el = document.querySelector('select.detail-select') as HTMLSelectElement
+      expect(el.querySelectorAll('option').length).toBeGreaterThan(0)
+      return el
+    })
+    const options = [...select.querySelectorAll('option')] as HTMLOptionElement[]
+    const masterOpt = options.find(o => o.value === `agent:${master.id}`)
+    expect(masterOpt, '主 agent 选项应渲染').toBeTruthy()
+    expect(masterOpt!.disabled, '主 agent 选项必须置灰').toBe(true)
+    expect(masterOpt!.title).toContain('主 agent')
+    expect(masterOpt!.title).toContain('终端')
+    const workerOpt = options.find(o => o.value === `agent:${worker.id}`)
+    expect(workerOpt!.disabled, '普通空闲 agent 不受影响').toBe(false)
+  })
+})
+
 describe('F-TERM-190：后台派发弹窗可选 claude', () => {
   it('claude 出现在 harness 下拉中、可选并渲染知情确认勾选框', async () => {
     const routes = baseDialogRoutes()
@@ -941,3 +965,53 @@ describe('F-TERM-190：后台派发弹窗可选 claude', () => {
     })
   })
 })
+
+
+/** F-TERM-198 fixture：已退出的主 agent（含 master exec）。 */
+function idleMasterAgent() {
+  return makeAgentRecord('agent-master-198', 'claude', [
+    { role: 'master', mode: 'interactive' },
+  ])
+}
+
+/** F-TERM-198 fixture：已退出的普通 worker agent。 */
+function idleWorkerAgent() {
+  return makeAgentRecord('agent-worker-198', 'omp', [
+    { role: 'worker', mode: 'headless' },
+  ])
+}
+
+type ExecShape = { role: string; mode: string }
+
+function makeAgentRecord(
+  id: string,
+  harness: string,
+  execs: ExecShape[],
+): import('../src/types').AgentRecord {
+  return {
+    id,
+    displayName: `Agent ${id}`,
+    title: null,
+    harness,
+    status: 'exited',
+    attachment: 'none',
+    lastExecId: `exec-${id}-0`,
+    lastSessionId: execs.some(e => e.mode === 'interactive') ? `ses-${id}` : null,
+    parent: null,
+    execs: execs.map((e, i) => ({
+      execId: `exec-${id}-${i}`,
+      nodeId: null,
+      runId: null,
+      startedAt: String(1000 + i),
+      exitCode: 0,
+      killReason: null,
+      failureDetail: null,
+      harnessSessionId: null,
+      transcriptFile: null,
+      binaryPath: null,
+      binaryArgs: [],
+      mode: e.mode as 'interactive' | 'headless',
+      role: e.role as 'master' | 'worker',
+    })),
+  }
+}

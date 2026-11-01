@@ -453,17 +453,24 @@ export function ExecutionDialog({
                       const harnessEnabled = enabledHarnesses.some(h => h.id === a.harness)
                       const hasSession = a.lastSessionId !== null
                       const lastModel = a.execs[a.execs.length - 1]?.model ?? null
+                      // F-TERM-198：含 master exec 的 agent 是主 agent——后台
+                      // 派发（headless 续跑）会被服务端按角色拒绝，选项置灰
+                      // 并写明原因（不写死 harness，U15 后其他 harness 也有
+                      // 主 agent）
+                      const isMasterAgent = a.execs.some(e => e.role === 'master')
                       return (
                         <option
                           key={a.id}
                           value={`agent:${a.id}`}
-                          disabled={!harnessEnabled}
+                          disabled={!harnessEnabled || isMasterAgent}
                           title={
-                            !harnessEnabled
-                              ? `该 agent 的 harness（${a.harness}）未启用`
-                              : hasSession
-                                ? '继续该 agent 上次会话（保留上下文）'
-                                : '该 agent 无历史会话——将新开会话'
+                            isMasterAgent
+                              ? '主 agent（终端会话承载）——不能以后台派发续跑；请在终端中打开它'
+                              : !harnessEnabled
+                                ? `该 agent 的 harness（${a.harness}）未启用`
+                                : hasSession
+                                  ? '继续该 agent 上次会话（保留上下文）'
+                                  : '该 agent 无历史会话——将新开会话'
                           }
                         >
                           {agentDisplayName(a)}（{a.harness}

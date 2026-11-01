@@ -1685,6 +1685,21 @@ pub(crate) fn dispatch_daemon_side(
                     "目标 agent {target} 处于不受控态（pid 存活）——请先强制终止再续跑"
                 ));
             }
+            // F-TERM-198：含 master exec 的 agent 不得以 headless 续跑——
+            // 主 agent 是终端承载（interactive/master），headless 续跑会在
+            // 主 agent 记录上追加带无人值守参数的 Worker exec。按角色判断，
+            // 不写死 harness（U15 后其余 harness 也有主 agent）。
+            Some(agent)
+                if agent
+                    .execs
+                    .iter()
+                    .any(|e| e.role == crate::agents::ExecRole::Master)
+                    && !matches!(mode, crate::spec::LaunchMode::Interactive { .. }) =>
+            {
+                return Err(format!(
+                    "目标 agent {target} 是主 agent（含终端会话 exec）——不能以后台派发续跑；请在终端中打开它或另派子 agent"
+                ));
+            }
             Some(_) => {}
             None => return Err(format!("目标 agent {target} 不存在（可能已被清理）")),
         }
@@ -5446,7 +5461,85 @@ mod tests {
         assert!(prompt.contains("\"blocked\""), "blocked 结局保留：{prompt}");
     }
 
-    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。
+    /// F-TERM-198：以 headless 续跑「含 master exec 的 agent」必须被拒——
+    /// U14 拆掉 claude 闸门后，已退出的主 agent 可被选为续跑目标，launch
+    /// 会成功并在主 agent 记录上追加 Worker/Headless exec（带无人值守
+    /// 参数）。按角色判断（不写死 harness——U15 后其他 harness 也有主
+    /// agent），e2e 走到 launch::start 被拒。
+    #[test]
+    fn headless_resume_of_master_agent_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_script(dir.path(), "f198-m", "exit 0\n");
+        let (runtime, home_path) = setup_dispatch_env(dir.path(), "claude", &program);
+
+        // 预置一个已退出的 claude 主 agent（含 master exec）
+        let master = crate::agents::register_agent(
+            &runtime,
+            "h_test",
+            "claude",
+            crate::agents::NewExec {
+                exec_id: "exec-m-f198".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Interactive,
+                role: crate::agents::ExecRole::Master,
+            },
+        )
+        .unwrap();
+        crate::agents::update_agent_status(
+            &runtime,
+            "h_test",
+            &master.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+
+        let fake = FakeDaemon::new(
+            dispatch_node_get(serde_json::json!([])),
+            dispatch_run_get("pending"),
+            "run-f198",
+        );
+        let rpc = |method: &str, params: serde_json::Value| fake.rpc(method, params);
+        let err = crate::launch::start(
+            &rpc,
+            &crate::launch::LaunchRequest {
+                runtime_dir: &runtime,
+                omt_bin: &dir.path().join("omt-unused"),
+                home_id: "h_test",
+                home_path: &home_path,
+                target: LaunchTarget::Node("t1"),
+                origin: LaunchOrigin::Desktop,
+                harness: "claude",
+                unattended: true,
+                model: None,
+                resume_session: None,
+                target_agent_id: Some(&master.id),
+                parent: None,
+                max_duration: Some(DEFAULT_MAX_DURATION),
+                mode: crate::spec::LaunchMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+                master_dispatch: false,
+            },
+        )
+        .expect_err("headless 续跑主 agent 必须被拒");
+        assert!(err.contains("主 agent"), "拒绝原因要写明主 agent：{err}");
+        // 记录不被污染：master 记录上仍是那一个 exec
+        let file = read_agents_file(&runtime);
+        assert_eq!(file.agents.len(), 1);
+        assert_eq!(file.agents[0].execs.len(), 1, "不得追加 headless exec");
+        assert_eq!(
+            file.agents[0].execs[0].role,
+            crate::agents::ExecRole::Master
+        );
+    }
+
+    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。
     #[test]
     fn dispatch_run_target_rejects_non_startable_run() {
         let dir = tempfile::tempdir().unwrap();
