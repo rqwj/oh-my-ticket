@@ -247,13 +247,14 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-197 | P3 | residual-risk | 测试 | `crates/omt-runtime/tests/exec_master_dispatch.rs:1852` | §124：全量运行时 `real_master_shim_injects_master_marker_not_nested` 失败 1 次，等满 30s 仍无快照，dump 为空。之后单跑 5 次、整个测试二进制跑 6 次、4 路并行 20 次全部通过，历史日志里没有同样的失败。原因未查明，无法判断是否与 `af336be` 有关 | open | — |
 | F-TERM-198 | P2 | gated_auto | 派发/续跑目标 | `crates/omt-exec/src/executor.rs:1665`（`dispatch_daemon_side` 目标校验）、`apps/desktop/src/ExecutionDialog.tsx:351,452` | §126：U14 拆掉 claude 闸门和弹窗过滤后，已退出的 claude 主 agent 可以作为 headless 续跑目标。弹窗选项可选且写着「继续该 agent 上次会话」（探针：`disabled=false`）；服务端目标校验不看角色，`launch::start` 返回 Ok，主 agent 记录上追加一条 Worker / Headless exec，带 `--dangerously-skip-permissions`。修法：服务端拒绝以 headless 续跑含 master exec 的 agent，不按 harness 写死（U15 后其余 harness 也有主 agent）；弹窗同步置灰并写明原因，补 e2e 和 vitest | fixed | `f925210`：dispatch 目标校验新增按**角色**的拒绝——agent 名下任一 exec 为 master 且启动模式非 interactive 即拒（不写死 harness），文案指路终端/另派子 agent；弹窗 idle 选项同步置灰并写明原因。e2e 走到 launch::start 被拒（探针形态：claude 主 agent + headless 续跑 → Ok + 追加 Worker exec），断言拒绝点名主 agent、记录仍只有一个 master exec；vitest 断言主 agent 选项 disabled + 原因含「主 agent/终端」，普通空闲 agent 不受影响 |
 | F-TERM-199 | P3 | testing-gap | 派发弹窗 | `apps/desktop/tests/execution-dialog.spec.tsx:921`、`apps/desktop/src/ExecutionDialog.tsx:476`、`crates/omt-exec/src/executor.rs:5554` | §128：(1) F-TERM-198 的 vitest 守不住弹窗置灰：fixture 主 agent 的 harness 是 claude，但路由里启用的只有 omp，选项本来就因 `!harnessEnabled` 置灰。去掉 `isMasterAgent` 后用例仍通过；把 fixture 改成已启用的 omp 后，同一变异才失败。(2) 主 agent 选项置灰后文字仍是「claude·续跑」，分组标题也写「续跑」，不能续跑的原因只在 `<option>` 的 title 里，原生下拉里是否显示未实测。(3) `executor.rs:5554` 的文档注释被粘贴成同一行两遍 | fixed | `5fa68ed`：(1) fixture 改用路由已启用的 omp——置灰只归因于主 agent 角色；`isMasterAgent` 置 false 的变异实际跑过一次（用例失败、恢复后通过）。(2) 选项文字改「·主 agent·不可后台续跑」（worker 对照仍「·续跑」），optgroup 标题补「；主 agent 不可后台续跑」；断言主 agent 文字不匹配 `·续跑` 且含「不可后台续跑」。(3) executor.rs:5554 重复注释合并 |
-| F-TERM-200 | P1 | gated_auto | U14 失败分类 | `crates/omt-exec/src/executor.rs:887`、`crates/omt-runtime/tests/exec_shim.rs:423` | §131：`classify` 只在 `code == 0` 时采用 agent 失败结论。`is_error` 结果若伴随非 0 退出，真实原因丢失：无 run 时 `Exited(1)` 且 `failureDetail` 为空；run 有待处理项时被 `flag_unclaimed_worker` 改写成「worker 未认领任何项即退出…可重新派发」。探针用假 claude 输出 `is_error:true` 后 `exit 1`，两种结果都复现。真实 claude 的退出码尚未实测，但修法对两种退出码都成立。现有用例写死 `exit 0`，只证明了假设的路径 | fixed | `585cf46`：classify 去掉 exit 0 限定——agent 失败结论任何退出码都采用，且优先于未认领判定（stop/kill 分支仍在它之前）。e2e 两条：假 claude `is_error` 后 `exit 1`，无 run 时 `failureDetail` 是真实错误非空白；有 pending 项时经完整 dispatch 链不被改写成「未认领」。pi/omp 既有用例语义不变。变异：恢复 `exit==0` 限定后两条 e2e 失败 |
+| F-TERM-200 | P1 | gated_auto | U14 失败分类 | `crates/omt-exec/src/executor.rs:887`、`crates/omt-runtime/tests/exec_shim.rs:423` | §131：`classify` 只在 `code == 0` 时采用 agent 失败结论。`is_error` 结果若伴随非 0 退出，真实原因丢失：无 run 时 `Exited(1)` 且 `failureDetail` 为空；run 有待处理项时被 `flag_unclaimed_worker` 改写成「worker 未认领任何项即退出…可重新派发」。探针用假 claude 输出 `is_error:true` 后 `exit 1`，两种结果都复现。真实 claude 的退出码尚未实测，但修法对两种退出码都成立。现有用例写死 `exit 0`，只证明了假设的路径 | fixed（§133：生产代码通过，测试缺口转 F-TERM-207） | `585cf46`：classify 去掉 exit 0 限定——agent 失败结论任何退出码都采用，且优先于未认领判定（stop/kill 分支仍在它之前）。e2e 两条：假 claude `is_error` 后 `exit 1`，无 run 时 `failureDetail` 是真实错误非空白；有 pending 项时经完整 dispatch 链不被改写成「未认领」。pi/omp 既有用例语义不变。变异：恢复 `exit==0` 限定后两条 e2e 失败 |
 | F-TERM-201 | P2 | gated_auto | U14 transcript | `apps/desktop/src/TranscriptView.tsx:259-268`、`crates/omt-harness/src/adapters.rs:394-423` | §131：`tool_result` 配对到本轮最后一个待结果工具，适配器又丢掉了 `tool_use.id` 和 `tool_use_id`。claude 一轮并行多个工具时结果错位。探针：A、B 两个工具依次收到 result-A、result-B(isError)，`/a` 显示 B 的内容和错误态，`/b` 显示 A 的内容。真实结果顺序未实测，但只要不是严格倒序就会错位 | fixed | `9dfe796`：adapter 的 `tool_call`/`tool_result` 分别带 `toolId`（`block.id` / `tool_use_id`）；TranscriptView 优先按 ID 在同轮待结果里配对，无 ID 回退原「最后一个待结果」。adapter 单测 + vitest：A/B 并行工具，结果正序与乱序两种。变异：去掉 ID 配对后乱序用例失败 |
-| F-TERM-202 | P2 | gated_auto | 派发弹窗/知情确认 | `apps/desktop/src/ExecutionDialog.tsx:145,270,309-311` | §131：确认判断用 `effectiveHarness`，「记住」写入却用 `selected`。下拉选 claude 再定向 pi agent，勾选确认和记住后写入的是 `approvalAck.claude`，此后该工作区派发 claude 不再要求确认，而用户从未确认过 `--dangerously-skip-permissions`。这条反向路径由读代码确认；正向探针（选 omp、定向 claude）已复现写入 `approvalAck.omp`、预览请求 omp。`defaultHarness`、`models` 和启动预览同样用错键。代码早于 U14，U14 去掉过滤后才对 claude 可达 | fixed | `eca8fc9`：`approvalAck`/`defaultHarness`/`models`/启动预览全部按实际派发的 harness（`effectiveHarness`）写入与请求。vitest：选 claude 定向 pi agent 并勾记住——断言不写 `approvalAck.claude`、写入 `approvalAck.pi`。变异：恢复 `selected` 键后用例失败 |
-| F-TERM-203 | P3 | testing-gap | U14 失败详情 | `crates/omt-harness/src/adapters.rs:112-116,375,686,760,842` | §131：`error_*` 结果只读 `result`，不读 `errors[]`，探针中真实原因被占位文字替换。`errors[]` 这个形状来自记忆，未实测。两个 fixture 都给 `error_max_turns` 配了 `result` 文本，注释仍写「2.1.310 实测」，而仓库没有 claude 原始样本 | fixed | `f0671d7`：失败详情优先 `result`，其次 `errors[].message` 以「; 」连接，再占位文字；沿用既有 `sanitize_stderr_tail` 脱敏限长。注释改为如实说明形状来自公开文档与假脚本流、仓库没有真实 claude 样本，删掉「2.1.310 实测」。变异：去掉 `errors_detail` 层后 `errors[]` 用例失败 |
-| F-TERM-204 | P3 | gated_auto | U14 transcript | `crates/omt-harness/src/adapters.rs:428`、`crates/omt-exec/src/executor.rs:821,2009`、`transcript_page` | §131：`thinking` 块被丢弃，pi 和 opencode 都输出 `assistant_thinking`。只含 thinking 的事件和 `system/init` 都以 raw 入 jsonl，`transcript_page` 只过滤 `session_header`，所以 `exec__tail` 也会读到这些行。这补充了 F-TERM-193 只影响 Raw 视图的说法 | fixed | `9d32b14`：`thinking` 块映射 `assistant_thinking`（与 pi 的 thinking_end、opencode 的 reasoning 对齐）；adapters 新增 `is_known_noise`（只认 claude 的 system JSON，其他 provider 一律 false），executor 实时 reader 与 raw.log 历史回放两处「空解析回落 raw」加守卫——system/init 不再以 raw 进 jsonl / exec__tail。e2e 另证 session_id 旁路提取不受影响、嗅探不认识的行仍回落 raw（Raw 视图不回归，F-TERM-193 口径不变）。变异×2：删 thinking 分支 → adapter+e2e 失败；去两处守卫 → replay+e2e 失败 |
+| F-TERM-202 | P2 | gated_auto | 派发弹窗/知情确认 | `apps/desktop/src/ExecutionDialog.tsx:145,270,309-311` | §131：确认判断用 `effectiveHarness`，「记住」写入却用 `selected`。下拉选 claude 再定向 pi agent，勾选确认和记住后写入的是 `approvalAck.claude`，此后该工作区派发 claude 不再要求确认，而用户从未确认过 `--dangerously-skip-permissions`。这条反向路径由读代码确认；正向探针（选 omp、定向 claude）已复现写入 `approvalAck.omp`、预览请求 omp。`defaultHarness`、`models` 和启动预览同样用错键。代码早于 U14，U14 去掉过滤后才对 claude 可达 | fixed（§133 追补：`651eb2d`） | `eca8fc9`：`approvalAck`/`defaultHarness`/`models`/启动预览全部按实际派发的 harness（`effectiveHarness`）写入与请求。vitest：选 claude 定向 pi agent 并勾记住——断言不写 `approvalAck.claude`、写入 `approvalAck.pi`。变异：恢复 `selected` 键后用例失败 。§133 追补（651eb2d）：harness_launch_preview 同样按 effectiveHarness 请求，guard 与 effect 依赖同步改——定向 agent 而 selected 空（harness 列表未落地）也能预览；vitest 两条断言预览请求的 harness（空 selected 请求 pi；先选 claude 再定向 pi 时预览仍请求 pi、不请求 claude）。变异：恢复 selected 后两条失败 |
+| F-TERM-203 | P3 | testing-gap | U14 失败详情 | `crates/omt-harness/src/adapters.rs:112-116,375,686,760,842` | §131：`error_*` 结果只读 `result`，不读 `errors[]`，探针中真实原因被占位文字替换。`errors[]` 这个形状来自记忆，未实测。两个 fixture 都给 `error_max_turns` 配了 `result` 文本，注释仍写「2.1.310 实测」，而仓库没有 claude 原始样本 | fixed（§133 追补：`af839f8`） | `f0671d7`：失败详情优先 `result`，其次 `errors[].message` 以「; 」连接，再占位文字；沿用既有 `sanitize_stderr_tail` 脱敏限长。注释改为如实说明形状来自公开文档与假脚本流、仓库没有真实 claude 样本，删掉「2.1.310 实测」。变异：去掉 `errors_detail` 层后 `errors[]` 用例失败 。§133 追补（af839f8）：errors[] 每项同时支持纯字符串与带 message 的对象（独立 review 记忆的形状，均无真实采样），两种形状都有用例。变异：去掉字符串分支后字符串用例失败（占位文字回归） |
+| F-TERM-204 | P3 | gated_auto | U14 transcript | `crates/omt-harness/src/adapters.rs:428`、`crates/omt-exec/src/executor.rs:821,2009`、`transcript_page` | §131：`thinking` 块被丢弃，pi 和 opencode 都输出 `assistant_thinking`。只含 thinking 的事件和 `system/init` 都以 raw 入 jsonl，`transcript_page` 只过滤 `session_header`，所以 `exec__tail` 也会读到这些行。这补充了 F-TERM-193 只影响 Raw 视图的说法 | fixed（§133 追补：`fa8f198`） | `9d32b14`：`thinking` 块映射 `assistant_thinking`（与 pi 的 thinking_end、opencode 的 reasoning 对齐）；adapters 新增 `is_known_noise`（只认 claude 的 system JSON，其他 provider 一律 false），executor 实时 reader 与 raw.log 历史回放两处「空解析回落 raw」加守卫——system/init 不再以 raw 进 jsonl / exec__tail。e2e 另证 session_id 旁路提取不受影响、嗅探不认识的行仍回落 raw（Raw 视图不回归，F-TERM-193 口径不变）。变异×2：删 thinking 分支 → adapter+e2e 失败；去两处守卫 → replay+e2e 失败 。§133 追补（fa8f198）：噪声收窄到 system/init——api_retry 等其他 system 子类型落 raw（parse_claude 的 system 臂收窄，其余走 _ 臂）；只含空文本 thinking（常带 signature）或 redacted_thinking 的行判噪声，不落 raw 也不产空事件；is_known_noise 更名 is_claude_noise（原名与行为不符）并归位。变异×2：恢复全 system 判噪 → api_retry 断言三层用例失败；去掉 assistant 噪声判定 → sig-204 断言三层用例失败 |
 | F-TERM-205 | P3 | residual-risk | U14 用量 | `crates/omt-harness/src/adapters.rs:437` | §131：用量只来自最后的 `result`。没有 `result` 就退出的 claude worker 不记 token 和费用。按记忆，`message.usage` 会在同一消息的多个块上重复，累加前要先看真实样本 | open | — |
 | F-TERM-206 | P3 | residual-risk | U14 MCP 身份 | `crates/omt-exec/src/mcp_injection.rs:151`、`crates/omt-runtime/src/mcp.rs:756-760` | §131：未实测。headless worker 不用 `--strict-mcp-config`，用户自配了 `omt` MCP 时 worker 能看到两个 server。经用户 server 认领时 actor 没有 `/exec:<id>` 后缀，`flag_unclaimed_worker` 可能误报未认领。手工验收要核对认领记录的 actor | open | — |
+| F-TERM-207 | P3 | testing-gap | U14 收尾 | `crates/omt-runtime/tests/exec_shim.rs`（`claude_result_is_error_exit_one_with_run_prefers_real_error`）、`apps/desktop/src/TranscriptView.tsx:270`、`crates/omt-harness/src/adapters.rs:89,168,852,930,959`、`crates/omt-runtime/tests/exec_shim.rs:556` | §133：(1) 该用例的假 claude 不输出 result 行，恢复 exit 0 限定后用例仍通过，§131 要求的场景没有覆盖，§132 写的「两条 e2e 失败」不实。(2) `tool_result` 带 ID 但配不上时回退到最后一个待结果工具，别的工具的结果和错误态会落到无关工具上；只有无 ID 时才应回退。(3) `errors_detail` 和 `is_known_noise` 插在别的函数的文档注释和函数之间，`extract_agent_outcome`、`parse_line_auto` 的注释挂到了新函数上；另有 4 处文档注释被粘贴成同一行两遍 | fixed | `b111b36`、`6076767`、`deadfca`：(1) with-run e2e 的假 claude 真实输出 is_error result 行后 exit 1，断言 failureDetail 含真实错误且不含「未认领」——变异实测：恢复 exit 0 限定后失败，详情恰是「worker 未认领任何项即退出…」改写；另立名字如实的对照用例 claude_unclaimed_worker_exit_one_marks_failed（有输出、不认领、无 result 行、exit 1），变异下仍通过。(2) tool_result 带 toolId 配不上时不再回退顺序配对，独立 raw 呈现，仅无 toolId 时回退。变异：恢复 ?? 回退后用例失败（orphan 结果错配给 B）。(3) errors_detail 移到 extract_agent_outcome 之后、原 doc 归还原函数；修掉 4 处同行重复注释；纯注释/位置调整，无行为变化 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4093,3 +4094,66 @@ exit 0
 2. F-TERM-205、206 维持 open：205 的 `message.usage` 跨块重复与否、206 的双 server 认领 actor 形态都要真实样本，按 §131 留到手工验收后再定。
 
 pi/omp 回归口径：F-TERM-204 的 `is_known_noise` 对 claude 以外的 provider 一律 false，未知行（含 pi/omp 噪声）仍回落 raw；replay 用例显式断言未知行保留 raw。F-TERM-200 的分类改动对 pi/omp 既有用例语义不变（全量 693 过，含 exec_master_dispatch 等 pi/omp e2e）。
+
+### §133. §132 复核（2026-11-01，`9a26f72`）
+
+在 `9a26f72` 的独立 worktree 里验证，review 前后主工作区 HEAD 不变。未启动真实 claude。
+
+结论：不通过，全部是 P3。F-TERM-200、201 的生产代码通过；F-TERM-202、203、204 重开；新增 F-TERM-207。
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `cargo test --workspace` | 693 通过，0 失败，5 ignored；F-TERM-197 这轮未出现 |
+| `cargo fmt --check`、根目录 typecheck、桌面 `pnpm build` | 通过 |
+| 根目录 vitest、桌面 vitest | 447、436 全部通过 |
+
+| Finding | 结果 |
+|---|---|
+| F-TERM-200 | 生产代码通过。探针用假 claude 输出 `is_error` 后 `exit 1`，有待处理项时 `failureDetail` 是真实错误。但恢复 exit 0 限定后，有 run 的用例仍通过，见 F-TERM-207(1) |
+| F-TERM-201 | 通过。去掉按 ID 配对后乱序用例失败。ID 配不上时的回退见 F-TERM-207(2) |
+| F-TERM-202 | **部分未完成**。`approvalAck`、`defaultHarness`、`models` 已改，`approvalAck` 的变异会让用例失败。`harnessLaunchPreview(selected)` 没改，定向其他 harness 的 agent 时详情面板仍显示下拉所选 harness 的启动参数，台账却写了 fixed |
+| F-TERM-203 | **未修到实际形状**。`errors_detail` 只读 `errors[].message`。独立 review 记忆中的形状是 `errors: string[]`，探针 `errors:["real reason: 529 overloaded"]` 仍得到占位文字。§131 台账没有写明形状，这部分是我的交接疏漏。两种形状都要支持 |
+| F-TERM-204 | **部分未完成**。非空 thinking 已映射。`thinking` 为空且带 signature 的块探针结果是空解析、非噪声，整行连同 signature 仍落 raw，`redacted_thinking` 同样。`is_known_noise` 匹配所有 `type == "system"`，不只 init，探针中 `api_retry` 也被判为噪声，会从 jsonl 和 `exec__tail` 消失 |
+
+**空 thinking 的本机证据：** 本项目最近 4 个 Claude Code 会话文件里，2964 条含 thinking 的消息中 2211 条只有 thinking，3081 个 thinking 块有 2632 个文本为空。这是会话文件，不是 stream-json，但足以说明空 thinking 不是罕见情况。
+
+**手工验收调整：** `Terminal::Failed` 不记录退出码，exec 记录和 exit 事件的 code 都为空，所以 §131 的「记录退出码」要另想办法，比如把 harness 配成一个记录退出码的包装脚本。
+
+### §134. §133 修复记录（2026-11-01，`651eb2d..deadfca`）
+
+按 §133 修完 F-TERM-202 残留、203、204 重开项与 F-TERM-207 三点；205、206 不动。全程未启动真实 harness，未运行 GUI，未触碰 `TerminalPane.tsx` / `terminalCache.ts`。台账已更新（202/203/204 标注 §133 追补，207 改 fixed）。
+
+**clippy 实测**（deadfca 提交后、本节写入前）：
+
+```
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking omt-runtime v0.6.6 (…/crates/omt-runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 16s
+exit 0
+```
+
+（期间 clippy 抓到一处新增警告：is_claude_noise doc 列表后的段落没空行分隔——doc_lazy_continuation，已补空行一并收在 deadfca。）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 695 通过，0 失败，5 ignored（§132 为 693） |
+| `cargo fmt --all -- --check` | 通过 |
+| 根目录 `pnpm typecheck` / `pnpm build:daemon` / `pnpm test` | 通过；daemon 构建就绪；447 全过 |
+| 桌面 `pnpm test` / `pnpm build` | 439 全过（§132 为 436，+2 预览用例 +1 配不上 ID 用例）；build 通过 |
+
+| 变异 | 用例与失败原因 |
+|---|---|
+| F-TERM-202：预览恢复 `selected` 请求/guard | `定向 pi agent 时（下拉未选/误选 claude）预览都请求 pi`（无请求超时）与 `先选 claude 再定向 pi agent`（请求了 claude）两条失败 |
+| F-TERM-203：errors_detail 去掉字符串分支 | `claude_result_error_detail_prefers_result_then_errors` 失败——字符串形状拿到占位文字 |
+| F-TERM-204a：噪声恢复全 system（is_claude_noise + parse_claude 两处） | `claude_noise_is_init_system_only_api_retry_stays_raw`（is_claude_noise 误判 + parse 无 raw）、`claude_system_noise_not_raw_in_tail_replay`（api_retry 从 raw 消失）、`claude_thinking_and_init_not_raw_in_live_jsonl`（同）三层失败 |
+| F-TERM-204b：is_claude_noise 去掉 assistant 空 thinking 判定 | `claude_empty_thinking_and_redacted_are_noise_not_raw`（判 false）、replay 与 e2e 的「sig-204 不得以 raw 进流」失败——失败信息里能看到整行 signature |
+| F-TERM-207(1)：classify 恢复 exit 0 限定 | `claude_result_is_error_exit_one_with_run_prefers_real_error` 失败——failureDetail 恰为「worker 未认领任何项即退出，run 仍有待处理项；可重新派发复用该 run」；`claude_result_is_error_exit_one_no_run_records_real_error` 同败；对照用例 `claude_unclaimed_worker_exit_one_marks_failed` 仍通过（如设计） |
+| F-TERM-207(2)：恢复 `??` 顺序回退 | `F-TERM-207(2)：toolId 配不上时不回退顺序配对` 失败——orphan 结果错配给 B（两个工具都保持待结果 = false） |
+
+如实记录三点：
+
+1. F-TERM-207(1) 对照用例的假 claude 首版沿用 `sleep 1; exit 1`——实测落进「起动窗内退出」分支（classify 先于未认领判定，且无输出时 produced_output=false），并非未认领路径。改为输出一行 assistant 文本再 exit 1（绕过起动窗分支 → Exited(1) → flag_unclaimed_worker 改写），用例才真正钉住「未认领判定在 exit 1 下仍工作」。
+2. F-TERM-204 replay 单测的扩展一度没写进去（fmt 重排了锚点、脚本在写盘前断言失败），首轮变异 1 只见 adapter/e2e 两层失败——补上扩展后重跑变异 1，replay 层同样失败，三层齐了。
+3. 空 thinking 的形状（signature 字段、redacted_thinking 的 data 字段）来自公开文档与本机会话文件的非 stream-json 采样，stream-json 实流仍无仓库样本——注释如实注明，待手工验收核对。
