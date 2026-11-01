@@ -302,17 +302,34 @@ mod tests {
         assert!(check_launch(&p, LaunchOrigin::Cli, "pi").is_ok());
         let mcp = check_launch(&p, LaunchOrigin::Mcp, "pi").unwrap_err();
         assert_eq!(mcp.field, "allowFromMcp");
-        // U14：claude 进默认白名单——CLI 与 MCP 派发都放行（无 policy.json
-        // 时 MCP 的 claude 子 agent 不过白名单这一关，allowFromMcp 仍按
-        // check_launch_master 的授权面处理）；白名单外的仍拒
+        // U14：claude 进默认白名单——CLI 派发放行；白名单外的仍拒
         assert!(check_launch(&p, LaunchOrigin::Cli, "claude").is_ok());
-        let claude_mcp = check_launch(&p, LaunchOrigin::Mcp, "claude").unwrap_err();
-        assert_eq!(
-            claude_mcp.field, "allowFromMcp",
-            "MCP 拒的是来源开关而非白名单"
-        );
         let off_list = check_launch(&p, LaunchOrigin::Cli, "unknown-harness").unwrap_err();
         assert_eq!(off_list.field, "harnesses");
+        // F-TERM-196(4)：MCP 派发 claude 子 agent 的真实路径是
+        // check_launch_master（已校验的主 agent，KTD7）——默认策略 +
+        // terminalMasterDispatch 开启时必须放行 claude（无 policy.json 时
+        // 白名单这一关不挡 claude 子 agent）
+        assert!(check_launch_master(
+            &crate::desktop_settings::DesktopSettings {
+                terminal_master_dispatch: true,
+                ..Default::default()
+            },
+            &p,
+            "claude",
+        )
+        .is_ok());
+        // 对照：开关关着仍拒（field=terminalMasterDispatch）
+        assert_eq!(
+            check_launch_master(
+                &crate::desktop_settings::DesktopSettings::default(),
+                &p,
+                "claude",
+            )
+            .unwrap_err()
+            .field,
+            "terminalMasterDispatch"
+        );
         let no_cli = ExecPolicy {
             allow_from_cli: false,
             ..ExecPolicy::default()

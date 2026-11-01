@@ -301,7 +301,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         login_args: &[],
         model_args: &["--model"],
         // claude 的模型列表经 `claude model list`（3.x）——尚未接入（空 =
-        // 不列模型），接入时需真机核对；不影响派发（model 可手输）
+        // 不列模型）。此时桌面弹窗的模型下拉整块隐藏，只能用默认模型；
+        // 不可用模型要由主 agent 经 exec__start 指定
         model_list_args: &[],
         json_args: &["--output-format", "stream-json", "--verbose"],
         resume_args: &["--resume"],
