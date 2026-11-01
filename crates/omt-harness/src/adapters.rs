@@ -429,10 +429,18 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
             if let Some(tokens) = ev["usage"]["input_tokens"].as_u64() {
                 let output = ev["usage"]["output_tokens"].as_u64().unwrap_or(0);
-                // F-BENCH-20：claude 的 usage 是会话累计——cumulative 口径
+                // F-TERM-194：cache_read / cache_creation 也是实际消耗的
+                // token（opencode 的 total 含 cache——跨 harness 对齐）
+                let cache_read = ev["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let cache_creation = ev["usage"]["cache_creation_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                // F-BENCH-20：claude 的 usage 是会话累计——cumulative 口径；
+                // cost 读 total_cost_usd
                 out.push(serde_json::json!({
                     "kind": "usage", "scope": "cumulative",
-                    "tokens": tokens + output, "cost": null,
+                    "tokens": tokens + output + cache_read + cache_creation,
+                    "cost": ev["total_cost_usd"].as_f64(),
                 }));
             }
             out
@@ -728,6 +736,30 @@ mod tests {
         assert_eq!(
             parse_line("claude", "plain"),
             vec![serde_json::json!({ "kind": "raw", "stream": "stdout", "text": "plain" })]
+        );
+    }
+
+    /// F-TERM-194：result 的 usage 计入 cache_read_input_tokens /
+    /// cache_creation_input_tokens（真实形状：12+500+98000 记成 512 是漏算
+    /// cache）；cost 读 total_cost_usd（此前恒 null）。
+    #[test]
+    fn claude_result_usage_counts_cache_and_reads_cost() {
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s","usage":{"input_tokens":12,"output_tokens":500,"cache_read_input_tokens":97000,"cache_creation_input_tokens":1000},"total_cost_usd":0.0209}"#;
+        assert_eq!(
+            parse_line("claude", result),
+            vec![serde_json::json!({
+                "kind": "usage", "scope": "cumulative",
+                "tokens": 98_512u64, "cost": 0.0209
+            })]
+        );
+        // 缺 cache / cost 字段的形态不受影响（cost 为 null）
+        let bare = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s","usage":{"input_tokens":100,"output_tokens":50}}"#;
+        assert_eq!(
+            parse_line("claude", bare),
+            vec![serde_json::json!({
+                "kind": "usage", "scope": "cumulative",
+                "tokens": 150u64, "cost": null
+            })]
         );
     }
 
