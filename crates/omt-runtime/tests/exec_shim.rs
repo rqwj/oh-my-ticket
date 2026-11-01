@@ -383,6 +383,17 @@ exit 0
             && argv.contains(&serde_json::json!("--settings")),
         "headless argv 应带 claude 的 MCP 注入参数：{argv:?}"
     );
+    // F-TERM-196(1)：binaryArgs 是实际 argv（含 MCP 注入参数）——注册快照
+    // 不含 spawn_args，spawn 后必须覆写
+    let recorded_args = &a.execs[0].binary_args;
+    assert!(
+        recorded_args.iter().any(|x| x == "--mcp-config"),
+        "binary_args 应含 --mcp-config：{recorded_args:?}"
+    );
+    assert!(
+        recorded_args.iter().any(|x| x == "--settings"),
+        "binary_args 应含 --settings：{recorded_args:?}"
+    );
     // 事件：session id 归档、统一事件在 jsonl、usage 累计归档
     assert_eq!(
         a.execs[0].harness_session_id.as_deref(),
@@ -509,6 +520,17 @@ fn claude_worker_exit_without_claim_flags_dangling_run() {
         .find_map(|e| e.failure_detail.clone())
         .unwrap_or_default();
     assert!(detail.contains("未认领任何项即退出"), "detail: {detail}");
+    // F-TERM-196(1)：经 launch::start 派发的 headless exec，binaryArgs 记录
+    // 实际 argv（含 MCP 注入参数）——注册快照不含 spawn_args，spawn 后覆写
+    let recorded = settled
+        .execs
+        .last()
+        .map(|e| e.binary_args.clone())
+        .unwrap_or_default();
+    assert!(
+        recorded.iter().any(|x| x == "--mcp-config") && recorded.iter().any(|x| x == "--settings"),
+        "binary_args 应含 --mcp-config/--settings：{recorded:?}"
+    );
     daemon.kill();
 }
 

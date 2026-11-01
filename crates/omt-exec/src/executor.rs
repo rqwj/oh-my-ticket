@@ -525,7 +525,7 @@ impl ExecutionManager {
             pid,
             pgid: pid as i32,
             program: req.program.clone(),
-            args: sanitized_args,
+            args: sanitized_args.clone(),
             cwd: cwd.clone(),
             started_at_epoch_ms,
             raw_log,
@@ -565,6 +565,7 @@ impl ExecutionManager {
         let process_start_id = process_start_identity(pid).ok();
         // P3-ACC-5：pid / 起始身份与 Starting → Running 同一事务落盘——launcher
         // 的就绪握手看到 pid 时状态已是 Running
+        let sanitized_args_cb = sanitized_args.clone();
         let _ = agents::mark_exec_spawned(
             runtime_dir,
             &req.home_id,
@@ -572,6 +573,19 @@ impl ExecutionManager {
             &req.exec_id,
             pid,
             process_start_id,
+        );
+        // F-TERM-196(1)：注册时的 binary_args 是注入前的 dispatch 快照
+        //（不含 MCP spawn_args）——spawn 后用实际 argv（已脱敏）覆写，
+        // 记录与 session_start 事件一致。与交互路径（shim 的 on_spawned，
+        // F-TERM-136）同一语义。
+        let _ = agents::update_exec(
+            runtime_dir,
+            &req.home_id,
+            &req.agent_id,
+            &req.exec_id,
+            |e| {
+                e.binary_args = sanitized_args_cb.clone();
+            },
         );
 
         // F-U2-6：session_start 与 raw/exit 同构——统一携带 seq/ts；
@@ -1810,10 +1824,8 @@ pub(crate) fn dispatch_daemon_side(
         node_id: target.node_id().map(str::to_string),
         run_id: run_id.clone(),
         binary_path: Some(plan.program.display().to_string()),
-        // 与 transcript header 的 session_start args 镜像（含 prompt——
-        // desktop 模板 + run_id，非敏感；secrets 见 sanitize_args 纪律）。
-        // F-TERM-196：注册时尚未注入 MCP spawn_args（shim 侧随后并入并覆
-        // 写，见 shim 的 on_spawned / F-TERM-136 路径）——此值为初始快照
+        // 注册快照（不含 MCP spawn_args）——spawn 后由 F-TERM-196(1) 覆写
+        // 为实际 argv；此值只在 spawn 失败的补偿路径上留下
         binary_args: sanitize_args(&args),
         // F-VIEW3：续跑列表展示本次模型
         model: model.map(str::to_string),
