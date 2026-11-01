@@ -996,6 +996,71 @@ describe('F-TERM-202：知情确认与偏好记忆按实际派发的 harness', (
   })
 })
 
+describe('F-TERM-202：启动预览按实际派发的 harness 请求', () => {
+  it('定向 pi agent、下拉未选任何 harness（selected 空）也要能预览 pi', async () => {
+    const piAgent = makeAgentRecord('agent-pi-202p', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const previews: Array<string | undefined> = []
+    await renderDialog(
+      { agents: [piAgent] },
+      async (cmd: string, args: { harness?: string; method?: string; params?: Record<string, unknown> }) => {
+        // harness_list 挂起不 resolve——mount 的默认选中 effect 不落地，
+        // selected 维持空串（定向 agent 前后的真实竞态窗口）
+        if (cmd === 'harness_list') return new Promise(() => {})
+        if (cmd === 'harness_launch_preview') {
+          previews.push(args?.harness)
+          return { program: '/bin/fake-pi', args: [], envKeys: [], unattendedFlag: [] }
+        }
+        return invokeRoutesOf(baseDialogRoutes())(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    const select = await waitFor(() => {
+      const el = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+      expect([...el.querySelectorAll('option')].some(o => o.value === `agent:${piAgent.id}`)).toBe(true)
+      return el
+    })
+    // 只定向 agent，不选 harness——修复前 guard `!selected` 直接 return，
+    // 预览从不请求
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    fireEvent.click(screen.getByRole('button', { name: '详情' }))
+    await waitFor(() => expect(previews.length).toBeGreaterThanOrEqual(1))
+    expect(previews[0]).toBe('pi')
+  })
+
+  it('先选 claude 再定向 pi agent——预览请求 pi，不请求 claude', async () => {
+    const piAgent = makeAgentRecord('agent-pi-202q', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
+    ]
+    const previews: Array<string | undefined> = []
+    await renderDialog(
+      { agents: [piAgent] },
+      async (cmd: string, args: { harness?: string; method?: string; params?: Record<string, unknown> }) => {
+        if (cmd === 'harness_launch_preview') {
+          previews.push(args?.harness)
+          return { program: '/bin/fake-pi', args: [], envKeys: [], unattendedFlag: [] }
+        }
+        return invokeRoutesOf(baseDialogRoutes(), harnesses)(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '派发' })).toBeTruthy())
+    const select = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+    // 先选 claude（selected='claude'），再定向 pi agent——selected 保持
+    // 'claude' 但实际派发是 pi（effectiveHarness）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    fireEvent.click(screen.getByRole('button', { name: '详情' }))
+    await waitFor(() => expect(previews.length).toBeGreaterThanOrEqual(1))
+    expect(previews[previews.length - 1], '预览按实际派发的 harness 请求').toBe('pi')
+    expect(previews, '定向 agent 后预览不得请求下拉残留的 claude').not.toContain('claude')
+  })
+})
+
 describe('F-TERM-190：后台派发弹窗可选 claude', () => {
   it('claude 出现在 harness 下拉中、可选并渲染知情确认勾选框', async () => {
     const routes = baseDialogRoutes()

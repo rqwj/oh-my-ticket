@@ -261,13 +261,15 @@ export function ExecutionDialog({
     }
   }, [effectiveHarness])
 
-  // 详情展开（或选择变化）：只读启动预览（env 只回键名——secrets 纪律 §3.1）
+  // 详情展开（或选择变化）：只读启动预览（env 只回键名——secrets 纪律 §3.1）。
+  // F-TERM-202：预览按实际派发的 harness（effectiveHarness）请求——定向
+  // agent 时下拉未选（selected 空）也要能预览；依赖同步改
   useEffect(() => {
-    if (!detailOpen || !selected) return
+    if (!detailOpen || !effectiveHarness) return
     let disposed = false
     setPreview(null)
     setPreviewError(null)
-    harnessLaunchPreview(selected)
+    harnessLaunchPreview(effectiveHarness)
       .then(p => {
         if (!disposed) setPreview(p)
       })
@@ -277,7 +279,7 @@ export function ExecutionDialog({
     return () => {
       disposed = true
     }
-  }, [detailOpen, selected])
+  }, [detailOpen, effectiveHarness])
 
   // 标题查找一次建表（成员预览/绑定提示行 O(1) 查询）
   const titleById = useMemo(() => nodeTitlesById(nodes), [nodes])
