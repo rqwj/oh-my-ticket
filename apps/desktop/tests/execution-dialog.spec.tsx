@@ -933,8 +933,13 @@ describe('F-TERM-198：主 agent 不能以后台派发续跑', () => {
     expect(masterOpt!.disabled, '主 agent 选项必须置灰').toBe(true)
     expect(masterOpt!.title).toContain('主 agent')
     expect(masterOpt!.title).toContain('终端')
+    // F-TERM-199(2)：选项文字不得写「续跑」——原生下拉不显示 title，
+    // 文字本身要写明不可后台续跑
+    expect(masterOpt!.textContent).not.toMatch(/·续跑/)
+    expect(masterOpt!.textContent).toContain('不可后台续跑')
     const workerOpt = options.find(o => o.value === `agent:${worker.id}`)
     expect(workerOpt!.disabled, '普通空闲 agent 不受影响').toBe(false)
+    expect(workerOpt!.textContent).toContain('续跑')
   })
 })
 
@@ -967,9 +972,14 @@ describe('F-TERM-190：后台派发弹窗可选 claude', () => {
 })
 
 
-/** F-TERM-198 fixture：已退出的主 agent（含 master exec）。 */
+/**
+ * F-TERM-198 fixture：已退出的主 agent（含 master exec）。harness 用路由里
+ * 已启用的 omp——选项的置灰必须只归因于主 agent 角色，不能被
+ * `!harnessEnabled` 抢先挡住（§128：旧 fixture 用 claude 而路由只启用
+ * omp，删掉 isMasterAgent 用例仍绿）。
+ */
 function idleMasterAgent() {
-  return makeAgentRecord('agent-master-198', 'claude', [
+  return makeAgentRecord('agent-master-198', 'omp', [
     { role: 'master', mode: 'interactive' },
   ])
 }
@@ -977,7 +987,7 @@ function idleMasterAgent() {
 /** F-TERM-198 fixture：已退出的普通 worker agent。 */
 function idleWorkerAgent() {
   return makeAgentRecord('agent-worker-198', 'omp', [
-    { role: 'worker', mode: 'headless' },
+    { role: 'worker', mode: 'interactive' },
   ])
 }
 

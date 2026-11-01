@@ -447,8 +447,10 @@ export function ExecutionDialog({
                   </optgroup>
                 )}
                 {idleAgents.length > 0 && (
-                  // U11：空闲 Agent 可选——定向派发（默认续跑其上次会话）
-                  <optgroup label="空闲 Agent（续跑）">
+                  // U11：空闲 Agent 可选——定向派发（默认续跑其上次会话）。
+                  // F-TERM-199(2)：标题如实——主 agent 在内时它不可续跑
+                  //（置灰），标题不能暗示整组都能续跑
+                  <optgroup label="空闲 Agent（续跑；主 agent 不可后台续跑）">
                     {idleAgents.map(a => {
                       const harnessEnabled = enabledHarnesses.some(h => h.id === a.harness)
                       const hasSession = a.lastSessionId !== null
@@ -475,7 +477,7 @@ export function ExecutionDialog({
                         >
                           {agentDisplayName(a)}（{a.harness}
                           {lastModel ? `·${lastModel}` : ''}
-                          {hasSession ? '·续跑' : '·新开'}）
+                          {isMasterAgent ? '·主 agent·不可后台续跑' : hasSession ? '·续跑' : '·新开'}）
                         </option>
                       )
                     })}

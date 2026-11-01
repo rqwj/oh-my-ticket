@@ -5551,7 +5551,7 @@ mod tests {
         );
     }
 
-    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。
+    /// Q-9：Run 目标在 paused / interrupted / 终态时拒绝，且不 cancel 它。
     #[test]
     fn dispatch_run_target_rejects_non_startable_run() {
         let dir = tempfile::tempdir().unwrap();
