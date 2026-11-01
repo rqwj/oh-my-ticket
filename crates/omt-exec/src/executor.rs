@@ -820,9 +820,9 @@ fn spawn_reader(
             let mut parts = omt_harness::adapters::parse_line(&harness, &line);
             // F-TERM-204/209：provider 已知噪声（claude 的 init/hook/
             // thinking_tokens/allowed 限流/无 tool_result 的 user 等见
-            // is_claude_noise）不回落 raw——此前空解析一律包成 raw 进
+            // is_known_noise）不回落 raw——此前空解析一律包成 raw 进
             // jsonl，exec__tail 也读到
-            if parts.is_empty() && !omt_harness::adapters::is_claude_noise(&harness, &line) {
+            if parts.is_empty() && !omt_harness::adapters::is_known_noise(&harness, &line) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,
@@ -2014,7 +2014,7 @@ pub fn transcript_tail_from(
             let mut parts = omt_harness::adapters::parse_line_auto(body);
             // F-TERM-204/209：历史回放同样跳过已知噪声（嗅探认识但产出
             // 为空的 claude 行——不包成 raw，判定与实时流同源）
-            if parts.is_empty() && !omt_harness::adapters::is_claude_noise("claude", body) {
+            if parts.is_empty() && !omt_harness::adapters::is_known_noise_auto(body) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,

@@ -175,7 +175,7 @@ fn errors_detail(ev: &serde_json::Value) -> Option<String> {
 }
 
 /// F-TERM-204 / F-TERM-209：claude 流里「形状已知但无价值」的事件——
-/// 解析产出为空也不回落 raw。`parse_claude` 的噪声臂与 [`is_claude_noise`]
+/// 解析产出为空也不回落 raw。`parse_claude` 的噪声臂与 [`is_known_noise`]
 /// 共用本判定（同一处定义，实时读取与历史回放口径一致）。形状为 §136
 /// 实测（claude 2.1.316，exec-11213-{1,7,9} 的 raw.log）：
 /// - `system`：`init`（session_id 由 [`extract_session_id`] 旁路提取）、
@@ -212,22 +212,36 @@ fn claude_event_noise(ev: &serde_json::Value) -> bool {
     }
 }
 
-/// F-TERM-204：这行 JSON 是否为 claude 的**已知噪声**——解析产出为空
-/// 也不回落 raw（消费方据此跳过「空解析回落 raw」，噪声不再进入 jsonl /
-/// exec__tail）。判定见 [`claude_event_noise`]（与 parse_claude 同源）。
-/// 其他 provider 一律 false：pi/omp 的噪声行维持回落 raw 的现状
-///（F-TERM-193 的口径不变）。
-pub fn is_claude_noise(provider: &str, line: &str) -> bool {
-    if provider != "claude" {
+/// U14A C1（F-TERM-204 泛化）：这行 JSON 是否为该 provider 的**已知
+/// 噪声**——解析产出为空也不回落 raw（消费方据此跳过「空解析回落
+/// raw」，噪声不再进入 jsonl / exec__tail）。claude 分支保持既有口径
+///（[`claude_event_noise`]，与 parse_claude 同源）；codex 分支在 C2 随
+/// `parse_codex` 接入。其他 provider 一律 false——pi/omp 的噪声行维持
+/// 回落 raw 的现状（F-TERM-193 的口径不变）。
+pub fn is_known_noise(provider: &str, line: &str) -> bool {
+    if !matches!(provider, "claude" | "codex") {
         return false;
     }
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(trimmed)
-        .ok()
-        .is_some_and(|ev| claude_event_noise(&ev))
+    let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    match provider {
+        "claude" => claude_event_noise(&ev),
+        // C2 接入：codex_event_noise(&ev)
+        _ => false,
+    }
+}
+
+/// U14A C1：历史回放（raw.log 嗅探，无 provider 上下文）的已知噪声
+/// 判定——claude 或 codex 的噪声形状（parse_line_auto 嗅探认识但产出
+/// 为空的行）。**不含 pi 族**：pi/omp 的噪声行维持回落 raw（F-TERM-193
+/// 口径不变）。codex 一项在 C2 随 parse_codex 接入。
+pub fn is_known_noise_auto(line: &str) -> bool {
+    is_known_noise("claude", line)
 }
 
 /// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
@@ -718,17 +732,17 @@ mod tests {
     #[test]
     fn claude_noise_is_init_system_only_api_retry_stays_raw() {
         let init = r#"{"type":"system","subtype":"init","session_id":"s","cwd":"/ws"}"#;
-        assert!(is_claude_noise("claude", init));
+        assert!(is_known_noise("claude", init));
         assert_eq!(parse_line("claude", init), Vec::<serde_json::Value>::new());
         let retry = r#"{"type":"system","subtype":"api_retry","session_id":"s"}"#;
-        assert!(!is_claude_noise("claude", retry), "api_retry 不是噪声");
+        assert!(!is_known_noise("claude", retry), "api_retry 不是噪声");
         let parsed = parse_line("claude", retry);
         assert_eq!(parsed.len(), 1, "api_retry 要落 raw：{parsed:?}");
         assert_eq!(parsed[0]["kind"], "raw");
         // 其他 provider / 非 JSON / 正常 assistant：不是噪声
-        assert!(!is_claude_noise("pi", init));
-        assert!(!is_claude_noise("claude", "plain line"));
-        assert!(!is_claude_noise(
+        assert!(!is_known_noise("pi", init));
+        assert!(!is_known_noise("claude", "plain line"));
+        assert!(!is_known_noise(
             "claude",
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#
         ));
@@ -743,7 +757,7 @@ mod tests {
     fn claude_noise_hook_rate_limit_and_user_text() {
         // system/hook_started：噪声（真实形状：type/subtype/session_id）
         let hook_started = r#"{"type":"system","subtype":"hook_started","session_id":"<sid>"}"#;
-        assert!(is_claude_noise("claude", hook_started));
+        assert!(is_known_noise("claude", hook_started));
         assert_eq!(
             parse_line("claude", hook_started),
             Vec::<serde_json::Value>::new()
@@ -751,16 +765,16 @@ mod tests {
         // system/hook_response：exit_code 0 噪声；非 0 保留 raw
         let hook_ok =
             r#"{"type":"system","subtype":"hook_response","exit_code":0,"session_id":"<sid>"}"#;
-        assert!(is_claude_noise("claude", hook_ok));
+        assert!(is_known_noise("claude", hook_ok));
         let hook_fail =
             r#"{"type":"system","subtype":"hook_response","exit_code":2,"session_id":"<sid>"}"#;
-        assert!(!is_claude_noise("claude", hook_fail));
+        assert!(!is_known_noise("claude", hook_fail));
         let parsed = parse_line("claude", hook_fail);
         assert_eq!(parsed.len(), 1, "失败的 hook_response 保留 raw：{parsed:?}");
         assert_eq!(parsed[0]["kind"], "raw");
         // system/thinking_tokens：噪声（实测 exec-11213-9 有 23 行）
         let tokens = r#"{"type":"system","subtype":"thinking_tokens","session_id":"<sid>"}"#;
-        assert!(is_claude_noise("claude", tokens));
+        assert!(is_known_noise("claude", tokens));
         assert_eq!(
             parse_line("claude", tokens),
             Vec::<serde_json::Value>::new()
@@ -768,13 +782,13 @@ mod tests {
         // rate_limit_event：status=allowed 噪声；其他 status 保留 raw。
         // 真实形状带 session_id（§138 核对：4 行样本全部带，另有 uuid）
         let rl_allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793535000},"session_id":"<sid>","uuid":"<uuid>"}"#;
-        assert!(is_claude_noise("claude", rl_allowed));
+        assert!(is_known_noise("claude", rl_allowed));
         assert_eq!(
             parse_line("claude", rl_allowed),
             Vec::<serde_json::Value>::new()
         );
         let rl_blocked = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"blocked"},"session_id":"<sid>"}"#;
-        assert!(!is_claude_noise("claude", rl_blocked));
+        assert!(!is_known_noise("claude", rl_blocked));
         let parsed = parse_line("claude", rl_blocked);
         assert_eq!(
             parsed.len(),
@@ -784,20 +798,20 @@ mod tests {
         // 不含 tool_result 的 user 行（子 agent 文本回显，带
         // parent_tool_use_id）：噪声
         let user_text = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<子 agent 回显>"}]},"parent_tool_use_id":"toolu_<redacted>","session_id":"<sid>"}"#;
-        assert!(is_claude_noise("claude", user_text));
+        assert!(is_known_noise("claude", user_text));
         assert_eq!(
             parse_line("claude", user_text),
             Vec::<serde_json::Value>::new()
         );
         // user 带 tool_result：既有行为不变（产出 tool_result 事件）
         let user_tr = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"session_id":"<sid>"}"#;
-        assert!(!is_claude_noise("claude", user_tr));
+        assert!(!is_known_noise("claude", user_tr));
         assert!(parse_line("claude", user_tr)
             .iter()
             .any(|e| e["kind"] == "tool_result"));
         // system/task_*（实测 exec-11213-7）：保留 raw
         let task_started = r#"{"type":"system","subtype":"task_started","session_id":"<sid>"}"#;
-        assert!(!is_claude_noise("claude", task_started));
+        assert!(!is_known_noise("claude", task_started));
         assert_eq!(parse_line("claude", task_started)[0]["kind"], "raw");
     }
 
@@ -812,16 +826,16 @@ mod tests {
             parse_line("claude", empty_thinking),
             Vec::<serde_json::Value>::new()
         );
-        assert!(is_claude_noise("claude", empty_thinking));
+        assert!(is_known_noise("claude", empty_thinking));
         let redacted = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"redacted_thinking","data":"ZW1wdHk="}]},"session_id":"s"}"#;
         assert_eq!(
             parse_line("claude", redacted),
             Vec::<serde_json::Value>::new()
         );
-        assert!(is_claude_noise("claude", redacted));
+        assert!(is_known_noise("claude", redacted));
         // 混入 text 块：正常行——有事件产出，不是噪声
         let mixed = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-1"},{"type":"text","text":"hi"}]},"session_id":"s"}"#;
-        assert!(!is_claude_noise("claude", mixed));
+        assert!(!is_known_noise("claude", mixed));
         assert_eq!(parse_line("claude", mixed).len(), 1);
     }
 
