@@ -4347,3 +4347,41 @@ exit 0
 **§139 的偶发失败：** 根目录 vitest 与 clippy、workspace 测试并行时失败 1 个用例，用例名未捕获。这轮串行运行 447 全过，无法确认是哪个用例，继续观察。
 
 **派发弹窗手工确认（2026-11-01，追加）：** 通过。harness 下拉的 `Harness` 组和 `空闲 Agent（续跑；主 agent 不可后台续跑）` 组标题完整。claude 和 pi 的 master 都显示「主 agent·不可后台续跑」且置灰，worker 可选，没有会话的 Agent 24 显示「新开」，最长的 `Agent 34（claude·no-such-model-u14·续跑）` 没有撑破。下拉框是原生控件，列出 35 个空闲 agent，历史多时会很长，这不是 U14 的问题，不处理。U14 手工验收全部完成。
+
+### §141. U14A C1 实施记录（2026-11-02，`178ed55..beb7a9a`）
+
+阶段 D 范围调整：U14A（codex 接入）插在 U15 之前，计划见 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md`（C0 spike 已完成，S2/S5/S6 通过）。C1 三个提交，本身不接入 codex，现有四家行为不变。全程未运行真实 codex（连 --help 也未运行）、未运行 GUI、未触碰 `TerminalPane.tsx` / `terminalCache.ts`。
+
+| 单元 | commit | 内容 |
+|---|---|---|
+| C1-1 | `178ed55` | `is_claude_noise` 改名 `is_known_noise` 并按 provider 分派（claude 分支口径不变，codex 留 C2）；executor 回放改 provider 无关的 `is_known_noise_auto`（claude 或 codex，不含 pi 族） |
+| C1-2 | `a1a4e1d` | `McpInjection` 新增 `ConfigArgs{spawn_args}`（codex 的 `-c` 形态，C4 接入）——不写文件，release/启动 sweep 空操作；`AdditionalArgs` 的两路径字段保持必填 |
+| C1-3 | `beb7a9a` | `HarnessDescriptor.master_unsupported`（四家 None）+ `check_interactive_supported` 纯函数 + `launch::start` Interactive 分支硬闸；`harness_list` / `HarnessEntry` 投影 `masterUnsupported`；「打开终端」菜单与「进入会话」（接管）置灰显示原因，「继续执行」（headless）不受影响 |
+
+**clippy 实测**（beb7a9a 提交后、本节写入前）：
+
+```
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking omt-runtime v0.6.6 (…/crates/omt-runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 31s
+exit 0
+```
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 699 通过，0 失败，5 ignored（A1 基线 697，+2） |
+| `cargo fmt --all -- --check` | 通过 |
+| 根目录 `pnpm typecheck` / `pnpm build:daemon` / `pnpm test` | 通过；daemon 构建就绪；447 全过（不低于基线） |
+| 桌面 `pnpm test` / `pnpm build` | 446 全过（A1 基线 443，+3）；build 通过 |
+
+| 变异 | 用例与失败原因 |
+|---|---|
+| C1-3：`check_interactive_supported` 恒 Ok | `master_unsupported_gates_interactive_mode` 失败——Err(原因) 变 Ok(()) |
+| C1-3：「打开终端」菜单去掉 masterUnsupported 置灰 | `U14A C1：masterUnsupported 的 harness 在「打开终端」菜单置灰并显示原因；正常 harness 不受影响` 失败——置灰断言 expected true 收 false |
+| C1-3：`takeoverEntry` 去掉 harness 判定 | `U14A C1：harness 不支持主 agent——「进入会话」置灰显示原因；「继续执行」不受影响` 失败——toBeDisabled 不成立 |
+
+如实记录两点：
+
+1. C1-1（噪声判定改名/泛化）与 C1-2（ConfigArgs）无行为变化，按计划未做变异——回归面是既实用例全过（harness 85、exec 278→279，含改名后的全部 claude 噪声用例）。
+2. `launch::start` 的 Interactive 硬闸在 C1 没有对应用例（去掉闸门后 C1 用例不失败）——三条后端路径（主 agent 启动/接管/交互恢复）的 e2e 按计划放 C3，用注册后的真实 codex 条目覆盖；届时一并变异验证。
