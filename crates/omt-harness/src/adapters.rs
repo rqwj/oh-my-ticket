@@ -174,15 +174,47 @@ fn errors_detail(ev: &serde_json::Value) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
+/// F-TERM-204 / F-TERM-209：claude 流里「形状已知但无价值」的事件——
+/// 解析产出为空也不回落 raw。`parse_claude` 的噪声臂与 [`is_claude_noise`]
+/// 共用本判定（同一处定义，实时读取与历史回放口径一致）。形状为 §136
+/// 实测（claude 2.1.316，exec-11213-{1,7,9} 的 raw.log）：
+/// - `system`：`init`（session_id 由 [`extract_session_id`] 旁路提取）、
+///   `hook_started`、`thinking_tokens`；`hook_response` 仅 `exit_code == 0`。
+///   **其余子类型不是噪声**——api_retry、task_*、失败的 hook_response
+///   保留 raw；
+/// - `rate_limit_event`：`rate_limit_info.status == "allowed"`；其他
+///   status 保留 raw；
+/// - `user`：content 里没有任何 tool_result 块（子 agent 的文本回显）；
+/// - `assistant`：只含空文本 thinking 块（常带 signature）或
+///   `redacted_thinking`——没有可输出的事件，整行（含 signature）不得
+///   落 raw。
+fn claude_event_noise(ev: &serde_json::Value) -> bool {
+    match ev["type"].as_str().unwrap_or_default() {
+        "system" => match ev["subtype"].as_str().unwrap_or_default() {
+            "init" | "hook_started" | "thinking_tokens" => true,
+            "hook_response" => ev["exit_code"].as_i64() == Some(0),
+            _ => false,
+        },
+        "rate_limit_event" => ev["rate_limit_info"]["status"].as_str() == Some("allowed"),
+        "user" => ev["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().all(|b| b["type"] != "tool_result")),
+        "assistant" => ev["message"]["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|b| {
+                    let ty = b["type"].as_str().unwrap_or_default();
+                    ty == "redacted_thinking"
+                        || (ty == "thinking"
+                            && b["thinking"].as_str().unwrap_or_default().is_empty())
+                })
+        }),
+        _ => false,
+    }
+}
+
 /// F-TERM-204：这行 JSON 是否为 claude 的**已知噪声**——解析产出为空
 /// 也不回落 raw（消费方据此跳过「空解析回落 raw」，噪声不再进入 jsonl /
-/// exec__tail）。§133 复核后只认两类：
-/// - `system` 且 `subtype == "init"`（session_id 由 [`extract_session_id`]
-///   旁路提取）；**其他 system 子类型（如 api_retry）不是噪声**，保留 raw；
-/// - `assistant` 消息只含空文本 thinking 块（常带 signature）或
-///   `redacted_thinking`——形状被识别但没有可输出的事件，整行（含
-///   signature）不得落 raw。
-///
+/// exec__tail）。判定见 [`claude_event_noise`]（与 parse_claude 同源）。
 /// 其他 provider 一律 false：pi/omp 的噪声行维持回落 raw 的现状
 ///（F-TERM-193 的口径不变）。
 pub fn is_claude_noise(provider: &str, line: &str) -> bool {
@@ -193,24 +225,9 @@ pub fn is_claude_noise(provider: &str, line: &str) -> bool {
     if !trimmed.starts_with('{') {
         return false;
     }
-    let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return false;
-    };
-    if ev["type"] == "system" {
-        return ev["subtype"] == "init";
-    }
-    if ev["type"] == "assistant" {
-        return ev["message"]["content"].as_array().is_some_and(|blocks| {
-            !blocks.is_empty()
-                && blocks.iter().all(|b| {
-                    let ty = b["type"].as_str().unwrap_or_default();
-                    ty == "redacted_thinking"
-                        || (ty == "thinking"
-                            && b["thinking"].as_str().unwrap_or_default().is_empty())
-                })
-        });
-    }
-    false
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|ev| claude_event_noise(&ev))
 }
 
 /// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
@@ -253,6 +270,12 @@ pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
         return parse_claude(&ev);
     }
     if matches!(t, "system" | "result") && ev.get("session_id").is_some() {
+        return parse_claude(&ev);
+    }
+    // F-TERM-209：rate_limit_event 是 claude 专有形状（不带 session_id，
+    // 靠 rate_limit_info 识别）——路由进 parse_claude，噪声判定与实时流
+    // 同源；非 allowed 落 raw
+    if t == "rate_limit_event" && ev.get("rate_limit_info").is_some() {
         return parse_claude(&ev);
     }
     vec![raw_event(trimmed)]
@@ -539,10 +562,13 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
             }
             out
         }
-        // system 里只有 init 是已知噪声（session_id 由 extract_session_id
-        // 旁路提取，不进 transcript）；§133 复核：其他 system 子类型
-        //（如 api_retry）落 raw 便于排查，不得从 jsonl / exec__tail 消失
-        "system" if ev["subtype"] == "init" => Vec::new(),
+        // system 噪声判定与 is_claude_noise 同源（[claude_event_noise]：
+        // init / hook_started / thinking_tokens / 成功的 hook_response）；
+        // 其余子类型（api_retry、task_*、失败的 hook_response）落 raw
+        // 便于排查，不得从 jsonl / exec__tail 消失
+        "system" if claude_event_noise(ev) => Vec::new(),
+        // F-TERM-209：allowed 的限流通知是噪声；其他 status 落 raw
+        "rate_limit_event" if claude_event_noise(ev) => Vec::new(),
         _ => {
             let text = ev.to_string();
             vec![raw_event(&text)]
@@ -705,6 +731,73 @@ mod tests {
             "claude",
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#
         ));
+    }
+
+    /// F-TERM-209：真实流噪声（§136 实测，claude 2.1.316，exec-11213-{1,7,9}
+    /// 的 raw.log，键骨架保留、值已脱敏）：成功的 hook_started /
+    /// hook_response、thinking_tokens、status=allowed 的 rate_limit_event、
+    /// 不含 tool_result 的 user 行——不再落 raw；失败的 hook_response、
+    /// 其他 status 的 rate_limit_event 保留 raw。
+    #[test]
+    fn claude_noise_hook_rate_limit_and_user_text() {
+        // system/hook_started：噪声（真实形状：type/subtype/session_id）
+        let hook_started = r#"{"type":"system","subtype":"hook_started","session_id":"<sid>"}"#;
+        assert!(is_claude_noise("claude", hook_started));
+        assert_eq!(
+            parse_line("claude", hook_started),
+            Vec::<serde_json::Value>::new()
+        );
+        // system/hook_response：exit_code 0 噪声；非 0 保留 raw
+        let hook_ok =
+            r#"{"type":"system","subtype":"hook_response","exit_code":0,"session_id":"<sid>"}"#;
+        assert!(is_claude_noise("claude", hook_ok));
+        let hook_fail =
+            r#"{"type":"system","subtype":"hook_response","exit_code":2,"session_id":"<sid>"}"#;
+        assert!(!is_claude_noise("claude", hook_fail));
+        let parsed = parse_line("claude", hook_fail);
+        assert_eq!(parsed.len(), 1, "失败的 hook_response 保留 raw：{parsed:?}");
+        assert_eq!(parsed[0]["kind"], "raw");
+        // system/thinking_tokens：噪声（实测 exec-11213-9 有 23 行）
+        let tokens = r#"{"type":"system","subtype":"thinking_tokens","session_id":"<sid>"}"#;
+        assert!(is_claude_noise("claude", tokens));
+        assert_eq!(
+            parse_line("claude", tokens),
+            Vec::<serde_json::Value>::new()
+        );
+        // rate_limit_event：status=allowed 噪声；其他 status 保留 raw。
+        // 真实形状不带 session_id（rate_limit_info 直挂顶层）
+        let rl_allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793535000}}"#;
+        assert!(is_claude_noise("claude", rl_allowed));
+        assert_eq!(
+            parse_line("claude", rl_allowed),
+            Vec::<serde_json::Value>::new()
+        );
+        let rl_blocked = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"blocked"}}"#;
+        assert!(!is_claude_noise("claude", rl_blocked));
+        let parsed = parse_line("claude", rl_blocked);
+        assert_eq!(
+            parsed.len(),
+            1,
+            "非 allowed 的 rate_limit_event 保留 raw：{parsed:?}"
+        );
+        // 不含 tool_result 的 user 行（子 agent 文本回显，带
+        // parent_tool_use_id）：噪声
+        let user_text = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<子 agent 回显>"}]},"parent_tool_use_id":"toolu_<redacted>","session_id":"<sid>"}"#;
+        assert!(is_claude_noise("claude", user_text));
+        assert_eq!(
+            parse_line("claude", user_text),
+            Vec::<serde_json::Value>::new()
+        );
+        // user 带 tool_result：既有行为不变（产出 tool_result 事件）
+        let user_tr = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"session_id":"<sid>"}"#;
+        assert!(!is_claude_noise("claude", user_tr));
+        assert!(parse_line("claude", user_tr)
+            .iter()
+            .any(|e| e["kind"] == "tool_result"));
+        // system/task_*（实测 exec-11213-7）：保留 raw
+        let task_started = r#"{"type":"system","subtype":"task_started","session_id":"<sid>"}"#;
+        assert!(!is_claude_noise("claude", task_started));
+        assert_eq!(parse_line("claude", task_started)[0]["kind"], "raw");
     }
 
     /// F-TERM-204（§133 复核）：只含空文本 thinking 块（常带 signature）

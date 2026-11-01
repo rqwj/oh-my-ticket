@@ -818,8 +818,10 @@ fn spawn_reader(
             // U12：JSON 事件流 → 统一事件（adapters.rs；解析失败/未知
             // harness 一律回落 raw——契约是降级保证可用）
             let mut parts = omt_harness::adapters::parse_line(&harness, &line);
-            // F-TERM-204：provider 已知噪声（claude 的 system/init）不回落
-            // raw——此前空解析一律包成 raw 进 jsonl，exec__tail 也读到
+            // F-TERM-204/209：provider 已知噪声（claude 的 init/hook/
+            // thinking_tokens/allowed 限流/无 tool_result 的 user 等见
+            // is_claude_noise）不回落 raw——此前空解析一律包成 raw 进
+            // jsonl，exec__tail 也读到
             if parts.is_empty() && !omt_harness::adapters::is_claude_noise(&harness, &line) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
@@ -2010,8 +2012,8 @@ pub fn transcript_tail_from(
             // U12：结构化模式下 raw.log 里是 JSON 行——嗅探解析回结构化
             // 事件（与实时流一致的历史回放）；非 JSON/嗅探不认识 → raw
             let mut parts = omt_harness::adapters::parse_line_auto(body);
-            // F-TERM-204：历史回放同样跳过已知噪声（claude system/init 嗅探
-            // 认识但产出为空——不包成 raw）
+            // F-TERM-204/209：历史回放同样跳过已知噪声（嗅探认识但产出
+            // 为空的 claude 行——不包成 raw，判定与实时流同源）
             if parts.is_empty() && !omt_harness::adapters::is_claude_noise("claude", body) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
@@ -5902,6 +5904,18 @@ mod tests {
                 "\n",
                 r#"[stdout] {"type":"system","subtype":"api_retry","session_id":"s204"}"#,
                 "\n",
+                r#"[stdout] {"type":"system","subtype":"hook_started","session_id":"s204"}"#,
+                "\n",
+                r#"[stdout] {"type":"system","subtype":"hook_response","exit_code":0,"session_id":"s204"}"#,
+                "\n",
+                r#"[stdout] {"type":"system","subtype":"hook_response","exit_code":2,"session_id":"s204"}"#,
+                "\n",
+                r#"[stdout] {"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793535000}}"#,
+                "\n",
+                r#"[stdout] {"type":"rate_limit_event","rate_limit_info":{"status":"blocked"}}"#,
+                "\n",
+                r#"[stdout] {"type":"user","message":{"role":"user","content":[{"type":"text","text":"child-echo"}]},"parent_tool_use_id":"toolu-x","session_id":"s204"}"#,
+                "\n",
                 "[stdout] plain-note-line\n",
             ),
         )
@@ -5913,10 +5927,25 @@ mod tests {
             .filter_map(|e| e["text"].as_str())
             .collect();
         assert!(
+            raw_texts.iter().all(|t| {
+                !t.contains("\"subtype\":\"init\"")
+                    && !t.contains("sig-204")
+                    && !t.contains("hook_started")
+                    && !t.contains("\"exit_code\":0")
+                    && !t.contains("\"status\":\"allowed\"")
+                    && !t.contains("child-echo")
+            }),
+            "已知噪声（init/空 thinking/成功 hook/allowed 限流/子 agent 文本回显）不得以 raw 进回放：{raw_texts:?}"
+        );
+        assert!(
+            raw_texts.iter().any(|t| t.contains("\"exit_code\":2")),
+            "失败的 hook_response 必须保留 raw：{raw_texts:?}"
+        );
+        assert!(
             raw_texts
                 .iter()
-                .all(|t| { !t.contains("\"subtype\":\"init\"") && !t.contains("sig-204") }),
-            "init 与空 thinking 行（含 signature）不得以 raw 进回放：{raw_texts:?}"
+                .any(|t| t.contains("\"status\":\"blocked\"")),
+            "非 allowed 的 rate_limit_event 必须保留 raw：{raw_texts:?}"
         );
         assert!(
             events
