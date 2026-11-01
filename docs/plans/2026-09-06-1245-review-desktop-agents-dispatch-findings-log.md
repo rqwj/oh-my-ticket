@@ -243,8 +243,9 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-193 | P3 | advisory | 执行面/事件流 | `crates/omt-exec/src/executor.rs:806-813`、`adapters.rs:25` | §124：`parse_line` 约定空结果是「已知噪声，静默忽略」，`spawn_reader` 却把空结果转成 raw 事件。U14 之前已存在：验收环境 pi 的 jsonl 里有 2556 条 `message_update`，还有 `session`、`message_start` 等 raw 事件，与「绝不透传进 transcript」的注释不符。claude 的 init 和纯 thinking 消息同样会落盘。普通视图过滤 JSON 形状的 raw，所以用户只在 Raw 视图看到 | open | — |
 | F-TERM-194 | P3 | gated_auto | 流适配器/用量 | `crates/omt-harness/src/adapters.rs:411`（`parse_claude`） | §124：tokens 只算 input + output，漏掉 cache_read 和 cache_creation；`cost` 恒为 null，忽略 `total_cost_usd`。探针：12 + 500 + cache 98000 记成 512。opencode 的 total 含 cache，跨 harness 对比会失真。目前只影响 transcript 用量行和 bench | fixed | `7154eff`：usage 计入 `cache_read_input_tokens` / `cache_creation_input_tokens`（12+500+98000 → 98512），cost 读 `total_cost_usd`。fixture 含 cache 形态与裸形态（旧代码 512/null，失败） |
 | F-TERM-195 | P3 | advisory | 流适配器/结论 | `crates/omt-harness/src/adapters.rs`（`extract_agent_outcome`） | §124：只看 `is_error`。`subtype` 为 `error_*` 但 `is_error` 为 false 或缺失时判 Succeeded（探针确认）。真实 claude 是否会这样输出未验证，顺手加固成本很低 | fixed | `26ad3c3`：`subtype` 以 `error_` 开头也判失败（is_error 缺省/false 均命中）；无 result 文本用占位 detail；success 形态不变。用例覆盖缺省/false/占位/成功四形态 |
-| F-TERM-196 | P3 | testing-gap | U14 收尾 | 多处 | §124：(1) headless exec 的 `binaryArgs` 不含 MCP 注入参数，登记值与实际 argv 不一致；(2) `exec_pty.rs:1015` 和 `adapters.rs` 的 F-TERM-145 文档注释被改乱，`exec_pty.rs` 用例注释的「此前恒空」与台账矛盾；(3) `docs/runtime/operations.md:65`、`local_tools.rs:44`、`harness.rs` 的「U14 回填」注释已过期；(4) 计划要求的「无 policy.json 时 MCP 派发 claude 过白名单」没有用例，`policy.rs` 只测了 CLI；(5) handoff 要求脱敏和限长，e2e 只断言了 contains；(6) 注释称 fixture 是 2.1.310 实测，但仓库没有 claude 原始采样，`error_max_turns` 配 result 文本的样例来源存疑 | fixed | `bbe36cd`：六项——(1) 注册点 binary_args 注明是注入前快照（实际 argv 由 shim 覆写，F-TERM-136）；(2/3) exec_pty 与 adapters 的重复注释行合并、exec_pty「此前恒空」措辞更正、harness.rs 两处「U14 回填」注释更新、operations.md 默认白名单补 claude；(4) policy 测试补 MCP 来源用例（无 policy.json 时 claude 过白名单，拒也只拒 allowFromMcp）；(5) is_error e2e 补脱敏（sk-secret 不落档）与限长（<1000 字符）断言；(6) error_during_execution fixture 注明为构造样本，真实形状待手工验收 |
+| F-TERM-196 | P3 | testing-gap | U14 收尾 | 多处 | §124：(1) headless exec 的 `binaryArgs` 不含 MCP 注入参数，登记值与实际 argv 不一致；(2) `exec_pty.rs:1015` 和 `adapters.rs` 的 F-TERM-145 文档注释被改乱，`exec_pty.rs` 用例注释的「此前恒空」与台账矛盾；(3) `docs/runtime/operations.md:65`、`local_tools.rs:44`、`harness.rs` 的「U14 回填」注释已过期；(4) 计划要求的「无 policy.json 时 MCP 派发 claude 过白名单」没有用例，`policy.rs` 只测了 CLI；(5) handoff 要求脱敏和限长，e2e 只断言了 contains；(6) 注释称 fixture 是 2.1.310 实测，但仓库没有 claude 原始采样，`error_max_turns` 配 result 文本的样例来源存疑 | fixed | (1) `35e823b`：executor 在 mark_exec_spawned 后用实际 argv（已脱敏，含 MCP 注入参数）覆写 binary_args——注册快照只在 spawn 失败补偿路径留下；注册点错误注释（声称 shim 会覆写 headless）一并更正。e2e 在真实 dispatch 链（daemon+CLI，快照/实际有差的路径）断言记录含 --mcp-config/--settings，覆写删除后失败（记录止于 prompt）。(4) `9c447fc`：断言改为 check_launch_master——默认策略 + terminalMasterDispatch 开启放行 claude、开关关闭拒（field=terminalMasterDispatch），含义不清的注释改为真实路由说明。(3) 同一提交：harness.rs 去掉「model 可手输」，如实写弹窗下拉隐藏、不可用模型由主 agent 经 exec__start 指定。(2)(5)(6) §125 已过 |
 | F-TERM-197 | P3 | residual-risk | 测试 | `crates/omt-runtime/tests/exec_master_dispatch.rs:1852` | §124：全量运行时 `real_master_shim_injects_master_marker_not_nested` 失败 1 次，等满 30s 仍无快照，dump 为空。之后单跑 5 次、整个测试二进制跑 6 次、4 路并行 20 次全部通过，历史日志里没有同样的失败。原因未查明，无法判断是否与 `af336be` 有关 | open | — |
+| F-TERM-198 | P2 | gated_auto | 派发/续跑目标 | `crates/omt-exec/src/executor.rs:1665`（`dispatch_daemon_side` 目标校验）、`apps/desktop/src/ExecutionDialog.tsx:351,452` | §126：U14 拆掉 claude 闸门和弹窗过滤后，已退出的 claude 主 agent 可以作为 headless 续跑目标。弹窗选项可选且写着「继续该 agent 上次会话」（探针：`disabled=false`）；服务端目标校验不看角色，`launch::start` 返回 Ok，主 agent 记录上追加一条 Worker / Headless exec，带 `--dangerously-skip-permissions`。修法：服务端拒绝以 headless 续跑含 master exec 的 agent，不按 harness 写死（U15 后其余 harness 也有主 agent）；弹窗同步置灰并写明原因，补 e2e 和 vitest | fixed | `f925210`：dispatch 目标校验新增按**角色**的拒绝——agent 名下任一 exec 为 master 且启动模式非 interactive 即拒（不写死 harness），文案指路终端/另派子 agent；弹窗 idle 选项同步置灰并写明原因。e2e 走到 launch::start 被拒（探针形态：claude 主 agent + headless 续跑 → Ok + 追加 Worker exec），断言拒绝点名主 agent、记录仍只有一个 master exec；vitest 断言主 agent 选项 disabled + 原因含「主 agent/终端」，普通空闲 agent 不受影响 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3896,3 +3897,62 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.06s
 **全量验证**：`cargo test --workspace`（62 套件 ok）、`cargo fmt --check`、根目录 typecheck / build:daemon / pnpm test（447）、桌面 vitest 432、`pnpm build` 全部通过。F-TERM-193 未动（按指示）；F-TERM-197 未再现。
 
 **留给手工验收**：真实 claude 的 error_* result 形状、omt MCP 工具的 tool_result 形状（数组/字符串）、参数顺序、headless 下的 SessionStart hook（§124 已列）；`claude model list` 接入仍未做（不影响派发）。
+
+
+### §126. §125 复核（2026-11-01，`a481b3b`）
+
+在 `a481b3b` 的独立 worktree 里验证，review 前后主工作区 HEAD 不变。未启动真实 claude。
+
+结论：不通过，但范围很小。F-TERM-188 到 195 通过；F-TERM-196 重开两项；新增 F-TERM-198。这两项修完就可以进入手工验收。
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `cargo test --workspace` | 684 通过，0 失败，5 ignored；F-TERM-197 这轮未出现 |
+| `cargo fmt --check`、根目录 typecheck、桌面 `pnpm build` | 通过 |
+| 根目录 vitest、桌面 vitest | 447、432 全部通过 |
+
+| Finding | 结果 |
+|---|---|
+| F-TERM-188 | 通过。去掉 claude 勾选项后用例失败。用例只断言保存按钮可用，没有断言保存内容，`validate` 接受 claude |
+| F-TERM-189 | 通过。clippy 已实测 |
+| F-TERM-190 | 通过。恢复过滤后用例失败。但去掉过滤带出了 F-TERM-198 |
+| F-TERM-191 | 通过。去掉数组分支后用例失败。只有图片或 `tool_reference` 块时仍显示 `(no output)`，可以接受 |
+| F-TERM-192 | 通过。去掉 assistant/user 嗅探后用例失败 |
+| F-TERM-194 | 通过。去掉 cache 累加后用例失败。`--resume` 时 `total_cost_usd` 是否跨次累计未验证 |
+| F-TERM-195 | 通过。去掉 subtype 判断后用例失败 |
+| F-TERM-196 | **部分未完成**。(2)(3)(5)(6) 通过，(1)(4) 见下 |
+
+**F-TERM-196(1)：** 只加了注释，没有修，注释内容也不对。`executor.rs` 写的是 shim「随后并入并覆写」，但 `binary_args` 只在 `run_interactive` 的 `on_spawned` 里覆写，headless 路径从不写。探针结果：
+
+```text
+RECORDED=["-p","--output-format","stream-json","--verbose","--dangerously-skip-permissions",""]
+ACTUAL  =[同上…,"--mcp-config","<...>.mcp.json","--settings","<...>.settings.json"]
+```
+
+**F-TERM-196(4)：** 新断言只证明默认策略下非 master 的 MCP 来源被 `allowFromMcp` 拒绝，走的不是 claude 子 agent 的实际路径。实际路径是 `check_launch_master`。应断言默认策略加 `terminalMasterDispatch` 开启时 claude 放行，并改掉那段含义不清的注释。
+
+**F-TERM-198：** 探针用假 claude 跑完主 agent，再用同一 agent 发起 headless 派发，结果 `HEADLESS_ON_MASTER=Ok`，记录变为 2 个 exec，最后一个是 Worker / Headless。假 claude 不触发 SessionStart hook，`lastSessionId` 为空，所以这次 argv 没有 `--resume`。真实环境下弹窗会带上主 agent 的会话 ID（vitest 探针里选项显示「续跑」），这一步是代码推断。
+
+**F-TERM-196(3) 补充：** `harness.rs` 新注释写「model 可手输」，桌面弹窗并没有手输入口。claude 的模型列表为空时下拉整块隐藏，只能用默认模型，注释要改。手工验收的「不可用模型」要由主 agent 经 `exec__start` 指定。
+
+手工验收新增两点：`error_*` 无 `result` 文本时 failureDetail 是否只有占位文字（真实事件可能把错误放在别的字段）；`--resume` 时用量和费用是否重复累计。
+
+### §127. §126 三项的修复（2026-11-01，分支 feat/desktop-terminal-phase-d）
+
+| 项 | commit | 一句话 |
+|---|---|---|
+| F-TERM-198 (P2) | `f925210` | 服务端按角色拒 headless 续跑含 master exec 的 agent；弹窗选项置灰并写明原因 |
+| F-TERM-196(1) | `35e823b` | executor spawn 后用实际 argv 覆写 headless binary_args；注册点错误注释更正 |
+| F-TERM-196(3)(4) | `9c447fc` | check_launch_master 放行 claude 断言（真实路径）+ 注释改为真实路由说明；harness.rs 去掉「model 可手输」 |
+
+**clippy 实测**：`cargo clippy --workspace --all-targets -- -D warnings` 退出码 **0**，末两行输出：
+
+```
+Checking tauri-plugin-single-instance v2.4.4
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 57.89s
+```
+
+**全量验证**：`cargo test --workspace`（62 套件 ok）、`cargo fmt --check`、根目录 typecheck / build:daemon / pnpm test（447）、桌面 vitest 433、`pnpm build` 全部通过。
+
+**F-TERM-196(1) 验证说明**：e2e 断言放在真实 dispatch 链（daemon + CLI）上——快照/实际的差只在该路径出现（shim 直连路径注册前已并入注入参数，测不到差）；覆写删除后该用例失败（记录止于 prompt、无注入参数）。§126 探针的 HEADLESS_ON_MASTER 场景由 F-TERM-198 的 e2e 覆盖。
