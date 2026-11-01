@@ -174,6 +174,16 @@ pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
     ) {
         return parse_pi_family(&ev);
     }
+    // F-TERM-192：claude stream-json——system/assistant/user/result 的
+    // type 名比 pi 的更通用，裸 type 会误判：必须同时具备结构特征
+    // （assistant/user 带 message.content，system/result 带 session_id），
+    // 否则按未知回落 raw。
+    if matches!(t, "assistant" | "user") && ev.pointer("/message/content").is_some() {
+        return parse_claude(&ev);
+    }
+    if matches!(t, "system" | "result") && ev.get("session_id").is_some() {
+        return parse_claude(&ev);
+    }
     vec![raw_event(trimmed)]
 }
 
@@ -570,6 +580,36 @@ mod tests {
         assert_eq!(extract_session_id("pi", r#"{"type":"turn_start"}"#), None);
         assert_eq!(extract_session_id("dsh", r#"{"sessionID":"x"}"#), None);
         assert_eq!(extract_session_id("opencode", "plain"), None);
+    }
+
+    /// F-TERM-192：历史回载嗅探认 claude——system/assistant/user/result
+    /// + session_id 的组合形状；只带裸 type 的杂流不误判。
+    #[test]
+    fn parse_line_auto_sniffs_claude() {
+        let text = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"REPLAY"}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line_auto(text),
+            vec![serde_json::json!({ "kind": "assistant_text", "text": "REPLAY" })]
+        );
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        assert!(parse_line_auto(result)[0]["kind"] == "usage");
+        // init（system）是噪声：不产事件也不误判成 raw
+        assert!(parse_line_auto(
+            r#"{"type":"system","subtype":"init","session_id":"s","cwd":"/ws"}"#
+        )
+        .is_empty());
+        // 防误判：type 相同但没有 session_id / message（result 也无 usage 与
+        // result/is_error 字段）的杂流仍回落 raw
+        let bare = parse_line_auto(r#"{"type":"assistant"}"#);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0]["kind"], "raw");
+        assert_eq!(
+            parse_line_auto(r#"{"type":"user","content":"x"}"#)[0]["kind"],
+            "raw",
+            "无 message/session_id 的 user 不是 claude"
+        );
+        // pi 的 session 事件优先级不变（pi 的 type 集合先判）
+        assert!(parse_line_auto(r#"{"type":"session","id":"p"}"#).is_empty());
     }
 
     /// 历史回载嗅探：opencode（part 键）/ pi 族（专有 type）/ 其它 raw
