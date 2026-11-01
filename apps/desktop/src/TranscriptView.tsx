@@ -166,14 +166,45 @@ export type MessageGroup =
   | { kind: 'error'; text: string }
   | { kind: 'raw'; stream: string; text: string }
 
+/**
+ * F-TERM-212(3)：这些 flag 的**值**不是 prompt（model / resume 会话 /
+ * output-format / mode / MCP 注入路径——与 harness.rs 描述符同源：pi 的
+ * resume 是 --session、omp/claude 是 --resume/--session-id）。flag 值
+ * 形如 --flag=value 时不占下一个参数位。
+ */
+const PROMPT_VALUE_FLAGS = new Set([
+  '--model', '--mcp-config', '--settings', '--resume', '--session-id',
+  '--session', '--output-format', '--mode', '--format', '--list-models',
+])
+
+/** F-TERM-212(3)：argv 里的位置参数（不以 `-` 开头、且不是带值 flag 的
+ * 值）——headless 的 prompt 是唯一的位置参数。 */
+const positionalArgs = (args: string[]): string[] => {
+  const out: string[] = []
+  let skipNext = false
+  for (const a of args) {
+    if (skipNext) {
+      skipNext = false
+      if (!a.startsWith('-')) continue // 带值 flag 的值：跳过
+    }
+    if (a.startsWith('-')) {
+      if (!a.includes('=')) skipNext = PROMPT_VALUE_FLAGS.has(a)
+      continue
+    }
+    out.push(a)
+  }
+  return out
+}
+
 /** F-TERM-210：普通视图启动行的缩略——程序名 + pid + prompt 开头（完整
- * argv 挂 fullText，可展开）。prompt 取最长的不以 `-` 开头的参数——
- * claude/pi 的 argv 里 prompt 是唯一的长位置参数（§136 实测约 2300 字符，
- * 占掉大半屏）；无 prompt 时就是程序名 + pid。Raw 视图与 session_start
- * 事件本身不受影响。 */
+ * argv 挂 fullText，可展开）。prompt 只在能确定时显示（位置参数，见
+ * positionalArgs）——claude/pi 的 headless prompt 约 2300 字符，不缩略
+ * 会占掉大半屏（§136）；无 prompt（交互式/续跑）时只显示程序名 + pid，
+ * 不显示模型名、session ID 或路径。Raw 视图与 session_start 事件本身
+ * 不受影响。 */
 const startHead = (program: string, args: string[], pid: number): string => {
   const name = program.split('/').pop() ?? program
-  const prompt = [...args].filter(a => !a.startsWith('-')).sort((a, b) => b.length - a.length)[0] ?? ''
+  const prompt = positionalArgs(args).sort((a, b) => b.length - a.length)[0] ?? ''
   if (prompt === '') return `▶ ${name} · pid ${pid}`
   const head = prompt.split('\n')[0].slice(0, 60)
   const clipped = head.length < prompt.length ? `${head}…` : head
@@ -290,13 +321,18 @@ export function groupTurns(events: TranscriptEvent[]): Turn[] {
         const tools = entries.filter((g): g is ToolGroup => g.kind === 'tool')
         const byId = (list: ToolGroup[]): ToolGroup | undefined =>
           list.find(g => g.toolId === event.toolId && g.pendingResult)
-        const sealedTools = [...turns]
-          .reverse()
-          .flatMap(t => [...t.entries].reverse())
-          .filter((g): g is ToolGroup => g.kind === 'tool')
+        // F-TERM-212(2)：封口轮的候选只在带 ID 且当前轮配不上时才构建
+        //（无 ID 的 harness 不付这份遍历开销，行为不变）
+        const sealedById = (): ToolGroup | undefined =>
+          byId(
+            [...turns]
+              .reverse()
+              .flatMap(t => [...t.entries].reverse())
+              .filter((g): g is ToolGroup => g.kind === 'tool'),
+          )
         const pending: ToolGroup | undefined =
           event.toolId !== undefined
-            ? byId(tools) ?? byId(sealedTools)
+            ? byId(tools) ?? sealedById()
             : tools.find(g => g.pendingResult)
         if (pending) {
           pending.summary = event.summary

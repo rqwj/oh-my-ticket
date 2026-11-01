@@ -1256,6 +1256,34 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(startRow.textContent, '展开后显示全文').toContain('-TAIL')
   })
 
+  it('F-TERM-212：启动行只在确定是 prompt 时显示；无 prompt 只显程序名+pid', async () => {
+    const { groupTurns } = await import('../src/TranscriptView')
+    const startOf = (args: string[]) => {
+      const turns = groupTurns([{
+        execId: 'e-f212', seq: 0, ts: '900', kind: 'session_start' as const,
+        harness: 'claude', program: '/usr/local/bin/claude', args, cwd: '/ws', pid: 4242,
+      }])
+      return turns[0].entries[0] as { kind: 'start'; text: string }
+    }
+    // (a) 短 prompt + MCP/settings 路径：显示 prompt，不显示路径
+    const mcpPath = '/tmp/omt/agents/h_x/exec-1/mcp-injected.json'
+    const a = startOf(['-p', '--output-format', 'stream-json', '--verbose', 'do the thing', '--mcp-config', mcpPath, '--settings', '/tmp/omt/settings.json'])
+    expect(a.text).toContain('do the thing')
+    expect(a.text, '短 prompt 时不得显示 MCP 路径').not.toContain('mcp-injected')
+    // (b) pi 交互式（无 prompt）：只显程序名+pid，不显模型名/session
+    const piTurns = groupTurns([{
+      execId: 'e-f212b', seq: 0, ts: '900', kind: 'session_start' as const,
+      harness: 'pi', program: '/usr/local/bin/pi',
+      args: ['--model', 'openai/gpt-6-luna', '--session', 'sess-pi-1'],
+      cwd: '/ws', pid: 777,
+    }])
+    const b = piTurns[0].entries[0] as { kind: 'start'; text: string }
+    expect(b.text).toBe('▶ pi · pid 777')
+    // (c) claude 交互续跑（无 prompt）：只显程序名+pid
+    const c = startOf(['--resume', 'sess-cl-9', '--model', 'claude-opus-5-5', '--dangerously-skip-permissions'])
+    expect(c.text).toBe('▶ claude · pid 4242')
+  })
+
   it('U-VIEW 回归：store 尾窗同引用原地追加事件 → 普通视图实时更新（运行中不动 bug）', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-live', 'exec-live', { status: 'running' })

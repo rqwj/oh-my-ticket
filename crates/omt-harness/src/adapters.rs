@@ -272,9 +272,10 @@ pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
     if matches!(t, "system" | "result") && ev.get("session_id").is_some() {
         return parse_claude(&ev);
     }
-    // F-TERM-209：rate_limit_event 是 claude 专有形状（不带 session_id，
-    // 靠 rate_limit_info 识别）——路由进 parse_claude，噪声判定与实时流
-    // 同源；非 allowed 落 raw
+    // F-TERM-209：rate_limit_event 是 claude 专有形状（真实样本带
+    // session_id——§138 核对 exec-11213-{1,7,9} 的 4 行全部带），但上方
+    // 的 claude 分支只认 system/result 两种 type，这里按 rate_limit_info
+    // 识别后路由进 parse_claude，噪声判定与实时流同源；非 allowed 落 raw
     if t == "rate_limit_event" && ev.get("rate_limit_info").is_some() {
         return parse_claude(&ev);
     }
@@ -765,14 +766,14 @@ mod tests {
             Vec::<serde_json::Value>::new()
         );
         // rate_limit_event：status=allowed 噪声；其他 status 保留 raw。
-        // 真实形状不带 session_id（rate_limit_info 直挂顶层）
-        let rl_allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793535000}}"#;
+        // 真实形状带 session_id（§138 核对：4 行样本全部带，另有 uuid）
+        let rl_allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793535000},"session_id":"<sid>","uuid":"<uuid>"}"#;
         assert!(is_claude_noise("claude", rl_allowed));
         assert_eq!(
             parse_line("claude", rl_allowed),
             Vec::<serde_json::Value>::new()
         );
-        let rl_blocked = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"blocked"}}"#;
+        let rl_blocked = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"blocked"},"session_id":"<sid>"}"#;
         assert!(!is_claude_noise("claude", rl_blocked));
         let parsed = parse_line("claude", rl_blocked);
         assert_eq!(
