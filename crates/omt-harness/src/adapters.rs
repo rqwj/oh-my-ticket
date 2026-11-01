@@ -95,7 +95,15 @@ fn errors_detail(ev: &serde_json::Value) -> Option<String> {
     let joined = ev["errors"]
         .as_array()?
         .iter()
-        .filter_map(|e| e["message"].as_str().filter(|m| !m.is_empty()))
+        .filter_map(|e| match e {
+            // §133 复核：两种形状都支持——纯字符串，或带 message 的对象
+            //（形状均无真实采样，按公开文档与假脚本流对待）
+            serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => e["message"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+        })
         .collect::<Vec<_>>()
         .join("; ");
     (!joined.is_empty()).then_some(joined)
@@ -835,11 +843,20 @@ mod tests {
                 detail: "from result".into()
             })
         );
+        // F-TERM-203（§133 复核）：errors[] 两种形状都要支持——对象带
+        // message，或纯字符串（独立 review 记忆的形状；均无真实采样）
         let only_errors = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s","errors":[{"message":"boom-1"},{"message":"boom-2"}]}"#;
         assert_eq!(
             extract_agent_outcome("claude", only_errors),
             Some(AgentEndOutcome::Failed {
                 detail: "boom-1; boom-2".into()
+            })
+        );
+        let errors_as_strings = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s","errors":["real reason: 529 overloaded","second"]}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", errors_as_strings),
+            Some(AgentEndOutcome::Failed {
+                detail: "real reason: 529 overloaded; second".into()
             })
         );
         let bare = r#"{"type":"result","subtype":"error_stream","is_error":true,"session_id":"s"}"#;
