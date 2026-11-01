@@ -101,15 +101,22 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
         if ev["type"] != "result" {
             return None;
         }
-        return match ev["is_error"].as_bool().unwrap_or(false) {
-            true => Some(AgentEndOutcome::Failed {
+        // F-TERM-195：is_error 为 true，或 subtype 以 error_ 开头（真实
+        // claude 对 error_* 的 is_error 形态未全验证——两种都判失败）
+        let failed = ev["is_error"].as_bool().unwrap_or(false)
+            || ev["subtype"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("error_"));
+        return if failed {
+            Some(AgentEndOutcome::Failed {
                 detail: ev["result"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| "claude result 带 is_error（无 result 文本）".to_string()),
-            }),
-            false => Some(AgentEndOutcome::Succeeded),
+                    .unwrap_or_else(|| "claude result 以错误收尾（无 result 文本）".to_string()),
+            })
+        } else {
+            Some(AgentEndOutcome::Succeeded)
         };
     }
     if !matches!(provider, "pi" | "omp") {
@@ -736,6 +743,39 @@ mod tests {
         assert_eq!(
             parse_line("claude", "plain"),
             vec![serde_json::json!({ "kind": "raw", "stream": "stdout", "text": "plain" })]
+        );
+    }
+
+    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败——真实
+    /// claude 的 is_error 形态未全验证（可能缺省/false），顺手加固。
+    #[test]
+    fn claude_result_error_subtype_yields_failure() {
+        let no_flag = r#"{"type":"result","subtype":"error_during_execution","result":"boom","session_id":"s"}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", no_flag),
+            Some(AgentEndOutcome::Failed {
+                detail: "boom".into()
+            })
+        );
+        let false_flag = r#"{"type":"result","subtype":"error_max_turns","is_error":false,"result":"gave up","session_id":"s"}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", false_flag),
+            Some(AgentEndOutcome::Failed {
+                detail: "gave up".into()
+            })
+        );
+        // 无 result 文本的 error_* → 占位 detail
+        let no_text =
+            r#"{"type":"result","subtype":"error_stream","is_error":false,"session_id":"s"}"#;
+        assert!(matches!(
+            extract_agent_outcome("claude", no_text),
+            Some(AgentEndOutcome::Failed { .. })
+        ));
+        // 成功形态不受影响
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"fine","session_id":"s"}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", ok),
+            Some(AgentEndOutcome::Succeeded)
         );
     }
 
