@@ -246,6 +246,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-196 | P3 | testing-gap | U14 收尾 | 多处 | §124：(1) headless exec 的 `binaryArgs` 不含 MCP 注入参数，登记值与实际 argv 不一致；(2) `exec_pty.rs:1015` 和 `adapters.rs` 的 F-TERM-145 文档注释被改乱，`exec_pty.rs` 用例注释的「此前恒空」与台账矛盾；(3) `docs/runtime/operations.md:65`、`local_tools.rs:44`、`harness.rs` 的「U14 回填」注释已过期；(4) 计划要求的「无 policy.json 时 MCP 派发 claude 过白名单」没有用例，`policy.rs` 只测了 CLI；(5) handoff 要求脱敏和限长，e2e 只断言了 contains；(6) 注释称 fixture 是 2.1.310 实测，但仓库没有 claude 原始采样，`error_max_turns` 配 result 文本的样例来源存疑 | fixed | (1) `35e823b`：executor 在 mark_exec_spawned 后用实际 argv（已脱敏，含 MCP 注入参数）覆写 binary_args——注册快照只在 spawn 失败补偿路径留下；注册点错误注释（声称 shim 会覆写 headless）一并更正。e2e 在真实 dispatch 链（daemon+CLI，快照/实际有差的路径）断言记录含 --mcp-config/--settings，覆写删除后失败（记录止于 prompt）。(4) `9c447fc`：断言改为 check_launch_master——默认策略 + terminalMasterDispatch 开启放行 claude、开关关闭拒（field=terminalMasterDispatch），含义不清的注释改为真实路由说明。(3) 同一提交：harness.rs 去掉「model 可手输」，如实写弹窗下拉隐藏、不可用模型由主 agent 经 exec__start 指定。(2)(5)(6) §125 已过 |
 | F-TERM-197 | P3 | residual-risk | 测试 | `crates/omt-runtime/tests/exec_master_dispatch.rs:1852` | §124：全量运行时 `real_master_shim_injects_master_marker_not_nested` 失败 1 次，等满 30s 仍无快照，dump 为空。之后单跑 5 次、整个测试二进制跑 6 次、4 路并行 20 次全部通过，历史日志里没有同样的失败。原因未查明，无法判断是否与 `af336be` 有关 | open | — |
 | F-TERM-198 | P2 | gated_auto | 派发/续跑目标 | `crates/omt-exec/src/executor.rs:1665`（`dispatch_daemon_side` 目标校验）、`apps/desktop/src/ExecutionDialog.tsx:351,452` | §126：U14 拆掉 claude 闸门和弹窗过滤后，已退出的 claude 主 agent 可以作为 headless 续跑目标。弹窗选项可选且写着「继续该 agent 上次会话」（探针：`disabled=false`）；服务端目标校验不看角色，`launch::start` 返回 Ok，主 agent 记录上追加一条 Worker / Headless exec，带 `--dangerously-skip-permissions`。修法：服务端拒绝以 headless 续跑含 master exec 的 agent，不按 harness 写死（U15 后其余 harness 也有主 agent）；弹窗同步置灰并写明原因，补 e2e 和 vitest | fixed | `f925210`：dispatch 目标校验新增按**角色**的拒绝——agent 名下任一 exec 为 master 且启动模式非 interactive 即拒（不写死 harness），文案指路终端/另派子 agent；弹窗 idle 选项同步置灰并写明原因。e2e 走到 launch::start 被拒（探针形态：claude 主 agent + headless 续跑 → Ok + 追加 Worker exec），断言拒绝点名主 agent、记录仍只有一个 master exec；vitest 断言主 agent 选项 disabled + 原因含「主 agent/终端」，普通空闲 agent 不受影响 |
+| F-TERM-199 | P3 | testing-gap | 派发弹窗 | `apps/desktop/tests/execution-dialog.spec.tsx:921`、`apps/desktop/src/ExecutionDialog.tsx:476`、`crates/omt-exec/src/executor.rs:5554` | §128：(1) F-TERM-198 的 vitest 守不住弹窗置灰：fixture 主 agent 的 harness 是 claude，但路由里启用的只有 omp，选项本来就因 `!harnessEnabled` 置灰。去掉 `isMasterAgent` 后用例仍通过；把 fixture 改成已启用的 omp 后，同一变异才失败。(2) 主 agent 选项置灰后文字仍是「claude·续跑」，分组标题也写「续跑」，不能续跑的原因只在 `<option>` 的 title 里，原生下拉里是否显示未实测。(3) `executor.rs:5554` 的文档注释被粘贴成同一行两遍 | fixed | `5fa68ed`：(1) fixture 改用路由已启用的 omp——置灰只归因于主 agent 角色；`isMasterAgent` 置 false 的变异实际跑过一次（用例失败、恢复后通过）。(2) 选项文字改「·主 agent·不可后台续跑」（worker 对照仍「·续跑」），optgroup 标题补「；主 agent 不可后台续跑」；断言主 agent 文字不匹配 `·续跑` 且含「不可后台续跑」。(3) executor.rs:5554 重复注释合并 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -3956,3 +3957,52 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 57.89s
 **全量验证**：`cargo test --workspace`（62 套件 ok）、`cargo fmt --check`、根目录 typecheck / build:daemon / pnpm test（447）、桌面 vitest 433、`pnpm build` 全部通过。
 
 **F-TERM-196(1) 验证说明**：e2e 断言放在真实 dispatch 链（daemon + CLI）上——快照/实际的差只在该路径出现（shim 直连路径注册前已并入注入参数，测不到差）；覆写删除后该用例失败（记录止于 prompt、无注入参数）。§126 探针的 HEADLESS_ON_MASTER 场景由 F-TERM-198 的 e2e 覆盖。
+
+### §128. §127 复核（2026-11-01，`de55cb8`）
+
+在 `de55cb8` 的独立 worktree 里验证，review 前后主工作区 HEAD 不变。未启动真实 claude。
+
+结论：F-TERM-198 的服务端修复和 F-TERM-196 通过。新增 F-TERM-199（P3），修完后进入 U14 手工验收。
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `cargo test --workspace` | 685 通过，0 失败，5 ignored；F-TERM-197 这轮未出现 |
+| `cargo fmt --check`、根目录 typecheck、桌面 `pnpm build` | 通过 |
+| 根目录 vitest、桌面 vitest | 447、433 全部通过 |
+
+| 变异 | 结果 |
+|---|---|
+| 去掉服务端主 agent 拒绝 | `headless_resume_of_master_agent_is_rejected` 失败 |
+| 拒绝时不豁免 Interactive | `resume_terminal_stops_live_shim_then_appends_on_same_agent`、`claude_resume_argv_uses_latest_session_ref` 失败，说明主 agent 恢复终端未被误拦 |
+| 去掉 headless `binary_args` 覆写 | `claude_headless_argv_and_transcript_events`、`claude_worker_exit_without_claim_flags_dangling_run` 失败 |
+| 默认白名单去掉 claude | `origin_and_whitelist_gate_launches` 等失败 |
+| 去掉弹窗 `isMasterAgent` 置灰 | **未被发现**，33 个用例全部通过，见 F-TERM-199 |
+
+| Finding | 结果 |
+|---|---|
+| F-TERM-198 | 服务端通过。桌面 `start_execution` 和 MCP/CLI 的 `agentId` 都经 `launch::start` 到同一校验，拒绝发生在 ensure-run 之前，不留 run 和 exec。恢复和接管走 Interactive，不受影响。弹窗生产代码行为正确，测试缺口见 F-TERM-199 |
+| F-TERM-196 | 通过。(1) 覆写已实现，注册点注释已更正，`binaryArgs` 的生产消费方只有 `exec_status`，桌面前端只有类型声明，没有代码依赖 prompt 在末位。(3)(4) 通过 |
+
+**§127 说明需更正：** §127 写「shim 直连路径注册前已并入注入参数，测不到差」，实际相反。该路径的 fixture 注册时 `binaryArgs` 为空，去掉覆写后用例报 `binary_args 应含 --mcp-config：[]`，所以这里也测得到。生产代码没有问题。
+
+手工验收时，主 agent 选项的文字和原因提示要看实际显示效果。
+
+### §129. §128 F-TERM-199 的修复（2026-11-01，分支 feat/desktop-terminal-phase-d）
+
+| 项 | commit | 一句话 |
+|---|---|---|
+| F-TERM-199 (P3) | `5fa68ed` | 弹窗置灰的 vitest 真正咬住 isMasterAgent（fixture 换已启用 harness + 变异实测）；主 agent 选项文字与分组标题如实；executor.rs 重复注释合并 |
+
+**变异实测**：`isMasterAgent` 置 false → F-TERM-198 用例失败（旧 fixture 下该变异不红，即 §128 指出的缺口）；恢复后通过。
+
+**clippy 实测**：`cargo clippy --workspace --all-targets -- -D warnings` 退出码 **0**，末两行输出：
+
+```
+Checking omt-runtime v0.6.6 (.../crates/omt-runtime)
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 19s
+```
+
+**全量验证**：`cargo test --workspace`（62 套件 ok）、`cargo fmt --check`、根目录 typecheck / build:daemon / pnpm test（447）、桌面 vitest 433、`pnpm build` 全部通过。
+
+§127 的一处说明按 §128 更正：shim 直连路径同样测得到 binaryArgs 覆写（去掉覆写后记录为空数组），此前写的「测不到差」不对——两个 e2e 路径现在都覆盖。
