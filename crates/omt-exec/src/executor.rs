@@ -820,7 +820,7 @@ fn spawn_reader(
             let mut parts = omt_harness::adapters::parse_line(&harness, &line);
             // F-TERM-204：provider 已知噪声（claude 的 system/init）不回落
             // raw——此前空解析一律包成 raw 进 jsonl，exec__tail 也读到
-            if parts.is_empty() && !omt_harness::adapters::is_known_noise(&harness, &line) {
+            if parts.is_empty() && !omt_harness::adapters::is_claude_noise(&harness, &line) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,
@@ -2012,7 +2012,7 @@ pub fn transcript_tail_from(
             let mut parts = omt_harness::adapters::parse_line_auto(body);
             // F-TERM-204：历史回放同样跳过已知噪声（claude system/init 嗅探
             // 认识但产出为空——不包成 raw）
-            if parts.is_empty() && !omt_harness::adapters::is_known_noise("claude", body) {
+            if parts.is_empty() && !omt_harness::adapters::is_claude_noise("claude", body) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,
@@ -5881,9 +5881,10 @@ mod tests {
         );
     }
 
-    /// F-TERM-204：历史回放（raw.log 嗅探）里 claude 的 system/init 是
-    /// 已知噪声——不包成 raw；thinking 块经嗅探映射 assistant_thinking；
-    /// 嗅探不认识的行仍回落 raw（Raw 视图不回归）。
+    /// F-TERM-204：历史回放（raw.log 嗅探）里 claude 的已知噪声——
+    /// system/init、只含空 thinking / redacted_thinking 的行——不包成
+    /// raw；非空 thinking 映射 assistant_thinking；**其他 system 子类型
+    ///（api_retry）与嗅探不认识的行仍回落 raw**（§133 复核口径）。
     #[test]
     fn claude_system_noise_not_raw_in_tail_replay() {
         let dir = tempfile::tempdir().unwrap();
@@ -5896,6 +5897,10 @@ mod tests {
                 r#"[stdout] {"type":"system","subtype":"init","session_id":"s204","cwd":"/ws","tools":[]}"#,
                 "\n",
                 r#"[stdout] {"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan it"}]},"session_id":"s204"}"#,
+                "\n",
+                r#"[stdout] {"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-204"}]},"session_id":"s204"}"#,
+                "\n",
+                r#"[stdout] {"type":"system","subtype":"api_retry","session_id":"s204"}"#,
                 "\n",
                 "[stdout] plain-note-line\n",
             ),
@@ -5910,14 +5915,24 @@ mod tests {
         assert!(
             raw_texts
                 .iter()
-                .all(|t| !t.contains("\"subtype\":\"init\"")),
-            "system/init 不得以 raw 进回放：{raw_texts:?}"
+                .all(|t| { !t.contains("\"subtype\":\"init\"") && !t.contains("sig-204") }),
+            "init 与空 thinking 行（含 signature）不得以 raw 进回放：{raw_texts:?}"
         );
         assert!(
             events
                 .iter()
                 .any(|e| e["kind"] == "assistant_thinking" && e["text"] == "plan it"),
             "thinking 块应映射 assistant_thinking：{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["kind"] == "assistant_thinking" && e["text"] == ""),
+            "空 thinking 不得产出空事件：{events:?}"
+        );
+        assert!(
+            raw_texts.iter().any(|t| t.contains("api_retry")),
+            "api_retry 等其他 system 子类型必须保留 raw：{raw_texts:?}"
         );
         assert!(
             raw_texts.contains(&"plain-note-line"),

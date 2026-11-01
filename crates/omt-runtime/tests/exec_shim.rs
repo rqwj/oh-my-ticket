@@ -421,6 +421,8 @@ fn claude_thinking_and_init_not_raw_in_live_jsonl() {
     let body = r#"
 echo '{"type":"system","subtype":"init","session_id":"s204","cwd":"/ws","tools":[]}'
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"THINK-204"}]},"session_id":"s204"}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-204"}]},"session_id":"s204"}'
+echo '{"type":"system","subtype":"api_retry","session_id":"s204"}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s204","usage":{"input_tokens":1,"output_tokens":1}}'
 exit 0
 "#;
@@ -460,8 +462,18 @@ exit 0
     assert!(
         raw_texts
             .iter()
-            .all(|t| !t.contains("\"subtype\":\"init\"")),
-        "system/init 不得以 raw 进 jsonl：{raw_texts:?}"
+            .all(|t| !t.contains("\"subtype\":\"init\"") && !t.contains("sig-204")),
+        "system/init 与空 thinking 行（含 signature）不得以 raw 进 jsonl：{raw_texts:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["kind"] == "assistant_thinking" && e["text"] == ""),
+        "空 thinking 不得产出空事件：{events:?}"
+    );
+    assert!(
+        raw_texts.iter().any(|t| t.contains("api_retry")),
+        "api_retry 等其他 system 子类型必须保留 raw：{raw_texts:?}"
     );
 }
 

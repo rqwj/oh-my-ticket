@@ -173,15 +173,17 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
     }
 }
 
-/// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
-/// （其事件形状 part.type 携带真实类型）；带 pi 族专有 type → pi/omp；
-/// 其余 JSON 落 raw。嗅探只认专有键，跨家同名键不误判。
-/// F-TERM-204：这行 JSON 是否为 provider **已知噪声**（claude 的
-/// system/init——session_id 由 [`extract_session_id`] 旁路提取）。消费方
-/// （executor 的 reader 与历史回放）据此跳过「空解析回落 raw」，使噪声
-/// 不再以 raw 进入 jsonl / exec__tail。pi/omp 的既有噪声行维持现状
-///（回落 raw，F-TERM-193 的口径不变）。
-pub fn is_known_noise(provider: &str, line: &str) -> bool {
+/// F-TERM-204：这行 JSON 是否为 claude 的**已知噪声**——解析产出为空
+/// 也不回落 raw（消费方据此跳过「空解析回落 raw」，噪声不再进入 jsonl /
+/// exec__tail）。§133 复核后只认两类：
+/// - `system` 且 `subtype == "init"`（session_id 由 [`extract_session_id`]
+///   旁路提取）；**其他 system 子类型（如 api_retry）不是噪声**，保留 raw；
+/// - `assistant` 消息只含空文本 thinking 块（常带 signature）或
+///   `redacted_thinking`——形状被识别但没有可输出的事件，整行（含
+///   signature）不得落 raw。
+/// 其他 provider 一律 false：pi/omp 的噪声行维持回落 raw 的现状
+///（F-TERM-193 的口径不变）。
+pub fn is_claude_noise(provider: &str, line: &str) -> bool {
     if provider != "claude" {
         return false;
     }
@@ -189,11 +191,29 @@ pub fn is_known_noise(provider: &str, line: &str) -> bool {
     if !trimmed.starts_with('{') {
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(trimmed)
-        .ok()
-        .is_some_and(|ev| ev["type"] == "system")
+    let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    if ev["type"] == "system" {
+        return ev["subtype"] == "init";
+    }
+    if ev["type"] == "assistant" {
+        return ev["message"]["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|b| {
+                    let ty = b["type"].as_str().unwrap_or_default();
+                    ty == "redacted_thinking"
+                        || (ty == "thinking"
+                            && b["thinking"].as_str().unwrap_or_default().is_empty())
+                })
+        });
+    }
+    false
 }
 
+/// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
+/// （其事件形状 part.type 携带真实类型）；带 pi 族专有 type → pi/omp；
+/// 其余 JSON 落 raw。嗅探只认专有键，跨家同名键不误判。
 pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -517,10 +537,10 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
             }
             out
         }
-        // system（init）等已知噪声与未知类型：忽略（session_id 由
-        // extract_session_id 旁路提取，不进 transcript）——但未知类型
-        // 按 U14 测试场景回落 raw，便于排查
-        "system" => Vec::new(),
+        // system 里只有 init 是已知噪声（session_id 由 extract_session_id
+        // 旁路提取，不进 transcript）；§133 复核：其他 system 子类型
+        //（如 api_retry）落 raw 便于排查，不得从 jsonl / exec__tail 消失
+        "system" if ev["subtype"] == "init" => Vec::new(),
         _ => {
             let text = ev.to_string();
             vec![raw_event(&text)]
@@ -662,24 +682,51 @@ mod tests {
         assert_eq!(extract_session_id("opencode", "plain"), None);
     }
 
-    /// F-TERM-204：is_known_noise 只认 claude 的 system JSON（init 等）；
-    /// 其他 provider / 非 system / 非 JSON 一律不是——维持回落 raw 的现状
-    ///（pi/omp 的 Raw 视图口径不变，F-TERM-193 不动）。
+    /// F-TERM-204（§133 复核）：只有 subtype=init 的 system 事件是噪声；
+    /// 其他 system 子类型（如 api_retry）不是——必须保留 raw，不得从
+    /// jsonl / exec__tail 消失。其他 provider 一律不是（pi/omp 维持回落
+    /// raw 的现状，F-TERM-193 口径不变）。
     #[test]
-    fn is_known_noise_only_claude_system_json() {
-        assert!(is_known_noise(
-            "claude",
-            r#"{"type":"system","subtype":"init","session_id":"s","cwd":"/ws"}"#
-        ));
-        assert!(!is_known_noise(
+    fn claude_noise_is_init_system_only_api_retry_stays_raw() {
+        let init = r#"{"type":"system","subtype":"init","session_id":"s","cwd":"/ws"}"#;
+        assert!(is_claude_noise("claude", init));
+        assert_eq!(parse_line("claude", init), Vec::<serde_json::Value>::new());
+        let retry = r#"{"type":"system","subtype":"api_retry","session_id":"s"}"#;
+        assert!(!is_claude_noise("claude", retry), "api_retry 不是噪声");
+        let parsed = parse_line("claude", retry);
+        assert_eq!(parsed.len(), 1, "api_retry 要落 raw：{parsed:?}");
+        assert_eq!(parsed[0]["kind"], "raw");
+        // 其他 provider / 非 JSON / 正常 assistant：不是噪声
+        assert!(!is_claude_noise("pi", init));
+        assert!(!is_claude_noise("claude", "plain line"));
+        assert!(!is_claude_noise(
             "claude",
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#
         ));
-        assert!(!is_known_noise("claude", "plain line"));
-        assert!(!is_known_noise(
-            "pi",
-            r#"{"type":"system","subtype":"init","session_id":"s"}"#
-        ));
+    }
+
+    /// F-TERM-204（§133 复核）：只含空文本 thinking 块（常带 signature）
+    /// 或 redacted_thinking 的 assistant 行是噪声——不产事件也不得让
+    /// 整行连同 signature 落 raw；空文本不输出空的 thinking 事件（本机
+    /// 会话文件里空 thinking 占多数，不是罕见情况；非 stream-json 采样）。
+    #[test]
+    fn claude_empty_thinking_and_redacted_are_noise_not_raw() {
+        let empty_thinking = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-1"}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", empty_thinking),
+            Vec::<serde_json::Value>::new()
+        );
+        assert!(is_claude_noise("claude", empty_thinking));
+        let redacted = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"redacted_thinking","data":"ZW1wdHk="}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", redacted),
+            Vec::<serde_json::Value>::new()
+        );
+        assert!(is_claude_noise("claude", redacted));
+        // 混入 text 块：正常行——有事件产出，不是噪声
+        let mixed = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig-1"},{"type":"text","text":"hi"}]},"session_id":"s"}"#;
+        assert!(!is_claude_noise("claude", mixed));
+        assert_eq!(parse_line("claude", mixed).len(), 1);
     }
 
     /// F-TERM-192：历史回载嗅探认 claude——system/assistant/user/result
