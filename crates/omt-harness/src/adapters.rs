@@ -168,6 +168,24 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
 /// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
 /// （其事件形状 part.type 携带真实类型）；带 pi 族专有 type → pi/omp；
 /// 其余 JSON 落 raw。嗅探只认专有键，跨家同名键不误判。
+/// F-TERM-204：这行 JSON 是否为 provider **已知噪声**（claude 的
+/// system/init——session_id 由 [`extract_session_id`] 旁路提取）。消费方
+/// （executor 的 reader 与历史回放）据此跳过「空解析回落 raw」，使噪声
+/// 不再以 raw 进入 jsonl / exec__tail。pi/omp 的既有噪声行维持现状
+///（回落 raw，F-TERM-193 的口径不变）。
+pub fn is_known_noise(provider: &str, line: &str) -> bool {
+    if provider != "claude" {
+        return false;
+    }
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|ev| ev["type"] == "system")
+}
+
 pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -408,6 +426,17 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
                             out.push(serde_json::json!({ "kind": "assistant_text", "text": text }));
                         }
                     }
+                    // F-TERM-204：thinking 块 → assistant_thinking（与 pi 的
+                    // thinking_end、opencode 的 reasoning 对齐）；此前被丢弃，
+                    // 只含 thinking 的消息整体落 raw
+                    "thinking" if ev["type"] == "assistant" => {
+                        let text = block["thinking"].as_str().unwrap_or_default();
+                        if !text.is_empty() {
+                            out.push(
+                                serde_json::json!({ "kind": "assistant_thinking", "text": text }),
+                            );
+                        }
+                    }
                     "tool_use" => {
                         // F-TERM-201：带上工具 ID（tool_use.id）——并行多
                         // 工具时 TranscriptView 按 ID 配对，不靠顺序猜
@@ -623,6 +652,26 @@ mod tests {
         assert_eq!(extract_session_id("pi", r#"{"type":"turn_start"}"#), None);
         assert_eq!(extract_session_id("dsh", r#"{"sessionID":"x"}"#), None);
         assert_eq!(extract_session_id("opencode", "plain"), None);
+    }
+
+    /// F-TERM-204：is_known_noise 只认 claude 的 system JSON（init 等）；
+    /// 其他 provider / 非 system / 非 JSON 一律不是——维持回落 raw 的现状
+    ///（pi/omp 的 Raw 视图口径不变，F-TERM-193 不动）。
+    #[test]
+    fn is_known_noise_only_claude_system_json() {
+        assert!(is_known_noise(
+            "claude",
+            r#"{"type":"system","subtype":"init","session_id":"s","cwd":"/ws"}"#
+        ));
+        assert!(!is_known_noise(
+            "claude",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#
+        ));
+        assert!(!is_known_noise("claude", "plain line"));
+        assert!(!is_known_noise(
+            "pi",
+            r#"{"type":"system","subtype":"init","session_id":"s"}"#
+        ));
     }
 
     /// F-TERM-192：历史回载嗅探认 claude——system/assistant/user/result
@@ -857,7 +906,28 @@ mod tests {
         );
     }
 
-    /// F-TERM-201：tool_call 带 `toolId`（tool_use.id）、tool_result 带
+    /// F-TERM-204：thinking 块输出 assistant_thinking（与 pi、opencode
+    /// 对齐）；只含 thinking 的事件不再整体落 raw。形状来自公开文档，仓库
+    /// 无真实 claude 采样。
+    #[test]
+    fn claude_thinking_block_maps_to_assistant_thinking() {
+        let thinking = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan the probe"}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", thinking),
+            vec![serde_json::json!({ "kind": "assistant_thinking", "text": "plan the probe" })]
+        );
+        // 混排：thinking + text 同一条消息
+        let mixed = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"mull"},{"type":"text","text":"answer"}]},"session_id":"s"}"#;
+        assert_eq!(
+            parse_line("claude", mixed),
+            vec![
+                serde_json::json!({ "kind": "assistant_thinking", "text": "mull" }),
+                serde_json::json!({ "kind": "assistant_text", "text": "answer" }),
+            ]
+        );
+    }
+
+    /// F-TERM-201：tool_call 带 `toolId`    /// F-TERM-201：tool_call 带 `toolId`（tool_use.id）、tool_result 带
     /// `toolId`（tool_use_id）——并行多工具时 TranscriptView 按 ID 配对，
     /// 结果乱序不错位。形状来自文档与假脚本流，仓库无真实 claude 采样。
     #[test]

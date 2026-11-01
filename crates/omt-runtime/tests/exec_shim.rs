@@ -413,6 +413,58 @@ exit 0
     );
 }
 
+/// F-TERM-204：claude 的 thinking 块映射 assistant_thinking（实时流，与
+/// pi 的 thinking_end、opencode 的 reasoning 对齐）；system/init 是已知
+/// 噪声——不再以 raw 进 jsonl。session_id 旁路提取不受影响。
+#[test]
+fn claude_thinking_and_init_not_raw_in_live_jsonl() {
+    let body = r#"
+echo '{"type":"system","subtype":"init","session_id":"s204","cwd":"/ws","tools":[]}'
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"THINK-204"}]},"session_id":"s204"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s204","usage":{"input_tokens":1,"output_tokens":1}}'
+exit 0
+"#;
+    let rig = claude_rig(body);
+    let status = shim(&rig).status().unwrap();
+    assert!(status.success(), "{status:?}");
+    let a = agent(&rig);
+    assert_eq!(
+        a.execs[0].harness_session_id.as_deref(),
+        Some("s204"),
+        "init 的 session_id 旁路提取不受噪声跳过影响"
+    );
+    let dir = omt_exec::layout::agent_dir(&rig.runtime, &rig.home_id, &rig.agent_id).unwrap();
+    let jsonl = std::fs::read_to_string(omt_exec::layout::exec_file(
+        &dir,
+        "exec-cl",
+        omt_exec::layout::ExecFile::Jsonl,
+    ))
+    .unwrap();
+    // 逐行解析成事件再断言——raw 事件的 text 是转义后的 JSON 行，子串
+    // 匹配会被转义绕过（变异验证时实测漏过一次）
+    let events: Vec<serde_json::Value> = jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "assistant_thinking" && e["text"] == "THINK-204"),
+        "thinking 块应输出 assistant_thinking：{jsonl}"
+    );
+    let raw_texts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["kind"] == "raw")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert!(
+        raw_texts
+            .iter()
+            .all(|t| !t.contains("\"subtype\":\"init\"")),
+        "system/init 不得以 raw 进 jsonl：{raw_texts:?}"
+    );
+}
+
 /// F-TERM-200：is_error 结论**不限于 exit 0**——假 claude 输出失败结论后
 /// `exit 1`：无 run 时不得落成 `Exited(1)` 空白详情（真实错误丢失）。
 #[test]

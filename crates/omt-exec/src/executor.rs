@@ -818,7 +818,9 @@ fn spawn_reader(
             // U12：JSON 事件流 → 统一事件（adapters.rs；解析失败/未知
             // harness 一律回落 raw——契约是降级保证可用）
             let mut parts = omt_harness::adapters::parse_line(&harness, &line);
-            if parts.is_empty() {
+            // F-TERM-204：provider 已知噪声（claude 的 system/init）不回落
+            // raw——此前空解析一律包成 raw 进 jsonl，exec__tail 也读到
+            if parts.is_empty() && !omt_harness::adapters::is_known_noise(&harness, &line) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,
@@ -2008,7 +2010,9 @@ pub fn transcript_tail_from(
             // U12：结构化模式下 raw.log 里是 JSON 行——嗅探解析回结构化
             // 事件（与实时流一致的历史回放）；非 JSON/嗅探不认识 → raw
             let mut parts = omt_harness::adapters::parse_line_auto(body);
-            if parts.is_empty() {
+            // F-TERM-204：历史回放同样跳过已知噪声（claude system/init 嗅探
+            // 认识但产出为空——不包成 raw）
+            if parts.is_empty() && !omt_harness::adapters::is_known_noise("claude", body) {
                 parts = vec![serde_json::json!({
                     "kind": "raw",
                     "stream": stream,
@@ -5874,6 +5878,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["session_start", "assistant_text", "exit"],
             "header 剔除、raw 干扰不可见"
+        );
+    }
+
+    /// F-TERM-204：历史回放（raw.log 嗅探）里 claude 的 system/init 是
+    /// 已知噪声——不包成 raw；thinking 块经嗅探映射 assistant_thinking；
+    /// 嗅探不认识的行仍回落 raw（Raw 视图不回归）。
+    #[test]
+    fn claude_system_noise_not_raw_in_tail_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_dir = legacy_transcripts_dir(&runtime, "h_f204");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(
+            home_dir.join("exec-f204.raw.log"),
+            concat!(
+                r#"[stdout] {"type":"system","subtype":"init","session_id":"s204","cwd":"/ws","tools":[]}"#,
+                "\n",
+                r#"[stdout] {"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan it"}]},"session_id":"s204"}"#,
+                "\n",
+                "[stdout] plain-note-line\n",
+            ),
+        )
+        .unwrap();
+        let events = transcript_tail_from(&runtime, "h_f204", "exec-f204", None);
+        let raw_texts: Vec<&str> = events
+            .iter()
+            .filter(|e| e["kind"] == "raw")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        assert!(
+            raw_texts
+                .iter()
+                .all(|t| !t.contains("\"subtype\":\"init\"")),
+            "system/init 不得以 raw 进回放：{raw_texts:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "assistant_thinking" && e["text"] == "plan it"),
+            "thinking 块应映射 assistant_thinking：{events:?}"
+        );
+        assert!(
+            raw_texts.contains(&"plain-note-line"),
+            "嗅探不认识的行仍回落 raw（Raw 视图不回归）：{raw_texts:?}"
         );
     }
 
