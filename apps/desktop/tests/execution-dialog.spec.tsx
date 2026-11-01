@@ -6,7 +6,7 @@
  * done/archived）。Mock 边界沿用 agents.spec 的 tauri 工厂（§3.6.8）。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, fireEvent, render, screen, act, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, act, waitFor, within } from '@testing-library/react'
 import type { AgentRecord, ExecRecord, HomeInfo, OmtNode } from '../src/types'
 import type { ExecStartOutcome } from '../src/bridge'
 
@@ -943,12 +943,66 @@ describe('F-TERM-198：主 agent 不能以后台派发续跑', () => {
   })
 })
 
+describe('F-TERM-202：知情确认与偏好记忆按实际派发的 harness', () => {
+  it('选 claude、定向 pi agent、勾记住——approvalAck 写 pi 不写 claude', async () => {
+    // bag 里预置 claude 未确认；pi 已确认过与否由 ackMap 体现——本用例
+    // 直接从空白开始
+    const piAgent = makeAgentRecord('agent-pi-202', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
+    ]
+    const writes: Array<Record<string, unknown>> = []
+    const startDispatch = vi.fn().mockImplementation((opts: { harness: string }) => {
+      // 实际派发的 harness 是 pi（定向 agent 的 harness）
+      expect(opts.harness).toBe('pi')
+      return Promise.resolve(outcomeOf())
+    })
+    const props = await renderDialog(
+      { agents: [piAgent], startDispatch },
+      async (cmd: string, args: { method?: string; params?: Record<string, unknown> }) => {
+        if (cmd === 'harness_list_models') return { models: [] }
+        if (cmd === 'omt_call' && args?.method === 'ui/filters-set') {
+          writes.push((args.params?.filters ?? {}) as Record<string, unknown>)
+          return {}
+        }
+        return invokeRoutesOf(baseDialogRoutes(), harnesses)(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '派发' })).toBeTruthy())
+    const select = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+    // 先选中 claude（harness 组），再定向 pi agent（agent 组）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    // 勾「我已知悉」+「记住」（定向 pi 未确认过 pi——ack 面板在场）
+    const ackBox = await waitFor(() => {
+      const el = document.querySelector('.ack-box') as HTMLElement | null
+      expect(el).toBeTruthy()
+      return el as HTMLElement
+    })
+    for (const cb of within(ackBox).getAllByRole('checkbox')) fireEvent.click(cb)
+    fireEvent.click(screen.getByRole('button', { name: '派发' }))
+    void props
+    await waitFor(() => expect(writes.length).toBeGreaterThan(0))
+    const bag = writes[0] as { approvalAck?: Record<string, boolean>; defaultHarness?: string; models?: Record<string, unknown> }
+    expect(bag.approvalAck, 'ack 只写实际派发的 pi').toMatchObject({ pi: true })
+    expect(bag.approvalAck?.claude, 'claude 从未被确认，不得写入').toBeUndefined()
+    expect(bag.defaultHarness).toBe('pi')
+    const models = bag.models ?? {}
+    expect(models).not.toHaveProperty('claude', '模型记忆不得写在 claude 名下')
+  })
+})
+
 describe('F-TERM-190：后台派发弹窗可选 claude', () => {
   it('claude 出现在 harness 下拉中、可选并渲染知情确认勾选框', async () => {
     const routes = baseDialogRoutes()
     const harnesses = [
       harnessWire({}),
       harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
     ]
     await renderDialog({}, invokeRoutesOf(routes, harnesses))
     // 下拉里两个 harness 都在（修复前 claude 被过滤，只剩 omp）——先等

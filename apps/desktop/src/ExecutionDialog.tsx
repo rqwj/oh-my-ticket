@@ -304,11 +304,14 @@ export function ExecutionDialog({
       clearTimeout(slowTimer)
       // 偏好记忆（bag v2，只动 v2 字段）：defaultHarness 随成功派发记为
       // 本次选择；勾「记住」时再写 approvalAck（另一 workspace 仍要求确认）；
-      // F-DEFAULT-MODEL：models 记本次选择（空选择 = 清除该 provider 记忆）
+      // F-DEFAULT-MODEL：models 记本次选择（空选择 = 清除该 provider 记忆）。
+      // F-TERM-202：全部按**实际派发的** harness（定向 agent 时是它的
+      // harness，不是下拉当前选中的）——确认判断已按 effectiveHarness，
+      // 写入若用 selected 会把未确认过的 harness 记为已确认
       void writeHarnessBag(home.homeId, {
-        defaultHarness: selected,
-        ...(rememberChecked ? { approvalAck: { [selected]: true } } : {}),
-        models: { [selected]: modelSel },
+        defaultHarness: effectiveHarness,
+        ...(rememberChecked ? { approvalAck: { [effectiveHarness]: true } } : {}),
+        models: { [effectiveHarness]: modelSel },
       })
       onDispatched(outcome)
       onClose()
