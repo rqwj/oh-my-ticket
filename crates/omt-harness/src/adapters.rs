@@ -89,6 +89,18 @@ pub enum AgentEndOutcome {
 /// 从一行事件流提取 `agent_end` 的结论（仅 pi/omp）。None = 本行不携带
 /// agent_end，或形状不足以改变既有结论（`willRetry: true` 的错误、
 /// `stopReason: "aborted"`、messages 里没有 assistant 消息）。
+/// F-TERM-203：`errors[]` 数组各项 message 的拼接（空项跳过；全空返回
+/// None 走占位）。独立小函数便于变异验证。
+fn errors_detail(ev: &serde_json::Value) -> Option<String> {
+    let joined = ev["errors"]
+        .as_array()?
+        .iter()
+        .filter_map(|e| e["message"].as_str().filter(|m| !m.is_empty()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!joined.is_empty()).then_some(joined)
+}
+
 pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutcome> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -108,13 +120,17 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
                 .as_str()
                 .is_some_and(|s| s.starts_with("error_"));
         return if failed {
-            Some(AgentEndOutcome::Failed {
-                detail: ev["result"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "claude result 以错误收尾（无 result 文本）".to_string()),
-            })
+            // F-TERM-203：detail 三级回退——`result` 文本 → `errors[]` 各项
+            // 的 message 拼接 → 占位文字。`errors[]` 形状来自文档记忆，
+            // 仓库无真实 claude 采样；脱敏与限长由 classify 出口的
+            // sanitize_stderr_tail 统一处理
+            let detail = ev["result"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| errors_detail(&ev))
+                .unwrap_or_else(|| "claude result 以错误收尾（无错误文本）".to_string());
+            Some(AgentEndOutcome::Failed { detail })
         } else {
             Some(AgentEndOutcome::Succeeded)
         };
@@ -372,7 +388,8 @@ fn parse_pi_family(ev: &serde_json::Value) -> Vec<serde_json::Value> {
 // claude (U14)
 // ---------------------------------------------------------------------------
 
-/// claude `--output-format stream-json --verbose`（2.1.310 实测形状）：
+/// claude `--output-format stream-json --verbose`（形状来自公开文档与假
+/// 脚本流——仓库没有真实 claude 采样，待手工验收回填）：
 /// 顶层 `type` 分派——`system`（init 等噪声，session_id 经
 /// [`extract_session_id`] 取）、`assistant`（content 数组的 text /
 /// tool_use 块）、`user`（tool_result 块）、`result`（收官：usage 总额）。
@@ -694,8 +711,8 @@ mod tests {
         );
     }
 
-    /// U14：claude stream-json 真实形状（2.1.310 `--output-format stream-json
-    /// --verbose` 采样，裁剪至关键字段）。system/init 携带会话 ID；assistant
+    /// U14：claude stream-json 形状（据公开文档构造，仓库无真实采样，
+    /// 待手工验收回填）。system/init 携带会话 ID；assistant
     /// 文本块 / tool_use / user 的 tool_result / result 收官各映射为统一
     /// 事件；未知类型回落 raw 不中断。
     #[test]
@@ -757,7 +774,33 @@ mod tests {
         );
     }
 
-    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败——真实
+    /// F-TERM-203：error_* 无 `result` 文本时读 `errors[]`——每项 message
+    /// 拼接为 detail；`result` 优先；两处都无才有占位文字。`errors[]` 形状
+    /// 来自文档记忆，仓库无真实 claude 采样。
+    #[test]
+    fn claude_result_error_detail_prefers_result_then_errors() {
+        let with_result = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"from result","session_id":"s","errors":[{"message":"from errors"}]}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", with_result),
+            Some(AgentEndOutcome::Failed {
+                detail: "from result".into()
+            })
+        );
+        let only_errors = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s","errors":[{"message":"boom-1"},{"message":"boom-2"}]}"#;
+        assert_eq!(
+            extract_agent_outcome("claude", only_errors),
+            Some(AgentEndOutcome::Failed {
+                detail: "boom-1; boom-2".into()
+            })
+        );
+        let bare = r#"{"type":"result","subtype":"error_stream","is_error":true,"session_id":"s"}"#;
+        assert!(matches!(
+            extract_agent_outcome("claude", bare),
+            Some(AgentEndOutcome::Failed { detail }) if detail.contains("无错误文本")
+        ));
+    }
+
+    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败——真实
     /// claude 的 is_error 形态未全验证（可能缺省/false），顺手加固。
     #[test]
     fn claude_result_error_subtype_yields_failure() {
