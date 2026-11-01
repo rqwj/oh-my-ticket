@@ -1,16 +1,17 @@
 # 阶段 D 与验收遗留任务
 
-本文交给实现 agent。目标分三批：修掉 B/C 验收留下的问题，做 U14（claude 子 agent），做 U15（pi / omp / opencode 主 agent）。
+本文交给实现 agent。目标分四批：修掉 B/C 验收留下的问题，做 U14（claude 子 agent），做 U14A（codex 接入，2026-11-01 追加），做 U15（pi / omp / opencode 主 agent）。
 
 - 分支：从 `feat/desktop-terminal-phase-c` 的 `a7ea84e` 新建 `feat/desktop-terminal-phase-d`。B、C 的 PR 由用户另行处理，不要动这两个分支。
-- 需求与设计：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`，U14、U15 在第 901、925 行。
+- 需求与设计：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`，U14、U14A、U15 按单元标题查找。
 - 问题原文：`docs/plans/2026-09-06-1245-review-desktop-agents-dispatch-findings-log.md` 的台账。动手前先读对应行，本文只写取舍。
 
 | 批次 | 内容 | 完成后 |
 |---|---|---|
 | 1 | 验收遗留的 11 项 | 停下，等 review |
 | 2 | U14 | 停下，等 review |
-| 3 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
+| 3 | U14A：codex 接入，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 每个单元完成后停下，等 review |
+| 4 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
 
 每项一个独立提交，按表内顺序做。
 
@@ -86,7 +87,13 @@ cd apps/desktop && pnpm test && pnpm build
 
 ---
 
-## 批次 3：U15 其余 harness 主 agent
+## 批次 3：U14A codex 接入
+
+U14 已在台账 §140 收口。按 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md` 执行，单元、验收规格和约束都以该文档为准。
+
+spike（C0）由用户或验收 session 运行。S2、S5、S6 通过、结论写进该文档之后，实现 agent 才开始写代码。
+
+## 批次 4：U15 其余 harness 主 agent
 
 计划要求 spike 优先，而 spike 需要真实 harness 和 GUI，超出上面的工作约束。所以这样分工：
 
@@ -120,4 +127,5 @@ cd apps/desktop && pnpm test && pnpm build
 
 1. **批次 1：** 打开 claude 主 agent 没有 hook 报错；筛选面板折叠和恢复正常；失败详情看得全；重复派发同一 run 后，失败行的统计正确。
 2. **U14：** 主 agent 派发一个 claude 子 agent，查看它的只读 transcript；用不可用的模型派发，显示 failed 并写明错误。
-3. **U15：** 每个通过 spike 的 harness 走完计划 Verification Contract 的手工清单，并记录 harness 版本。
+3. **U14A：** 主 agent 派发一个 codex 子 agent，查看只读 transcript；用不可用的模型派发，显示 failed 并写明错误；记录 codex 版本。
+4. **U15：** 每个通过 spike 的 harness 走完计划 Verification Contract 的手工清单，并记录 harness 版本。

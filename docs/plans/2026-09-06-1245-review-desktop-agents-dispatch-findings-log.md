@@ -4320,3 +4320,30 @@ exit 0
 | 变异 | 用例与失败原因 |
 |---|---|
 | F-TERM-212(3)：prompt 判定恢复「最长非 flag 参数」 | `F-TERM-212：启动行只在确定是 prompt 时显示；无 prompt 只显程序名+pid` 失败——(a) 短 prompt 场景显示了 MCP 路径（`/tmp/omt/agents…`）而非 `do the thing` |
+
+### §140. §139 复核（2026-11-01，`35b91a1`）
+
+在 `35b91a1` 的独立 worktree 里验证，review 前后主工作区 HEAD 不变。未启动真实 claude。范围是 §139 的三项。
+
+结论：通过，F-TERM-212 关闭。U14 的代码 review 到此结束，只剩派发弹窗的手工确认。
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `cargo test --workspace` | 697 通过，0 失败，5 ignored；F-TERM-197 这轮未出现 |
+| `cargo fmt --check`、根目录 typecheck、`build:daemon`、桌面 `pnpm build` | 通过 |
+| 根目录 vitest、桌面 vitest | 447、443 全部通过 |
+
+| 项目 | 结果 |
+|---|---|
+| (1) `rate_limit_event` | 通过。注释和 fixture 已改成真实形状，§137 的两处说明已就地更正 |
+| (2) 跨轮查找 | 通过。只在带 ID 且当前轮配不上时才构建，无 ID 的顺序配对用例在变异下失败 |
+| (3) 启动行 | 通过。恢复旧判定后 `F-TERM-212：启动行只在确定是 prompt 时显示；无 prompt 只显程序名+pid` 失败 |
+
+**真实 argv 重放：** 验收环境全部 50 次 `session_start` 过新判定。worker 都显示 prompt 开头，pi 无 prompt 时只显示程序名和 pid，没有再出现模型名、session ID 或路径。
+
+**不阻塞的遗留：** 名单缺 `--append-system-prompt`，20 次 claude master 启动行显示系统提示开头「You are running inside an OMT workspace.」。文字无害，也不是模型名或路径，不单开一轮。opencode 在验收历史里没有样本，argv 由描述符推断。
+
+**§139 的偶发失败：** 根目录 vitest 与 clippy、workspace 测试并行时失败 1 个用例，用例名未捕获。这轮串行运行 447 全过，无法确认是哪个用例，继续观察。
+
+**派发弹窗手工确认（2026-11-01，追加）：** 通过。harness 下拉的 `Harness` 组和 `空闲 Agent（续跑；主 agent 不可后台续跑）` 组标题完整。claude 和 pi 的 master 都显示「主 agent·不可后台续跑」且置灰，worker 可选，没有会话的 Agent 24 显示「新开」，最长的 `Agent 34（claude·no-such-model-u14·续跑）` 没有撑破。下拉框是原生控件，列出 35 个空闲 agent，历史多时会很长，这不是 U14 的问题，不处理。U14 手工验收全部完成。

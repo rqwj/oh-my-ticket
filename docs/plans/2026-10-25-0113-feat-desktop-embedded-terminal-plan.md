@@ -348,11 +348,14 @@ flowchart LR
   end
   subgraph D["阶段 D 其余 harness + claude 子 agent"]
     U14
+    U14A
     U15
   end
   U2 --> U8
   U10 --> U11
   U7 --> U14
+  U14 --> U14A
+  U14A --> U15
   U13 --> U15
 ```
 
@@ -364,7 +367,7 @@ flowchart LR
 
 ### Sequencing
 
-按阶段 A → B → C → D 推进。阶段 A 可以单独合入并上线。阶段 B 内部的依赖链是 U3 → U4 → U5 → U6 → U8；U7 可以和 U4–U6 并行。阶段 C 依赖 U10 完成交互式 exec 的生命周期。阶段 D 中 U14 只依赖 U7，U15 依赖阶段 C。
+按阶段 A → B → C → D 推进。阶段 A 可以单独合入并上线。阶段 B 内部的依赖链是 U3 → U4 → U5 → U6 → U8；U7 可以和 U4–U6 并行。阶段 C 依赖 U10 完成交互式 exec 的生命周期。阶段 D 中 U14 只依赖 U7，U14A（2026-11-01 追加）排在 U14 之后、U15 之前，U15 依赖阶段 C。U14A 对 U15 只是先后顺序：它的 spike 不通过时记录结论并继续 U15。
 
 实现在独立 worktree 的新分支上做。当前工作区的 `feat/harness-benchmark` 上有另一个 agent 正在提交，不要在这个分支上动代码。
 
@@ -437,6 +440,7 @@ flowchart LR
 | U12 | 父子关联、嵌套与跨工作区派发 | `crates/omt-exec/src/{agents.rs,local.rs,grants.rs}`、`apps/desktop/src/AgentsPanel.tsx` | U11 |
 | U13 | 接管子 agent | `crates/omt-exec/src/{launch.rs,agents.rs,local.rs}`、`apps/desktop/src/{AgentsPanel.tsx,StatusDecisionDialog.tsx}` | U12 |
 | U14 | claude 子 agent 与只读 transcript | `crates/omt-harness/src/{harness.rs,adapters.rs}`、`crates/omt-exec/src/policy.rs` | U7 |
+| U14A | codex harness 接入与 spike | 见 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md` | U14 |
 | U15 | pi / omp / opencode 主 agent 终端 | `crates/omt-harness/src/harness.rs`、`crates/omt-exec/src/mcp_injection.rs`、`apps/desktop/src/terminalKeymap.ts` | U13 |
 
 ### 阶段 A：图标栏与工作区设置
@@ -922,6 +926,42 @@ flowchart LR
 
 **Verification**：crate 测试通过；手工让主 agent 派发一个 claude 子 agent 并查看它的 transcript。
 
+### U14A. codex harness 接入与 spike
+
+**Goal**：确认 codex 能否作为 harness 接入 OMT，通过后支持 headless 子 agent 和只读 transcript。主 agent 终端不在本单元内，通过后作为第四个 harness 并入 U15。
+
+**来源**：2026-11-01 用户追加范围，要求排在 U15 之前。codex 此前不在 `REGISTRY` 和本计划内。
+
+**Requirements**：R20（codex 阶段，范围待 spike 后定案）。
+
+**Dependencies**：U14。
+
+**Files**（以 Codex 开发计划的 C1 到 C5 为准，spike 通过后才动）：
+- 修改 `crates/omt-harness/src/{harness.rs,adapters.rs,sanitize.rs}`、`crates/omt-exec/src/{executor.rs,mcp_injection.rs,launch.rs}`、`apps/desktop/src/{AgentsPanel.tsx,ExecPolicySection.tsx,store.ts}`、`README.md`
+- 测试：`adapters.rs` 内使用真实样本脱敏后的 fixture；`crates/omt-runtime/tests/exec_shim.rs` 新增 codex 假脚本用例
+
+**Approach**：开发计划和验收规格见 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md`，以该文档为准。
+
+1. 用户或验收 session 运行 spike，保存 raw 样本。
+2. 结论写进该文档的「Spike 结论」一节。
+3. S2、S5、S6 通过后才开始写代码。
+4. 失败时先分类原因：配置和脚本问题修改后重跑；需要放宽审批或改变沙箱边界，以及 S1 不通过时，停下由用户决定；确认无法工作时才放弃，转入 U15。
+
+**Execution note**：spike 优先。下面这些全部是待验证项，不能把记忆当事实：
+- 配置能否与用户的 `~/.codex` 隔离。这一项排第一，不能隔离就先写明风险，由用户决定是否继续。
+- 无人值守参数、prompt 传递方式、JSON 事件流形状（工具调用、工具结果、用量、失败结论）、失败时的退出码。
+- 会话 ID 的获取和续跑方式。
+- 模型列表、登录方式和版本探测。
+- 能否注入 omt-exec 并以 `exec:<id>` 认领。用户的同名配置只在本次 exec 内被覆盖，配置文件不被写入。
+
+**Test scenarios**（spike 定案后补全）：
+- 真实样本 fixture 解析为规范化事件，并提取出会话 ID。
+- 未知事件类型输出 raw，不中断解析。
+- 失败结论在 exit 0 和非 0 下都写入 `failureDetail`。
+- `codex` 未在 policy 白名单时，MCP 派发被拒绝。默认白名单是否加入，由 spike 结论决定。
+
+**Verification**：crate 测试通过；手工让主 agent 派发一个 codex 子 agent，查看只读 transcript；用不可用的模型派发，显示 failed 并写明错误。记录 codex 版本。
+
 ### U15. pi / omp / opencode 主 agent 终端
 
 **Goal**：另外三个 harness 也能作为主 agent 运行在内嵌终端里，支持重连、恢复和接管。
@@ -939,6 +979,7 @@ flowchart LR
 2. spike 结论追加到 `docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md` 的 Sources 一节。
 3. 根据结论定案每个 harness 的做法，再写实现。
 4. 某个 harness 验证不通过时，「打开终端」的 harness 选择中将它置灰并注明原因，不阻塞其他 harness。
+5. U14A 通过时，codex 作为第四个 harness 加入本单元的 spike；U14A 不通过时，本单元不涉及 codex。
 
 **Execution note**：spike 优先，每个 harness 的 spike 结论确定后再写对应的实现和测试。
 
@@ -980,6 +1021,6 @@ CI 只跑 macOS，已经覆盖上表中的自动化命令。手工验收清单�
 - 阶段 A：图标栏、右键菜单、工作区设置可以单独上线；原顶栏和切换弹窗已移除。
 - 阶段 B：claude 主 agent 能在终端里打开、交互、关闭桌面端后继续运行、连回和恢复；手工验收清单中与 claude 相关的项全部通过。
 - 阶段 C：claude 主 agent 能派发 pi 子 agent，子 agent 嵌套显示；能接管子 agent 并完成状态裁决；子 agent 无法再派发。
-- 阶段 D：claude 子 agent 的 transcript 可读；pi、omp、opencode 中通过 spike 验证的 harness 能作为主 agent 使用，未通过的在界面上置灰并注明原因。
+- 阶段 D：claude 子 agent 的 transcript 可读；codex 的 spike 结论已记录，通过时可作为子 agent 派发；pi、omp、opencode 以及通过 U14A 的 codex 中，通过 spike 验证的 harness 能作为主 agent 使用，未通过的在界面上置灰并注明原因。
 
 **每个单元**：Test scenarios 全部有对应测试，Verification 中列出的命令通过。
