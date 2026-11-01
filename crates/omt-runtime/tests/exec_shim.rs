@@ -504,17 +504,100 @@ exit 1
     );
 }
 
-/// F-TERM-200（有 run 形态）：is_error + exit 1 且 run 仍有 pending item——
-/// 失败结论必须优先于「未认领」判定，不得被改写成「worker 未认领任何项」。
-/// 经完整 dispatch 链（真 daemon + 真 CLI）。
+/// F-TERM-200 / §133 F-TERM-207(1)（有 run 形态）：run 仍有 pending item
+/// 时假 claude **真实输出** is_error 的 result 行后 `exit 1`——失败结论必须
+/// 优先于「未认领」判定，failureDetail 是真实错误且不含「未认领」。
+/// 经完整 dispatch 链（真 daemon + 真 CLI）。变异：classify 恢复 exit 0
+/// 限定后此用例必须失败（详情退回「未认领」改写）。
 #[test]
 fn claude_result_is_error_exit_one_with_run_prefers_real_error() {
-    let ctx = common_like_ctx("f200-claude-unclaimed");
+    let ctx = common_like_ctx("f207-claude-iserror");
     let mut daemon = daemon_like(&ctx, ctx.home.clone());
     wait_descriptor(&ctx.runtime_dir);
+    // 不认领（不调 MCP）但输出失败结论——「未认领」与「流内失败结论」
+    // 两条路径都 competing，后者必须赢
     install_fake_claude(
         &ctx,
-        "sleep 1\nexit 1", // 不认领、非 0 退出——两条「未认领/退出码」路径都 competing
+        concat!(
+            "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s207\",\"cwd\":\"/ws\",\"tools\":[]}'", "\n",
+            "echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API Error (529): overloaded-207\",\"session_id\":\"s207\"}'", "\n",
+            "exit 1",
+        ),
+    );
+    let ticket = create_chain(&ctx, ctx.home.to_str().unwrap());
+    let home = served_home(&ctx);
+    let out = run_cli(
+        &ctx,
+        &[
+            "--home",
+            &home,
+            "exec",
+            "start",
+            "--harness",
+            "claude",
+            "--node",
+            &ticket,
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = started["agentId"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let a = omt_exec::agents::get_agent(&ctx.runtime_dir, &home, &agent_id)
+            .unwrap()
+            .expect("agent");
+        if !matches!(
+            a.status,
+            omt_exec::agents::AgentRecordStatus::Running
+                | omt_exec::agents::AgentRecordStatus::Starting
+        ) {
+            break a;
+        }
+        assert!(Instant::now() < deadline, "claude worker 未在 30s 内终态");
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert_eq!(
+        settled.status,
+        omt_exec::agents::AgentRecordStatus::Failed,
+        "is_error + exit 1 也要判 failed"
+    );
+    let detail = settled.execs[0]
+        .failure_detail
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        detail.contains("overloaded-207"),
+        "failureDetail 必须是流里的真实错误：{detail}"
+    );
+    assert!(
+        !detail.contains("未认领"),
+        "流内失败结论优先，不得被「未认领」判定改写：{detail}"
+    );
+    daemon.kill();
+}
+
+/// §133 F-TERM-207(1)：上面的对照用例——exit 1 且**不输出** result 行的
+/// 未认领 worker（名字如实：这是「未认领判定在 exit 1 下仍工作」的锁定，
+/// 不是真实错误优先的证明）。classify 恢复 exit 0 限定不影响本用例。
+#[test]
+fn claude_unclaimed_worker_exit_one_marks_failed() {
+    let ctx = common_like_ctx("f207-claude-unclaimed");
+    let mut daemon = daemon_like(&ctx, ctx.home.clone());
+    wait_descriptor(&ctx.runtime_dir);
+    // 有输出（绕过起动窗分支→Exited(1)）但不认领、不输出 result——
+    // 落到 flag_unclaimed_worker 的改写路径
+    install_fake_claude(
+        &ctx,
+        concat!(
+            "echo '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"not claiming\"}]},\"session_id\":\"u\"}'", "\n",
+            "exit 1",
+        ),
     );
     let ticket = create_chain(&ctx, ctx.home.to_str().unwrap());
     let home = served_home(&ctx);
@@ -559,9 +642,15 @@ fn claude_result_is_error_exit_one_with_run_prefers_real_error() {
         omt_exec::agents::AgentRecordStatus::Failed,
         "exit 1 的未认领 worker 也要判 failed"
     );
-    // 假 claude 不输出 result 行，此形态下详情来自未认领判定路径；核心
-    // 断言是 Failed 状态本身——真实错误优先的对照用例（is_error + exit 1）
-    // 见上，此用例锁定 exit 1 下未认领判定仍工作（不被 exit-1 分支吞掉）。
+    // 详情来自未认领判定路径（无流内失败结论可优先）
+    let detail = settled.execs[0]
+        .failure_detail
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        detail.contains("未认领"),
+        "此形态的详情应如实写未认领：{detail}"
+    );
     daemon.kill();
 }
 
