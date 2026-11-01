@@ -62,7 +62,7 @@ exec policy
 ### 派发策略（`<runtime-dir>/exec/policy.json`）
 
 - **文件与默认值**：缺省为 `allowFromCli: true`、`allowFromMcp: false`、
-  `harnesses: ["pi","omp","opencode"]`、`workspaces: "homeWorkspaceOnly"`、
+  `harnesses: ["pi","omp","opencode","claude"]`、`workspaces: "homeWorkspaceOnly"`、
   `maxConcurrent: 4`、`maxDurationSec: 1800`、`approvalMode: "inherit"`。文件
   存在但无法解析或含未知字段 = **fail closed**：CLI / MCP 的派发一律
   `POLICY_INVALID` 拒绝；桌面端派发不受影响。调用方请求的 `maxDurationSec`

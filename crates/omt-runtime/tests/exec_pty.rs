@@ -961,7 +961,8 @@ fn claude_resume_argv_uses_latest_session_ref() {
 }
 
 /// U14 / F-TERM-136：交互 exec 的 `binaryArgs` 登记实际 argv（脱敏）——
-/// 此前恒空（无人值守那套参数也从不写入）。claude master 的交互 argv 带
+/// 修复前注册的是 dispatch 的 headless argv（含无人值守参数），不是实际
+/// 的交互形态。claude master 的交互 argv 带
 /// `--session-id`（预分配）与 MCP 注入参数，**不带**无人值守的 `-p` /
 /// `--dangerously-skip-permissions` / stream-json。
 #[test]
@@ -1012,7 +1013,7 @@ fn interactive_exec_records_actual_argv_in_binary_args() {
     }
 }
 
-/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——
+/// F-TERM-139：宿主 harness 的会话类环境变量不下传给被拉起的 harness——
 /// 桌面端若从运行着 Claude Code 的终端启动，漏下去的 CLAUDECODE /
 /// CLAUDE_CODE_* 等会让子 harness 把 transcript 挂到宿主会话（/resume
 /// 失效）并指向宿主的消息 socket。OMT 自己注入的 CLAUDE_CODE_NO_FLICKER

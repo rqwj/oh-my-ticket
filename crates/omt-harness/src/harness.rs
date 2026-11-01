@@ -291,7 +291,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         label: "Claude Code",
         binary_name: "claude",
         probe_args: &["--version"],
-        // U14 落地 headless 子 agent 时以真机验证回填；交互式（U7）不消费
+        // 无人值守权限参数（headless 子 agent 用；交互式不消费）——真机
+        // 验证待 U14 手工验收回填
         unattended_flag: &["--dangerously-skip-permissions"],
         prompt_channel: PromptChannel::Argv,
         argv_prefix: &[],
@@ -299,8 +300,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         headless_flags: &["-p"],
         login_args: &[],
         model_args: &["--model"],
-        // claude 的模型列表经 `claude model list`（3.x）——U14 接入子 agent 时
-        // 真机核对；空 = 暂不列模型
+        // claude 的模型列表经 `claude model list`（3.x）——尚未接入（空 =
+        // 不列模型），接入时需真机核对；不影响派发（model 可手输）
         model_list_args: &[],
         json_args: &["--output-format", "stream-json", "--verbose"],
         resume_args: &["--resume"],

@@ -834,7 +834,7 @@ mod tests {
         );
     }
 
-    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论
+    /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 的会话结论
     /// ——claude 进程仍 exit 0，必须产出错误摘要供 classify 转 Failed；
     /// 成功的 result 清除结论；`is_error` 缺省视为成功。
     #[test]

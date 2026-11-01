@@ -1796,7 +1796,9 @@ pub(crate) fn dispatch_daemon_side(
         run_id: run_id.clone(),
         binary_path: Some(plan.program.display().to_string()),
         // 与 transcript header 的 session_start args 镜像（含 prompt——
-        // desktop 模板 + run_id，非敏感；secrets 见 sanitize_args 纪律）
+        // desktop 模板 + run_id，非敏感；secrets 见 sanitize_args 纪律）。
+        // F-TERM-196：注册时尚未注入 MCP spawn_args（shim 侧随后并入并覆
+        // 写，见 shim 的 on_spawned / F-TERM-136 路径）——此值为初始快照
         binary_args: sanitize_args(&args),
         // F-VIEW3：续跑列表展示本次模型
         model: model.map(str::to_string),

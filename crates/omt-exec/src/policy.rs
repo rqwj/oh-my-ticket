@@ -302,8 +302,15 @@ mod tests {
         assert!(check_launch(&p, LaunchOrigin::Cli, "pi").is_ok());
         let mcp = check_launch(&p, LaunchOrigin::Mcp, "pi").unwrap_err();
         assert_eq!(mcp.field, "allowFromMcp");
-        // U14：claude 进默认白名单——CLI 派发放行；白名单外的仍拒
+        // U14：claude 进默认白名单——CLI 与 MCP 派发都放行（无 policy.json
+        // 时 MCP 的 claude 子 agent 不过白名单这一关，allowFromMcp 仍按
+        // check_launch_master 的授权面处理）；白名单外的仍拒
         assert!(check_launch(&p, LaunchOrigin::Cli, "claude").is_ok());
+        let claude_mcp = check_launch(&p, LaunchOrigin::Mcp, "claude").unwrap_err();
+        assert_eq!(
+            claude_mcp.field, "allowFromMcp",
+            "MCP 拒的是来源开关而非白名单"
+        );
         let off_list = check_launch(&p, LaunchOrigin::Cli, "unknown-harness").unwrap_err();
         assert_eq!(off_list.field, "harnesses");
         let no_cli = ExecPolicy {

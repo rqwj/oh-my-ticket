@@ -403,16 +403,27 @@ exit 0
 }
 
 /// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
-/// exit 0——agent 必须收口 failed 且 failureDetail 带错误文本。
+/// exit 0——agent 必须收口 failed 且 failureDetail 带错误文本，并走
+/// `sanitize_stderr_tail` 的脱敏与限长（handoff 要求；§124 指出 e2e 此前
+/// 只断言 contains）。fixture 的 error_during_execution 形状为构造样本
+/// （仓库无 claude 原始采样——真实 error_* 的 result 形状待手工验收核对，
+/// §124 F-TERM-196(6)）。
 #[test]
 fn claude_result_is_error_exit_zero_records_failed() {
-    let body = r#"
-echo '{"type":"system","subtype":"init","session_id":"s","cwd":"/ws","tools":[]}'
-echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"trying"}]},"session_id":"s"}'
-echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error (400): model not found for gpt-nope","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}'
+    let long_detail = format!(
+        "API Error (400): model not found for gpt-nope --api-key=sk-secret-{} trailing",
+        "x".repeat(8_000)
+    );
+    let escaped = long_detail.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(
+        r#"
+echo '{{"type":"system","subtype":"init","session_id":"s","cwd":"/ws","tools":[]}}'
+echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"trying"}}]}},"session_id":"s"}}'
+echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"{escaped}","session_id":"s","usage":{{"input_tokens":1,"output_tokens":1}}}}'
 exit 0
-"#;
-    let rig = claude_rig(body);
+"#
+    );
+    let rig = claude_rig(&body);
     let status = shim(&rig).status().unwrap();
     assert!(status.success(), "{status:?}");
     let a = agent(&rig);
@@ -423,6 +434,17 @@ exit 0
     );
     let detail = a.execs[0].failure_detail.as_deref().unwrap_or_default();
     assert!(detail.contains("model not found"), "detail: {detail}");
+    // F-TERM-196(5)：脱敏——凭证值不落档
+    assert!(
+        !detail.contains("sk-secret"),
+        "failureDetail 必须脱敏（--api-key 的值不得落档）：{detail}"
+    );
+    // 限长——远小于原文（原文 > 8000 字符）
+    assert!(
+        detail.chars().count() < 1_000,
+        "failureDetail 必须限长（{} 字符）",
+        detail.chars().count()
+    );
 }
 
 /// U14 补充 2（F-TERM-146 探针对 claude 同样生效）：claude worker 未认领
