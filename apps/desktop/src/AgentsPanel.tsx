@@ -453,17 +453,27 @@ export function AgentsPanel({
           ) : (
             enabledHarnesses.map(h => {
               const ready = h.state === 'ready'
+              // U14A C1：masterUnsupported 的 harness 不能开主 agent 终端
+              //（后端 launch::start 的 Interactive 分支另有硬闸）
+              const unsupported = h.masterUnsupported ?? null
               return (
                 <button
                   key={h.id}
                   className="chip"
                   role="menuitem"
-                  disabled={!ready || openingTerminal}
-                  title={ready ? `以 ${h.label} 打开主 agent 终端` : '未检测到——到 设置 → Harnesses 配置'}
+                  disabled={!ready || openingTerminal || unsupported !== null}
+                  title={
+                    unsupported !== null
+                      ? unsupported
+                      : ready
+                        ? `以 ${h.label} 打开主 agent 终端`
+                        : '未检测到——到 设置 → Harnesses 配置'
+                  }
                   onClick={() => void openTerminalWith(h.id)}
                 >
                   {h.label}
                   {!ready && <span className="muted">（未检测到）</span>}
+                  {unsupported !== null && <span className="muted">（主 agent 暂不支持）</span>}
                 </button>
               )
             })
@@ -1004,6 +1014,13 @@ export function AgentsPanel({
     }
     if (agent.execs.some(e => e.pendingStatusDecision)) {
       return { active: false, reason: '上一次接管还在等待 ticket 状态裁决' }
+    }
+    // U14A C1：harness 不支持交互（TUI）模式——接管是交互式续接，置灰
+    //并显示原因；「继续执行」（headless 续跑）不受影响。后端 launch::start
+    // 的 Interactive 分支另有硬闸，这里只是入口如实
+    const unsupported = harnesses.find(h => h.id === agent.harness)?.masterUnsupported
+    if (unsupported) {
+      return { active: false, reason: unsupported }
     }
     return { active: true, reason: null }
   }

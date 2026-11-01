@@ -129,6 +129,10 @@ export interface HarnessEntry {
   state: 'ready' | 'notDetected' | 'pendingVerification'
   /** 无人值守放行 flag（弹窗确认文案与预览说明用） */
   unattendedFlag: string[]
+  /** U14A C1：主 agent（交互/TUI）能力声明——不支持的原因；null/缺省 =
+   *  支持。「打开终端」菜单与「接管」入口据此置灰并显示原因（后端
+   *  launch::start 的 Interactive 分支另有硬闸） */
+  masterUnsupported?: string | null
   /**
    * U7 起投影携带的已存用户配置（回显编辑用，v1 env 值为字面量）；
    * 旧 fixture/降级缺省按空处理。

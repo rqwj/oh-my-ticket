@@ -154,6 +154,7 @@ pub fn capture_with_timeout(binary: &Path, args: &[&str], timeout_secs: u64) -> 
 // 静态类型表（计划 §3.1）
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 pub struct HarnessDescriptor {
     pub id: &'static str,
     pub label: &'static str,
@@ -206,6 +207,10 @@ pub struct HarnessDescriptor {
     /// KTD11/R15：交互（TUI）模式的额外 env（值非敏感——静态字面量，可进
     /// descriptor）。claude：DOM 渲染器 + NO_FLICKER（spike 实测闪烁最少）。
     pub interactive_env: &'static [(&'static str, &'static str)],
+    /// U14A C1：不支持交互（TUI）模式的原因（主 agent 终端/接管/交互式
+    /// 恢复会据此拒绝；None = 支持）。现有四家都是 None；codex 在 U15
+    /// 之前声明原因。headless 派发与「继续执行」续跑不受影响。
+    pub master_unsupported: Option<&'static str>,
 }
 
 /// dispatch prompt 的传递渠道（provider 适配差异，注册表静态声明）。
@@ -237,6 +242,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         session_prealloc_args: &[],
         system_prompt_args: &[],
         interactive_env: &[],
+        master_unsupported: None,
     },
     HarnessDescriptor {
         id: "omp",
@@ -259,6 +265,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         session_prealloc_args: &[],
         system_prompt_args: &[],
         interactive_env: &[],
+        master_unsupported: None,
     },
     HarnessDescriptor {
         id: "pi",
@@ -285,6 +292,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         session_prealloc_args: &[],
         system_prompt_args: &[],
         interactive_env: &[],
+        master_unsupported: None,
     },
     HarnessDescriptor {
         id: "claude",
@@ -311,6 +319,7 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         session_prealloc_args: &["--session-id"],
         system_prompt_args: &["--append-system-prompt"],
         interactive_env: &[("CLAUDE_CODE_NO_FLICKER", "1")],
+        master_unsupported: None,
     },
 ];
 
@@ -864,6 +873,17 @@ fn probe_descriptor(detected: Option<&Path>, d: &HarnessDescriptor) -> Option<St
     })
 }
 
+/// U14A C1：交互（TUI）模式是否被该 harness 支持——`master_unsupported`
+/// 声明不支持原因（codex 主 agent 终端是 U15 的工作）。主 agent 启动、
+/// 接管、交互式恢复都在 `launch::start` 入口经此判定（不能只靠前端）；
+/// headless（含「继续执行」续跑）不经此判定。
+pub fn check_interactive_supported(d: &HarnessDescriptor) -> Result<(), &'static str> {
+    match d.master_unsupported {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
 pub fn harness_entry(d: &HarnessDescriptor, cfg: Option<&HarnessUserConfig>) -> serde_json::Value {
     let cfg = cfg.cloned().unwrap_or_default();
     let (detected_path, detected_version) = match &cfg.binary {
@@ -919,6 +939,9 @@ pub fn harness_entry(d: &HarnessDescriptor, cfg: Option<&HarnessUserConfig>) -> 
         "manualPath": manual_path,
         "state": state,
         "unattendedFlag": d.unattended_flag,
+        // U14A C1：主 agent 能力声明（None → null）——「打开终端」菜单与
+        // 「接管」入口据此置灰并显示原因
+        "masterUnsupported": d.master_unsupported,
         // U7 (R-A)：设置页编辑需要回显已存配置（v1 值为字面量）——否则任何
         // 保存（含 Enabled 切换）都会以未知空值全量替换既有 env/args。只读
         // 投影，零语义变化；§3.1 secrets 纪律约束的是 transcript/execs/预览，
@@ -998,6 +1021,36 @@ pub fn models_value(runtime_dir: &Path, harness: &str) -> Result<serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U14A C1：master_unsupported 能力声明——check_interactive_supported
+    /// 纯函数判定交互（TUI）模式支持性；现有四家都是 None（不受影响）；
+    /// 声明了原因的 harness（codex，U15 之前）在 launch::start 的
+    /// Interactive 分支被拒。harness_list 投影携带 masterUnsupported。
+    #[test]
+    fn master_unsupported_gates_interactive_mode() {
+        // 现有四家：全部支持交互（None），判定通过
+        for d in REGISTRY {
+            assert_eq!(d.master_unsupported, None, "{} 不应声明不支持", d.id);
+            check_interactive_supported(d).expect("现有四家交互模式必须可用");
+        }
+        // 假描述符：声明原因 → Err(原因)（主 agent 启动/接管/交互恢复共用）
+        let mut fake = REGISTRY[0];
+        fake.master_unsupported = Some("Fake 主 agent 终端尚未支持（计划 U15）");
+        assert_eq!(
+            check_interactive_supported(&fake),
+            Err("Fake 主 agent 终端尚未支持（计划 U15）")
+        );
+        // 投影：harness_list 携带 masterUnsupported（None → null）
+        let entry = harness_entry(&fake, None);
+        assert_eq!(
+            entry["masterUnsupported"],
+            serde_json::json!("Fake 主 agent 终端尚未支持（计划 U15）")
+        );
+        assert_eq!(
+            harness_entry(descriptor_of("claude").unwrap(), None)["masterUnsupported"],
+            serde_json::Value::Null
+        );
+    }
 
     /// KTD11：claude 进入注册表，会话预分配 / 系统提示注入 / 交互 env 就位。
     #[test]

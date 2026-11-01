@@ -91,6 +91,19 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     // F-TERM-56 的 claude headless 闸门已随 U14 移除：流适配器（claude-
     // stream）、无人值守参数、MCP 注入（AdditionalArgs 的 spawn_args 进
     // headless argv）均已就位。
+    // U14A C1：交互（TUI）模式要求 harness 声明支持——master_unsupported
+    //（codex，U15 之前）在入口拒绝。主 agent 启动、接管、交互式恢复都走
+    // 这里（不能只靠前端置灰）；「继续执行」是 headless 续跑，不经此判定
+    if matches!(req.mode, crate::spec::LaunchMode::Interactive { .. }) {
+        if let Some(d) = harness::descriptor_of(req.harness) {
+            if let Err(reason) = harness::check_interactive_supported(d) {
+                return Err(format!(
+                    "{harness} 不支持交互模式：{reason}（headless 派发与「继续执行」续跑不受影响）",
+                    harness = req.harness
+                ));
+            }
+        }
+    }
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }

@@ -138,6 +138,8 @@ interface PanelProps {
   nodes?: OmtNode[]
   homeId?: string
   nodesLoaded?: boolean
+  selectedAgentId?: string | null
+  onResumeAgent?: (agent: AgentRecord) => Promise<void>
   onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
   onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
   onRefreshAgents?: () => void
@@ -148,7 +150,8 @@ async function renderPanel(over: PanelProps = {}) {
   const props = {
     agents: over.agents,
     parseFailed: false,
-    selectedAgentId: null,
+    selectedAgentId: over.selectedAgentId ?? null,
+    onResumeAgent: over.onResumeAgent,
     nodes: over.nodes ?? [],
     fetchRun: vi.fn().mockResolvedValue({ run: { id: 'RUN-1', status: 'running' }, items: [] }),
     eventsOf: () => [],
@@ -209,6 +212,31 @@ describe('U13 AgentsPanel：进入会话', () => {
     expect(orph).toBeDisabled()
     // 孤儿行照常提供强制终止
     expect(screen.getByRole('button', { name: '强制终止' })).toBeTruthy()
+  })
+
+  it('U14A C1：harness 不支持主 agent——「进入会话」置灰显示原因；「继续执行」不受影响', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'harness_list') {
+        return Promise.resolve({
+          harnesses: [{
+            id: 'codex', label: 'Codex', installed: true, detectedPath: '/usr/local/bin/codex',
+            detectedVersion: '0.166.0', enabled: true, binarySource: 'detected' as const,
+            manualPath: null, state: 'ready' as const, unattendedFlag: [],
+            masterUnsupported: 'Codex 主 agent 终端尚未支持（计划 U15）',
+          }],
+        })
+      }
+      return Promise.resolve({})
+    })
+    const idle = makeAgent('a-cdx', 'exec-cdx', { harness: 'codex' })
+    const onTakeoverAgent = vi.fn().mockResolvedValue(true)
+    await renderPanel({ agents: [idle], onTakeoverAgent })
+    // harness 列表异步落地——置灰等它到达再断言
+    await waitFor(() => expect(entryOf(idle)).toBeDisabled())
+    const entry = entryOf(idle)
+    expect(entry.title).toContain('尚未支持')
+    // 「继续执行」是 headless 续跑、不经交互闸门——TranscriptView 层的
+    // 对应用例见 agents.spec（U14A C1）
   })
 
   it('接管中——行显示「接管中」标注，不给进入会话；面板按 interactive 切为终端', async () => {

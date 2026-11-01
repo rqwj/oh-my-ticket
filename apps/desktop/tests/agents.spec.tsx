@@ -639,6 +639,20 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(screen.queryByText(/回到最新/)).toBeNull()
   })
 
+  it('U14A C1：主 agent 不支持的 harness——「继续执行」（headless 续跑）照常可用', async () => {
+    const { TranscriptView } = await import('../src/TranscriptView')
+    const codexAgent = makeAgent('a-cdx-r', 'exec-cdx-r', {
+      harness: 'codex',
+      status: 'exited',
+      attachment: 'none',
+      lastSessionId: 'ses_cdx',
+    })
+    render(<TranscriptView agent={codexAgent} events={[]} onResumeAgent={() => Promise.resolve()} />)
+    const resume = screen.getByRole('button', { name: '继续执行' })
+    // 该 spec 未启用 jest-dom 匹配器——直接断言 disabled 属性
+    expect(resume.disabled, '交互闸门只管接管/主 agent，不管 headless 续跑').toBe(false)
+  })
+
   it('U10 一键续跑：空闲 agent 渲染「继续执行」，点击回调；live 不渲染', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const idle = makeAgent('agent-r', 'exec-r', { status: 'exited', attachment: 'none', lastSessionId: 'ses_x' })
@@ -1729,6 +1743,29 @@ describe('U8 AgentsPanel：打开终端', () => {
     await waitFor(() =>
       expect(onOpenTerminal).toHaveBeenCalledWith('claude', 80, 24),
     )
+  })
+
+  it('U14A C1：masterUnsupported 的 harness 在「打开终端」菜单置灰并显示原因；正常 harness 不受影响', async () => {
+    mockHarnessList([
+      claudeHarness,
+      {
+        ...claudeHarness,
+        id: 'codex', label: 'Codex', masterUnsupported: 'Codex 主 agent 终端尚未支持（计划 U15）',
+      },
+    ])
+    const onOpenTerminal = vi.fn().mockResolvedValue(null)
+    await renderPanel({ agents: [], onOpenTerminal })
+    fireEvent.click(await screen.findByRole('button', { name: /打开终端/ }))
+    const menu = await screen.findByRole('menu')
+    const codex = within(menu).getByRole('menuitem', { name: /Codex/ }) as HTMLButtonElement
+    expect(codex.disabled, '主 agent 不支持的 harness 必须置灰').toBe(true)
+    expect(codex.title).toContain('尚未支持')
+    expect(codex.textContent).toContain('主 agent 暂不支持')
+    fireEvent.click(codex)
+    expect(onOpenTerminal).not.toHaveBeenCalledWith('codex', expect.anything(), expect.anything())
+    // 正常 harness 不受影响
+    const claude = within(menu).getByRole('menuitem', { name: /Claude Code/ }) as HTMLButtonElement
+    expect(claude.disabled).toBe(false)
   })
 
   it('AE1：terminalCapable=false（全局 home）→ 不显示「打开终端」，显示说明', async () => {
