@@ -259,6 +259,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-209 | P3 | gated_auto | U14 transcript | `crates/omt-harness/src/adapters.rs`（`is_claude_noise`、`parse_claude`） | §136：真实流里成功的 `hook_started`、`hook_response`，`status: allowed` 的 `rate_limit_event`，以及子 agent 的 `user` 文本行都落 raw；`exec-11213-9` 另有 23 行 `system/thinking_tokens`，共 4.4KB。exec-11213-1 的 jsonl 共 23.6KB，raw 占 12.5KB，单个 `hook_response` 最大 7.5KB，`output` 和 `stdout` 还重复。普通视图不显示，但 `exec__tail` 会读到 | fixed | `3a03b50`：新增 claude_event_noise 唯一噪声判定（init/hook_started/thinking_tokens/exit_code==0 的 hook_response、allowed 的 rate_limit_event、无 tool_result 的 user、既有 assistant 空 thinking），parse_claude 噪声臂与 is_claude_noise 同源；parse_line_auto 补 rate_limit_event 路由（真实形状无 session_id，靠 rate_limit_info 识别）。失败的 hook_response、非 allowed 限流、task_*、api_retry 保留 raw；实时与回放同口径。用例形状取自 exec-11213-{1,7,9} 的 raw.log（只读，值脱敏）。变异：判定恢复只有 init 后 adapter/replay/e2e 三层失败，dump 里可见全部新形状落 raw |
 | F-TERM-210 | P3 | ux | 桌面/transcript | `apps/desktop/src/TranscriptView.tsx:555-559` | §136：普通视图的启动行显示完整 argv，含约 2300 字符的 prompt，占掉大半屏。pi 同样存在，不是 U14 引入 | fixed | `9fde736`：普通视图启动行默认缩略为程序名+pid+prompt 开头（最长的不以 `-` 开头的参数取首行前 60 字符），有 prompt 时按钮可切全文（fullText 挂完整 argv）；无 prompt 时维持单行。Raw 视图与 session_start 事件不变。变异：缩略函数改回全文后用例失败（默认行含 prompt 尾部） |
 | F-TERM-211 | P3 | correctness | U14 exec 状态 | `crates/omt-exec/src/local.rs:674` | §136：`exec__status` 的 `parentAgentId` 读旧字段 `parent_agent_id`，新记录恒为 null，真正的父子关系在 `agent.parent`。master 派发的 worker 父 agent 正确，状态却显示 null | fixed | `84c1188`：exec_status 的 parentAgentId 改读 agent.parent 的 agentId；旧记录兼容走既有 migrate_parent_compat（list_agents 读取时折算）。用例覆盖新记录（断言 master 派发 worker 不为 null）与只写 parentAgentId 的旧 agent.json。变异：恢复读 parent_agent_id 后用例失败（拿到 null） |
+| F-TERM-212 | P3 | gated_auto | U14 收尾 | `crates/omt-harness/src/adapters.rs`（`parse_line_auto` 注释、`claude_noise_hook_rate_limit_and_user_text`）、`apps/desktop/src/TranscriptView.tsx:169-181,291-295` | §138：三项收尾。(1) §137、代码注释和用例都写 `rate_limit_event` 不带 `session_id`，真实样本 4 行全部带。(2) `sealedTools` 对每个 `tool_result` 都预先构建，无 ID 的 harness 也付这个开销。探针 500 轮 9 毫秒、8000 轮约 1.4 秒；`TRANSCRIPT_TAIL_CAP` 为 2000 个事件，约 667 轮，实际影响很小，只是多余计算。(3) 启动行把最长的非 flag 参数当 prompt，没有 prompt 时显示模型名或 session id，短 prompt 时显示 MCP 路径 | fixed | `79e570e`：(1) 更正 rate_limit_event 的说法——真实样本带 session_id（§139 亲自核对 exec-11213-{1,7,9} 的 4 行：rate_limit_info/session_id/type/uuid）；parse_line_auto 注释改为「嗅探的 claude 分支只认 system/result 两种 type 才需要路由」，fixture 补 session_id/uuid，路由保留。(2) 封口轮候选 sealedById 延迟构建——只在带 toolId 且当前轮配不上时遍历，无 ID 的 harness 不付开销，行为不变（F-TERM-208/207(2) 用例全过）。(3) 启动行 prompt 改为位置参数判定（不以 `-` 开头且不是带值 flag 的值；跳过 --model/--mcp-config/--settings/--resume/--session-id/--session/--output-format/--mode/--format/--list-models，与 harness.rs 描述符同源），无 prompt 只显程序名+pid。vitest 覆盖短 prompt+MCP 路径、pi 交互无 prompt、claude 续跑无 prompt；变异：恢复「最长非 flag 参数」后用例失败——(a) 显示了 MCP 路径 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4259,5 +4260,63 @@ exit 0
 
 两点说明：
 
-1. F-TERM-209 的 rate_limit_event 真实形状**不带 session_id**（`rate_limit_info` 直挂顶层），历史回放的嗅探此前因此不认识它——`parse_line_auto` 补了按 `rate_limit_info` 识别的路由，非 allowed 落 raw 与实时流一致。
-2. F-TERM-210 的 prompt 判定取「最长的不以 `-` 开头的参数」——claude/pi 的 argv 里 prompt 是唯一的长位置参数（§136 实测约 2300 字符）；无此参数时就是程序名+pid，行为与旧版等价。`executor.rs` 两处守卫注释随 F-TERM-209 一并刷新（§135 记录的过时表述）。
+1. ~~F-TERM-209 的 rate_limit_event 真实形状**不带 session_id**~~（§139 更正：不实——§138 核对 exec-11213-{1,7,9} 的 4 行全部带 session_id）。需要路由的真实原因是嗅探的 claude 分支只认 `system`/`result` 两种 type——`parse_line_auto` 按 `rate_limit_info` 识别后路由，非 allowed 落 raw 与实时流一致；注释与 fixture 已随 F-TERM-212(1) 更正。
+2. ~~F-TERM-210 的 prompt 判定取「最长的不以 `-` 开头的参数」~~（§139 更正：「无此参数时就是程序名+pid」不完全成立——§138 探针里 pi 无 prompt 时显示了 `openai/gpt-6-luna`，短 prompt 时也会显示 MCP 路径；已随 F-TERM-212(3) 改为位置参数判定，无 prompt 只显程序名+pid）。`executor.rs` 两处守卫注释随 F-TERM-209 一并刷新（§135 记录的过时表述）。
+
+### §138. §137 复核（2026-11-01，`fe597c3`）
+
+在 `fe597c3` 的独立 worktree 里验证，review 前后主工作区 HEAD 不变。未启动真实 claude。范围是 §137 的四项和全部代码 diff。
+
+结论：F-TERM-208 到 211 通过。新增 F-TERM-212 是三项收尾，不影响功能，也不阻塞 U14 收口。
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `cargo test --workspace` | 697 通过，0 失败，5 ignored；F-TERM-197 这轮未出现 |
+| `cargo fmt --check`、根目录 typecheck、`build:daemon`、桌面 `pnpm build` | 通过 |
+| 根目录 vitest、桌面 vitest | 447、442 全部通过 |
+
+**真实日志重放：** 把 `exec-11213-{1,3,5,7,9}` 的 raw.log 逐行过当前适配器，实时解析和历史嗅探结果完全一致。留在 raw 的只有 `exec-3` 那行 stderr 和 `exec-7` 的 4 行 `system/task_*`，hook、限流、`thinking_tokens`、子 agent 文本全部判噪声，工具和用量事件数量与 §136 相同。
+
+| 变异 | 结果 |
+|---|---|
+| 任意 `hook_response` / 任意 `rate_limit_event` / user 文本不算噪声 / `thinking_tokens` 不算噪声 | 各自单独做，`claude_noise_hook_rate_limit_and_user_text` 都失败 |
+| 去掉 `parse_line_auto` 的 `rate_limit_event` 路由 | `claude_system_noise_not_raw_in_tail_replay` 失败；适配器单测不覆盖这条路径 |
+| 去掉跨轮查找 | 两条 F-TERM-208 用例失败 |
+| ID 配对不看 `pendingResult` | 存活。ID 不重复时行为相同，这个条件从 F-TERM-201 起就在，不算本轮缺口 |
+
+| Finding | 结果 |
+|---|---|
+| F-TERM-208 | 通过。跨轮按 ID 配回，配不上才 raw，无 ID 的行为不变。开销见 F-TERM-212(2) |
+| F-TERM-209 | 通过。真实日志重放确认 |
+| F-TERM-210 | 通过。启动行默认缩略，可展开，Raw 视图不变。判定精度见 F-TERM-212(3)；样式还没在 GUI 里看过 |
+| F-TERM-211 | 通过。`parent` 和旧记录都返回正确的 ID；`parentAgentId` 在 `local.rs` 里只有这一处输出 |
+
+**核对 §137：** 说明 1 写 `rate_limit_event` 真实形状不带 `session_id`，不实。`exec-11213-{1,7,9}` 的 4 行全部带。需要路由的真实原因是嗅探只认 `system` 和 `result` 两种 type。说明 2 写「无此参数时就是程序名+pid」也不完全成立，探针里 pi 无 prompt 时显示 `openai/gpt-6-luna`。其余数字和用例名与实测一致。
+
+### §139. §138 修复记录（2026-11-01，`79e570e`）
+
+F-TERM-212 三项收口；205、206 维持不动。第 1、2 项不改行为（既实用例全过即回归面），仅第 3 项按要求做了一次变异。台账 212 改 fixed、§137 两处说明就地更正（划线保留原文）；review 的 §138 追加一并提交。
+
+**clippy 实测**（79e570e 提交后、本节写入前）：
+
+```
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking omt-runtime v0.6.6 (…/crates/omt-runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 28s
+exit 0
+```
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 697 通过，0 失败，5 ignored |
+| `cargo fmt --all -- --check` | 通过 |
+| 根目录 `pnpm typecheck` / `pnpm build:daemon` / `pnpm test` | 通过；daemon 构建就绪；447 全过 |
+| 桌面 `pnpm test` / `pnpm build` | 443 全过（+1 F-TERM-212 用例）；build 通过 |
+
+如实记录：根目录 vitest 首轮与 clippy、workspace 测试并行运行时失败 1 个用例（失败用例名未捕获，grep 截断）；随后两次串行复跑均 447/447 全过，判定为资源竞争下的偶发。
+
+| 变异 | 用例与失败原因 |
+|---|---|
+| F-TERM-212(3)：prompt 判定恢复「最长非 flag 参数」 | `F-TERM-212：启动行只在确定是 prompt 时显示；无 prompt 只显程序名+pid` 失败——(a) 短 prompt 场景显示了 MCP 路径（`/tmp/omt/agents…`）而非 `do the thing` |
