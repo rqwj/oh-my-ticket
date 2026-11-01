@@ -156,6 +156,12 @@ pub enum McpInjection {
         config_path: PathBuf,
         settings_path: PathBuf,
     },
+    /// U14A C1（codex，C4 接入）：无文件的参数注入——MCP server 经 `-c`
+    /// 配置覆盖进本次 exec，不写任何文件。release 与启动 sweep 对它都是
+    /// 空操作；用户的 config.toml 不被触碰。
+    ConfigArgs {
+        spawn_args: Vec<String>,
+    },
 }
 
 impl McpInjection {
@@ -167,11 +173,12 @@ impl McpInjection {
         }
     }
 
-    /// KTD11：交互模式追加到 harness argv 的参数（AdditionalArgs 专用，
+    /// KTD11：追加到 harness argv 的参数（AdditionalArgs / ConfigArgs，
     /// 其余形态为空）。
     pub fn spawn_args(&self) -> &[String] {
         match self {
-            McpInjection::AdditionalArgs { spawn_args, .. } => spawn_args,
+            McpInjection::AdditionalArgs { spawn_args, .. }
+            | McpInjection::ConfigArgs { spawn_args } => spawn_args,
             _ => &[],
         }
     }
@@ -922,6 +929,27 @@ fn sweep_spec_crash_residue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U14A C1：ConfigArgs——无文件的参数注入（codex 的 `-c` 形态，C4
+    /// 接入）。spawn_args 原样给出；release 与启动 sweep 都是空操作
+    ///（不写任何文件，无残留可清）。
+    #[test]
+    fn config_args_spawn_args_and_noop_release() {
+        let injection = McpInjection::ConfigArgs {
+            spawn_args: vec!["-c".into(), "mcp_servers.omt-exec.required=true".into()],
+        };
+        assert_eq!(
+            injection.spawn_args(),
+            &["-c", "mcp_servers.omt-exec.required=true"]
+        );
+        assert_eq!(injection.env_entry(), None);
+        let tmp = tempfile::tempdir().unwrap();
+        release(tmp.path(), &injection).expect("release 必须是空操作");
+        assert!(
+            std::fs::read_dir(tmp.path()).unwrap().next().is_none(),
+            "release 不得写/删任何文件"
+        );
+    }
 
     /// KTD11：claude 注入——mcp-config 与 settings 均 0600；server 名
     /// `omt-exec`；actor 随角色（master / worker）；spawn_args 追加
