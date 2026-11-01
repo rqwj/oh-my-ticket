@@ -89,26 +89,6 @@ pub enum AgentEndOutcome {
 /// 从一行事件流提取 `agent_end` 的结论（仅 pi/omp）。None = 本行不携带
 /// agent_end，或形状不足以改变既有结论（`willRetry: true` 的错误、
 /// `stopReason: "aborted"`、messages 里没有 assistant 消息）。
-/// F-TERM-203：`errors[]` 数组各项 message 的拼接（空项跳过；全空返回
-/// None 走占位）。独立小函数便于变异验证。
-fn errors_detail(ev: &serde_json::Value) -> Option<String> {
-    let joined = ev["errors"]
-        .as_array()?
-        .iter()
-        .filter_map(|e| match e {
-            // §133 复核：两种形状都支持——纯字符串，或带 message 的对象
-            //（形状均无真实采样，按公开文档与假脚本流对待）
-            serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-            _ => e["message"]
-                .as_str()
-                .filter(|m| !m.is_empty())
-                .map(str::to_string),
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    (!joined.is_empty()).then_some(joined)
-}
-
 pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutcome> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -173,6 +153,27 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
     }
 }
 
+/// F-TERM-203：`errors[]` 数组各项的拼接——纯字符串或带 message 的
+/// 对象（§133 复核，两种形状都支持；空项跳过；全空返回 None 走
+/// 占位）。独立小函数便于变异验证。
+fn errors_detail(ev: &serde_json::Value) -> Option<String> {
+    let joined = ev["errors"]
+        .as_array()?
+        .iter()
+        .filter_map(|e| match e {
+            // §133 复核：两种形状都支持——纯字符串，或带 message 的对象
+            //（形状均无真实采样，按公开文档与假脚本流对待）
+            serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => e["message"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!joined.is_empty()).then_some(joined)
+}
+
 /// F-TERM-204：这行 JSON 是否为 claude 的**已知噪声**——解析产出为空
 /// 也不回落 raw（消费方据此跳过「空解析回落 raw」，噪声不再进入 jsonl /
 /// exec__tail）。§133 复核后只认两类：
@@ -181,6 +182,7 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
 /// - `assistant` 消息只含空文本 thinking 块（常带 signature）或
 ///   `redacted_thinking`——形状被识别但没有可输出的事件，整行（含
 ///   signature）不得落 raw。
+///
 /// 其他 provider 一律 false：pi/omp 的噪声行维持回落 raw 的现状
 ///（F-TERM-193 的口径不变）。
 pub fn is_claude_noise(provider: &str, line: &str) -> bool {
@@ -913,7 +915,7 @@ mod tests {
         ));
     }
 
-    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败——真实
+    /// F-TERM-195：`subtype` 以 `error_` 开头的 result 也判失败——真实
     /// claude 的 is_error 形态未全验证（可能缺省/false），顺手加固。
     #[test]
     fn claude_result_error_subtype_yields_failure() {
@@ -991,7 +993,7 @@ mod tests {
         );
     }
 
-    /// F-TERM-201：tool_call 带 `toolId`    /// F-TERM-201：tool_call 带 `toolId`（tool_use.id）、tool_result 带
+    /// F-TERM-201：tool_call 带 `toolId`（tool_use.id）、tool_result 带
     /// `toolId`（tool_use_id）——并行多工具时 TranscriptView 按 ID 配对，
     /// 结果乱序不错位。形状来自文档与假脚本流，仓库无真实 claude 采样。
     #[test]
@@ -1020,7 +1022,7 @@ mod tests {
         assert!(parsed[0].get("toolId").is_none());
     }
 
-    /// F-TERM-191：tool_result 的 content 有两种形状    /// F-TERM-191：tool_result 的 content 有两种形状——字符串，或内容块
+    /// F-TERM-191：tool_result 的 content 有两种形状——字符串，或内容块
     /// 数组（`[{"type":"text","text":...}]`，本机 Claude Code 会话记录里
     /// ~6% 来自 Agent/Read/ToolSearch/SendMessage）。数组按 text 块拼接，
     /// 不再记成 `(no output)`。

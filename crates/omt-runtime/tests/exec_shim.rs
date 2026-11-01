@@ -654,7 +654,7 @@ fn claude_unclaimed_worker_exit_one_marks_failed() {
     daemon.kill();
 }
 
-/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
+/// U14 补充 1（F-TERM-145 路径）：result 带 `is_error: true` 时进程仍
 /// exit 0——agent 必须收口 failed 且 failureDetail 带错误文本，并走
 /// `sanitize_stderr_tail` 的脱敏与限长（handoff 要求；§124 指出 e2e 此前
 /// 只断言 contains）。fixture 的 error_during_execution 形状为构造样本
