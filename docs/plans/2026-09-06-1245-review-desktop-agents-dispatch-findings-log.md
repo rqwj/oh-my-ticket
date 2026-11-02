@@ -260,6 +260,9 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-210 | P3 | ux | 桌面/transcript | `apps/desktop/src/TranscriptView.tsx:555-559` | §136：普通视图的启动行显示完整 argv，含约 2300 字符的 prompt，占掉大半屏。pi 同样存在，不是 U14 引入 | fixed | `9fde736`：普通视图启动行默认缩略为程序名+pid+prompt 开头（最长的不以 `-` 开头的参数取首行前 60 字符），有 prompt 时按钮可切全文（fullText 挂完整 argv）；无 prompt 时维持单行。Raw 视图与 session_start 事件不变。变异：缩略函数改回全文后用例失败（默认行含 prompt 尾部） |
 | F-TERM-211 | P3 | correctness | U14 exec 状态 | `crates/omt-exec/src/local.rs:674` | §136：`exec__status` 的 `parentAgentId` 读旧字段 `parent_agent_id`，新记录恒为 null，真正的父子关系在 `agent.parent`。master 派发的 worker 父 agent 正确，状态却显示 null | fixed | `84c1188`：exec_status 的 parentAgentId 改读 agent.parent 的 agentId；旧记录兼容走既有 migrate_parent_compat（list_agents 读取时折算）。用例覆盖新记录（断言 master 派发 worker 不为 null）与只写 parentAgentId 的旧 agent.json。变异：恢复读 parent_agent_id 后用例失败（拿到 null） |
 | F-TERM-212 | P3 | gated_auto | U14 收尾 | `crates/omt-harness/src/adapters.rs`（`parse_line_auto` 注释、`claude_noise_hook_rate_limit_and_user_text`）、`apps/desktop/src/TranscriptView.tsx:169-181,291-295` | §138：三项收尾。(1) §137、代码注释和用例都写 `rate_limit_event` 不带 `session_id`，真实样本 4 行全部带。(2) `sealedTools` 对每个 `tool_result` 都预先构建，无 ID 的 harness 也付这个开销。探针 500 轮 9 毫秒、8000 轮约 1.4 秒；`TRANSCRIPT_TAIL_CAP` 为 2000 个事件，约 667 轮，实际影响很小，只是多余计算。(3) 启动行把最长的非 flag 参数当 prompt，没有 prompt 时显示模型名或 session id，短 prompt 时显示 MCP 路径 | fixed | `79e570e`：(1) 更正 rate_limit_event 的说法——真实样本带 session_id（§139 亲自核对 exec-11213-{1,7,9} 的 4 行：rate_limit_info/session_id/type/uuid）；parse_line_auto 注释改为「嗅探的 claude 分支只认 system/result 两种 type 才需要路由」，fixture 补 session_id/uuid，路由保留。(2) 封口轮候选 sealedById 延迟构建——只在带 toolId 且当前轮配不上时遍历，无 ID 的 harness 不付开销，行为不变（F-TERM-208/207(2) 用例全过）。(3) 启动行 prompt 改为位置参数判定（不以 `-` 开头且不是带值 flag 的值；跳过 --model/--mcp-config/--settings/--resume/--session-id/--session/--output-format/--mode/--format/--list-models，与 harness.rs 描述符同源），无 prompt 只显程序名+pid。vitest 覆盖短 prompt+MCP 路径、pi 交互无 prompt、claude 续跑无 prompt；变异：恢复「最长非 flag 参数」后用例失败——(a) 显示了 MCP 路径 |
+| F-TERM-213 | P2 | testing-gap | U14A C1 | `apps/desktop/tests/agents.spec.tsx`（`U14A C1：主 agent 不支持的 harness——「继续执行」…`）、`apps/desktop/tests/takeover.spec.tsx`（`U14A C1：harness 不支持主 agent…`） | §142：「继续执行不受影响」没有用例保护。agents.spec 直接渲染 `TranscriptView` 并无条件传 `onResumeAgent`，绕过了 `AgentsPanel` 里决定入口的判定；takeover.spec 标题写了这一项却没有断言，为它加的 `selectedAgentId`、`onResumeAgent` 也没被这条用例使用。变异：在 `AgentsPanel.tsx` 的 `onResumeAgent` 条件里加 `masterUnsupported` 判定，两个 spec 共 121 个用例全过 | fixed | `bc13182`：删掉 agents.spec 直渲染 TranscriptView 的用例（无条件传 onResumeAgent，测不到面板判定）；takeover.spec 新增面板级用例（harness_list 返回 masterUnsupported 的 codex、selectedAgentId 选中空闲 agent、传 onResumeAgent）——断言「继续执行」可用且点击回调被调用；既有用例标题/注释不再声称覆盖「继续执行」；renderPanel 补透传 loadHistoryTail（选中态拉历史尾窗必需）。变异：onResumeAgent 条件加 masterUnsupported 判定后新用例失败（回调未被调用） |
+| F-TERM-214 | P3 | gated_auto | U14A C1 | `crates/omt-exec/src/launch.rs:333`（`resume_terminal`）、`launch.rs:97` | §142：`resume_terminal` 先停存活的 shim 并等 finalize，之后才进 `start()` 的闸门。对不支持交互的 harness，存活的 exec 会被停掉，恢复随后被拒。目前界面走不到：「恢复会话」只在 `TerminalPane` 的已结束状态出现，codex 也没有交互 exec；但 `terminal_resume` 不校验 exec 的模式，这是后端硬闸的顺序缺口 | fixed | `bc13182`：闸门抽成 ensure_interactive_supported（start 与 resume_terminal 共用同一判定与文案，不写两份）；resume_terminal 在停存活 shim **之前**判定——恢复被拒时存活 exec 不再被连带停掉。C1 的 REGISTRY 没有不支持条目，该分支暂无对应用例（如实记录）；C3 e2e 要求已写进 codex 计划：断言交互恢复被拒时存活 headless exec 未被停 + 去闸门变异 |
+| F-TERM-215 | P3 | gated_auto | U14A C1 | `crates/omt-harness/src/adapters.rs:580` | §142：注释仍写 `is_claude_noise`，该函数已改名 | fixed | `bc13182`：adapters.rs parse_claude 注释里的 is_claude_noise 改名 is_known_noise |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4385,3 +4388,68 @@ exit 0
 
 1. C1-1（噪声判定改名/泛化）与 C1-2（ConfigArgs）无行为变化，按计划未做变异——回归面是既实用例全过（harness 85、exec 278→279，含改名后的全部 claude 噪声用例）。
 2. `launch::start` 的 Interactive 硬闸在 C1 没有对应用例（去掉闸门后 C1 用例不失败）——三条后端路径（主 agent 启动/接管/交互恢复）的 e2e 按计划放 C3，用注册后的真实 codex 条目覆盖；届时一并变异验证。
+
+### §142. `5824bb8` · U14A C1 · review
+
+评审方式：单上下文内联，在固定提交的临时 worktree 里实测。结论：**C1 不收口**，修完 F-TERM-213 到 215 后复核。没有阻塞功能的问题，现有四家行为不变。
+
+**实测结果**
+
+| 检查 | 结果 |
+|---|---|
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 699 通过，0 失败，5 ignored。与 §141 一致 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 退出码 0 |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| 桌面 `pnpm vitest run`、`tsc --noEmit` | 446 全过，tsc 退出码 0。与 §141 一致 |
+| 根目录 `pnpm typecheck` / `pnpm test`、桌面 `pnpm build` | 本轮没有重跑，只有 §141 的记录 |
+
+新 worktree 第一次跑 `cargo test` 和 clippy 因缺 `binaries/omt-daemon-aarch64-apple-darwin` 失败，这是环境原因，补上 sidecar 后重跑，上表是重跑结果。
+
+**变异与探针**
+
+| 项 | 改动 | 结果 |
+|---|---|---|
+| M1 | `is_known_noise_auto` 恒 false | 被抓：`claude_system_noise_not_raw_in_tail_replay` |
+| M2 | 噪声判定扩到 pi | 被抓：`claude_noise_is_init_system_only_api_retry_stays_raw` |
+| M3 | `spawn_args` 漏掉 `ConfigArgs` | 被抓：`config_args_spawn_args_and_noop_release` |
+| M4 | `harness_entry` 去掉 `masterUnsupported` | 被抓：`master_unsupported_gates_interactive_mode` |
+| M5 | 去掉 `launch::start` 的闸门 | 存活，与 §141 第 2 点一致，C3 必须补上 |
+| M6 | 「继续执行」也按 `masterUnsupported` 拦截 | **存活**，见 F-TERM-213 |
+| M7 | 「进入会话」不显示原因 | 被抓：takeover.spec 的 U14A C1 用例 |
+| P1 | 把 opencode 标成不支持 | 闸门生效：`exec_pty` 里走交互启动的 10 个用例失败，错误是「opencode 不支持交互模式：probe…」；其余 10 个和 `launch` 单测通过 |
+
+**核对通过的项**
+
+- 噪声：claude 分支判定不变，`is_known_noise_auto` 目前等于 claude 判定，pi、omp 仍回落 raw。M1、M2 补上了 §141 未做变异的部分。
+- `ConfigArgs`：`release` 落进既有的空分支，启动清理只扫 omp、pi、claude 的残留目录，不涉及它；shim 的 `args.extend(mcp.spawn_args())` 对 headless 和交互都生效，C4 不用改这里。
+- 入口：`launch::start` 是唯一的启动入口；非测试代码里交互模式只来自 `terminal_open`、`resume_terminal`、`takeover_agent`，MCP 和桌面派发都是 Headless。`takeover_agent` 在 `start()` 之前没有写操作。工作区右键菜单的「打开终端」只切到 Agents 页，没有绕过菜单。
+- 「打开终端」菜单、「进入会话」置灰和原因显示都有用例，M7 与 §141 的三个变异都成立。
+
+**留给 C3**：闸门 e2e 除三条路径外，要断言交互恢复被拒时存活的 headless exec 没有被停（F-TERM-214），并用去掉闸门的变异确认用例失败。
+
+### §143. §142 修复记录（2026-11-02，`bc13182`）
+
+修 F-TERM-213、214、215；未开始 C2。codex 计划的 C3 测试部分已补交互闸门 e2e 的两项要求（存活 headless exec 未被停的断言 + 去闸门变异）。台账 §142 与本节一并提交。
+
+**clippy 实测**（bc13182 提交后、本节写入前）：
+
+```
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking tauri-plugin-single-instance v2.4.4
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 30s
+exit 0
+```
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 699 通过，0 失败，5 ignored（与 §141 一致） |
+| `cargo fmt --all -- --check` | 通过 |
+| 根目录 `pnpm typecheck` / `pnpm build:daemon` / `pnpm test` | 通过；daemon 构建就绪；447 全过 |
+| 桌面 `pnpm test` / `pnpm build` | 446 全过（删 1 直渲染用例、增 1 面板级用例，净持平）；build 通过 |
+
+如实记录：workspace 测试首轮与 typecheck/build:daemon/根与桌面测试并行运行时计数为 696/0/5（少 3 个通过、无失败——资源竞争下计数缩水），随后串行复跑口径稳定为 699/0/5，与 §141 一致，以串行结果为准。
+
+| 变异 | 用例与失败原因 |
+|---|---|
+| F-TERM-213：AgentsPanel 的 onResumeAgent 条件加 `!masterUnsupported` 判定 | `U14A C1 / F-TERM-213：harness 不支持主 agent——「继续执行」（headless）照常可用且可点击` 失败——onResumeAgent 回调未被调用（§142 M6 从存活转为被抓） |
