@@ -38,6 +38,8 @@ pub fn parse_line(provider: &str, line: &str) -> Vec<serde_json::Value> {
         "pi" | "omp" => parse_pi_family(&ev),
         // U14：claude stream-json（`-p --output-format stream-json --verbose`）
         "claude" => parse_claude(&ev),
+        // U14A C2：codex exec --json
+        "codex" => parse_codex(&ev, trimmed),
         // 未知 provider 永远走 raw 路径（descriptor 不配 json_args 即不到这）
         _ => vec![raw_event(trimmed)],
     }
@@ -63,6 +65,15 @@ pub fn extract_session_id(provider: &str, line: &str) -> Option<String> {
         }
         // U14：claude 的 session_id 是每个事件的公共字段（init 事件首见）
         "claude" => ev["session_id"].as_str().map(str::to_string),
+        // U14A C2：codex 的 thread.started 携带 thread_id（S2 实测，
+        // 可用于 exec resume）
+        "codex" => {
+            if ev["type"] == "thread.started" {
+                ev["thread_id"].as_str().map(str::to_string)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -121,6 +132,29 @@ pub fn extract_agent_outcome(provider: &str, line: &str) -> Option<AgentEndOutco
             Some(AgentEndOutcome::Failed { detail })
         } else {
             Some(AgentEndOutcome::Succeeded)
+        };
+    }
+    // U14A C2（D9）：turn.failed 与顶层 error 判失败；turn.completed 判
+    // 成功（清除既有失败——重试语义）。真实重试的事件顺序未实测（计划
+    // Deferred：只有手写样本）
+    if provider == "codex" {
+        return match ev["type"].as_str().unwrap_or_default() {
+            "turn.failed" => Some(AgentEndOutcome::Failed {
+                detail: ev["error"]["message"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "codex turn 以错误收尾（无错误文本）".to_string()),
+            }),
+            "error" => Some(AgentEndOutcome::Failed {
+                detail: ev["message"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "codex 流错误（无错误文本）".to_string()),
+            }),
+            "turn.completed" => Some(AgentEndOutcome::Succeeded),
+            _ => None,
         };
     }
     if !matches!(provider, "pi" | "omp") {
@@ -231,7 +265,7 @@ pub fn is_known_noise(provider: &str, line: &str) -> bool {
     };
     match provider {
         "claude" => claude_event_noise(&ev),
-        // C2 接入：codex_event_noise(&ev)
+        "codex" => codex_event_noise(&ev),
         _ => false,
     }
 }
@@ -241,7 +275,7 @@ pub fn is_known_noise(provider: &str, line: &str) -> bool {
 /// 为空的行）。**不含 pi 族**：pi/omp 的噪声行维持回落 raw（F-TERM-193
 /// 口径不变）。codex 一项在 C2 随 parse_codex 接入。
 pub fn is_known_noise_auto(line: &str) -> bool {
-    is_known_noise("claude", line)
+    is_known_noise("claude", line) || is_known_noise("codex", line)
 }
 
 /// 无 provider 上下文时的自动嗅探（历史回载用）：顶层带 `part` → opencode
@@ -282,6 +316,29 @@ pub fn parse_line_auto(line: &str) -> Vec<serde_json::Value> {
     // 否则按未知回落 raw。
     if matches!(t, "assistant" | "user") && ev.pointer("/message/content").is_some() {
         return parse_claude(&ev);
+    }
+    // U14A C2：codex exec --json 的顶层 type（thread/turn/item）——这些
+    // 名字与 pi/claude 家不撞，直接路由
+    if matches!(
+        t,
+        "thread.started"
+            | "turn.started"
+            | "turn.completed"
+            | "turn.failed"
+            | "item.started"
+            | "item.updated"
+            | "item.completed"
+    ) {
+        return parse_codex(&ev, trimmed);
+    }
+    // U14A C2：顶层 error（message 为字符串）输出 error 事件，与 pi 族的
+    // error 分支同款——这是其余 provider 回放行为的唯一例外（A4：此前
+    // 裸 error JSON 回放落 raw）
+    if t == "error" && ev["message"].is_string() {
+        return vec![serde_json::json!({
+            "kind": "error",
+            "message": ev["message"].as_str().unwrap_or_default(),
+        })];
     }
     if matches!(t, "system" | "result") && ev.get("session_id").is_some() {
         return parse_claude(&ev);
@@ -591,6 +648,212 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// codex (U14A C2)
+// ---------------------------------------------------------------------------
+
+/// U14A C2：事件文本统一出口——**先**过 [`sanitize_text`] **再**截 400
+/// 字符（与 claude 的 tool_result 限长同款），实时与回放同路径。
+/// 注意：sanitize_text 依赖键名形态（key/token/secret…、`sk-` 前缀），
+/// 裸 JWT 这类无键令牌挡不住——不是完全防护（计划 C2 注明）。
+fn codex_clean(text: &str) -> String {
+    crate::sanitize::sanitize_text(text)
+        .chars()
+        .take(400)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// U14A C2：input JSON 的字符串值逐个脱敏 + 截断（command / mcp
+/// arguments / file changes——leaseToken、命令行里的 key 都在这层挡）。
+fn codex_clean_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(text) => serde_json::Value::String(codex_clean(text)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(codex_clean_value).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), codex_clean_value(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// U14A C2：codex 的已知噪声——形状被识别但没有可输出的事件（与
+/// [`is_known_noise`] / `parse_codex` 同源）。S2/S14 实测 + exec_events.rs
+/// 推断：
+/// - `thread.started`（thread_id 经 [`extract_session_id`] 旁路提取）、
+///   `turn.started`、`item.updated`（任意 item 类型）；
+/// - `item.started` 只为三类工具预登记事件，其余 item 类型（agent_message、
+///   reasoning、todo_list…）无产出——噪声；
+/// - 空文本的 `item.completed` agent_message / reasoning——无事件可出。
+/// `turn.failed`、顶层 `error`、`turn.completed` 不是噪声（有事件产出）。
+fn codex_event_noise(ev: &serde_json::Value) -> bool {
+    let item = &ev["item"];
+    match ev["type"].as_str().unwrap_or_default() {
+        "thread.started" | "turn.started" | "item.updated" => true,
+        "item.started" => !matches!(
+            item["type"].as_str().unwrap_or_default(),
+            "command_execution" | "mcp_tool_call" | "file_change"
+        ),
+        "item.completed" => match item["type"].as_str().unwrap_or_default() {
+            "agent_message" => item["text"].as_str().is_none_or(str::is_empty),
+            "reasoning" => item["text"].as_str().is_none_or(str::is_empty),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// U14A C2：`codex exec --json` 的 JSONL 事件 → 统一事件。映射表见计划
+/// C2（fixture 源自 C0 spike 脱敏样本，0.166.0）：
+/// - 工具三态：command_execution / mcp_tool_call / file_change 的
+///   started → `tool_call`（带 `toolId` = item.id），completed →
+///   `tool_result`（配对靠 ID，F-TERM-201/208）；
+/// - `turn.completed` 的 usage 是**线程累计**（S4 实测：续跑同 thread 的
+///   output_tokens 从 132 涨到 146）——scope=cumulative，续跑的差值在
+///   executor 记账时减（D10：tokens = input+output，cached 不再加——
+///   OpenAI 口径 input 含缓存；cost 恒 null，事件流不带价格）。
+fn parse_codex(ev: &serde_json::Value, trimmed: &str) -> Vec<serde_json::Value> {
+    let item = &ev["item"];
+    match ev["type"].as_str().unwrap_or_default() {
+        "thread.started" | "turn.started" | "item.updated" => Vec::new(),
+        "turn.completed" => {
+            // D10：input + output（cached_input_tokens 不相加）
+            let input = ev["usage"]["input_tokens"].as_u64().unwrap_or(0);
+            let output = ev["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            vec![serde_json::json!({
+                "kind": "usage", "scope": "cumulative",
+                "tokens": input + output, "cost": null,
+            })]
+        }
+        "turn.failed" => {
+            let message = ev["error"]["message"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or("(turn.failed 无错误文本)");
+            vec![serde_json::json!({ "kind": "error", "message": codex_clean(message) })]
+        }
+        "error" => {
+            // 顶层流错误（源码注释：致命）；message 非字符串时形状不明 → raw
+            match ev["message"].as_str() {
+                Some(m) if !m.is_empty() => {
+                    vec![serde_json::json!({ "kind": "error", "message": codex_clean(m) })]
+                }
+                _ => vec![raw_event(&codex_clean(trimmed))],
+            }
+        }
+        "item.started" => {
+            let id = item["id"].as_str().unwrap_or_default();
+            match item["type"].as_str().unwrap_or_default() {
+                "command_execution" => vec![serde_json::json!({
+                    "kind": "tool_call", "name": "shell",
+                    "input": { "command": codex_clean(item["command"].as_str().unwrap_or_default()) },
+                    "toolId": id,
+                })],
+                "mcp_tool_call" => vec![serde_json::json!({
+                    "kind": "tool_call",
+                    "name": format!("mcp__{}__{}", item["server"].as_str().unwrap_or("srv"), item["tool"].as_str().unwrap_or("tool")),
+                    "input": codex_clean_value(&item["arguments"]),
+                    "toolId": id,
+                })],
+                "file_change" => vec![serde_json::json!({
+                    "kind": "tool_call", "name": "apply_patch",
+                    "input": { "changes": codex_clean_value(&item["changes"]) },
+                    "toolId": id,
+                })],
+                _ => Vec::new(),
+            }
+        }
+        "item.completed" => {
+            let id = item["id"].as_str().unwrap_or_default();
+            let status = item["status"].as_str().unwrap_or_default();
+            match item["type"].as_str().unwrap_or_default() {
+                "agent_message" => match item["text"].as_str().filter(|t| !t.is_empty()) {
+                    Some(text) => vec![
+                        serde_json::json!({ "kind": "assistant_text", "text": codex_clean(text) }),
+                    ],
+                    None => Vec::new(),
+                },
+                "reasoning" => match item["text"].as_str().filter(|t| !t.is_empty()) {
+                    Some(text) => vec![
+                        serde_json::json!({ "kind": "assistant_thinking", "text": codex_clean(text) }),
+                    ],
+                    None => Vec::new(),
+                },
+                "error" => vec![serde_json::json!({
+                    "kind": "error",
+                    "message": codex_clean(item["message"].as_str().unwrap_or("(item error 无文本)")),
+                })],
+                "command_execution" => {
+                    // isError：exit_code 非 0，或 status 是 failed/declined
+                    let failed = item["exit_code"].as_i64().is_some_and(|c| c != 0)
+                        || matches!(status, "failed" | "declined");
+                    let mut summary =
+                        codex_clean(item["aggregated_output"].as_str().unwrap_or_default());
+                    if summary.is_empty() {
+                        summary = "(no output)".to_string();
+                    }
+                    vec![serde_json::json!({
+                        "kind": "tool_result", "toolId": id,
+                        "summary": summary, "isError": failed,
+                    })]
+                }
+                "mcp_tool_call" => {
+                    // S14/s6 实测两种失败形态：error.message 带文本（result
+                    // null），或 error null、错误文本在 result.content 里
+                    let content_text: String = item["result"]["content"]
+                        .as_array()
+                        .map(|blocks| {
+                            blocks
+                                .iter()
+                                .filter_map(|b| b["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let mut summary = codex_clean(&content_text);
+                    if summary.is_empty() {
+                        summary =
+                            codex_clean(item["error"]["message"].as_str().unwrap_or_default());
+                    }
+                    if summary.is_empty() {
+                        summary = "(no output)".to_string();
+                    }
+                    vec![serde_json::json!({
+                        "kind": "tool_result", "toolId": id,
+                        "summary": summary, "isError": status == "failed",
+                    })]
+                }
+                "file_change" => {
+                    // summary 列出路径（S14 实测 started/completed 成对出现；
+                    // 源码注释说只有 completed——若真实流出现无 started 的
+                    // completed，其 tool_result 按 ID 配不上会独立 raw 呈现，
+                    // 不静默丢失——stateless 逐行解析无法补 started）
+                    let paths: Vec<&str> = item["changes"]
+                        .as_array()
+                        .map(|cs| cs.iter().filter_map(|c| c["path"].as_str()).collect())
+                        .unwrap_or_default();
+                    vec![serde_json::json!({
+                        "kind": "tool_result", "toolId": id,
+                        "summary": codex_clean(&paths.join(", ")),
+                        "isError": matches!(status, "failed" | "declined"),
+                    })]
+                }
+                // 其他 item 类型（web_search/todo_list/collab_tool_call…，
+                // 样本未出现——exec_events.rs 列名）：raw 保留排查
+                _ => vec![raw_event(&codex_clean(&ev.to_string()))],
+            }
+        }
+        // 未知顶层类型 → raw 不中断（exec_events.rs 可能新增事件；文本
+        // 用原始行——与 parse_line_auto 的回落一致，A2 同口径）
+        _ => vec![raw_event(&codex_clean(trimmed))],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +986,382 @@ mod tests {
         assert_eq!(extract_session_id("pi", r#"{"type":"turn_start"}"#), None);
         assert_eq!(extract_session_id("dsh", r#"{"sessionID":"x"}"#), None);
         assert_eq!(extract_session_id("opencode", "plain"), None);
+    }
+
+    /// U14A C2：codex exec --json 的事件映射。fixture 取自 C0 spike 的
+    /// 真实样本（~/omt-accept-bc/codex-spike/，codex-cli 0.166.0），值已
+    /// 脱敏（thread id / lease token / 本机路径替换为占位）；未出现的形状
+    /// （reasoning、item.updated、todo_list 等）按官方 exec_events.rs 构造，
+    /// 注释标「未实测」。每条同时跑 parse_line 与 parse_line_auto——回放
+    /// 与实时必须一致（A2）。
+    #[test]
+    fn codex_events_map_to_unified_stream() {
+        let noise: &[&str] = &[
+            // s2.jsonl:1（thread.started——session_id 经 extract_session_id）
+            r#"{"type":"thread.started","thread_id":"th-0123456789abcdef0123456789abcdef"}"#,
+            // s2.jsonl:2（turn.started）
+            r#"{"type":"turn.started"}"#,
+            // 未实测（exec_events.rs）：item.updated
+            r#"{"type":"item.updated","item":{"id":"item_01","type":"command_execution","command":"ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            // 未实测（exec_events.rs）：agent_message 的 started
+            r#"{"type":"item.started","item":{"id":"item_02","type":"agent_message","text":""}}"#,
+        ];
+        for line in noise {
+            assert_eq!(
+                parse_line("codex", line),
+                Vec::<serde_json::Value>::new(),
+                "{line}"
+            );
+            assert!(is_known_noise("codex", line), "{line}");
+            assert_eq!(
+                parse_line_auto(line),
+                Vec::<serde_json::Value>::new(),
+                "回放同口径：{line}"
+            );
+        }
+
+        // agent_message completed → assistant_text（s13-canary.jsonl:3）
+        let msg = r#"{"type":"item.completed","item":{"id":"item_03","type":"agent_message","text":"DONE-TEXT"}}"#;
+        assert_eq!(
+            parse_line("codex", msg),
+            vec![serde_json::json!({ "kind": "assistant_text", "text": "DONE-TEXT" })]
+        );
+        // 未实测（exec_events.rs）：空文本 agent_message——无事件、判噪声
+        let empty_msg =
+            r#"{"type":"item.completed","item":{"id":"item_04","type":"agent_message","text":""}}"#;
+        assert_eq!(
+            parse_line("codex", empty_msg),
+            Vec::<serde_json::Value>::new()
+        );
+        assert!(is_known_noise("codex", empty_msg));
+
+        // 未实测（exec_events.rs）：reasoning completed → assistant_thinking
+        let reasoning = r#"{"type":"item.completed","item":{"id":"item_05","type":"reasoning","text":"PLAN-TEXT"}}"#;
+        assert_eq!(
+            parse_line("codex", reasoning),
+            vec![serde_json::json!({ "kind": "assistant_thinking", "text": "PLAN-TEXT" })]
+        );
+        let empty_reasoning =
+            r#"{"type":"item.completed","item":{"id":"item_06","type":"reasoning","text":""}}"#;
+        assert_eq!(
+            parse_line("codex", empty_reasoning),
+            Vec::<serde_json::Value>::new()
+        );
+        assert!(is_known_noise("codex", empty_reasoning));
+
+        // command_execution started → tool_call shell（s13-canary.jsonl:4）
+        let cmd_start = r#"{"type":"item.started","item":{"id":"cmd_01","type":"command_execution","command":"curl -sI https://example.invalid","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+        assert_eq!(
+            parse_line("codex", cmd_start),
+            vec![serde_json::json!({
+                "kind": "tool_call", "name": "shell",
+                "input": { "command": "curl -sI https://example.invalid" },
+                "toolId": "cmd_01",
+            })]
+        );
+        // command_execution completed 成功 → tool_result（s14a.jsonl:5）
+        let cmd_ok = r#"{"type":"item.completed","item":{"id":"cmd_02","type":"command_execution","command":"ls notes","aggregated_output":"hello.md\n","exit_code":0,"status":"completed"}}"#;
+        assert_eq!(
+            parse_line("codex", cmd_ok),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "cmd_02",
+                "summary": "hello.md", "isError": false,
+            })]
+        );
+        // 失败：exit_code 非 0（s13-canary.jsonl:5——curl exit 6、输出为空）
+        let cmd_fail = r#"{"type":"item.completed","item":{"id":"cmd_03","type":"command_execution","command":"curl -sI https://example.invalid","aggregated_output":"","exit_code":6,"status":"failed"}}"#;
+        assert_eq!(
+            parse_line("codex", cmd_fail),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "cmd_03",
+                "summary": "(no output)", "isError": true,
+            })]
+        );
+        // 未实测（exec_events.rs）：declined 也判错误
+        let cmd_declined = r#"{"type":"item.completed","item":{"id":"cmd_04","type":"command_execution","command":"rm -rf /","aggregated_output":"","exit_code":null,"status":"declined"}}"#;
+        assert_eq!(parse_line("codex", cmd_declined)[0]["isError"], true);
+        // 未实测（真实样本 exit_code 与 status 总是同向，exec_events.rs 说
+        // 两者独立）：exit_code 非 0 而 status=completed——仍判错误
+        let cmd_exit_only = r#"{"type":"item.completed","item":{"id":"cmd_05","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"completed"}}"#;
+        assert_eq!(
+            parse_line("codex", cmd_exit_only)[0]["isError"],
+            serde_json::json!(true)
+        );
+
+        // mcp_tool_call started → tool_call mcp__<server>__<tool>（s6.jsonl:4；
+        // arguments 里的 leaseToken 值为脱敏占位）
+        let mcp_start = r#"{"type":"item.started","item":{"id":"mcp_01","type":"mcp_tool_call","server":"omt-exec","tool":"run__claim","arguments":{"homeId":"h_sandbox","runId":"RUN-0042"},"result":null,"error":null,"status":"in_progress"}}"#;
+        assert_eq!(
+            parse_line("codex", mcp_start),
+            vec![serde_json::json!({
+                "kind": "tool_call", "name": "mcp__omt-exec__run__claim",
+                "input": { "homeId": "h_sandbox", "runId": "RUN-0042" },
+                "toolId": "mcp_01",
+            })]
+        );
+        // completed 成功：summary 取 result.content 的 text 块（s4b.jsonl:7，
+        // 原文 8967 字符——截断后仍以脱敏/截断出口为准）
+        let mcp_ok = r#"{"type":"item.completed","item":{"id":"mcp_02","type":"mcp_tool_call","server":"omt-exec","tool":"run__list","arguments":{"homeId":"h_sandbox"},"result":{"content":[{"type":"text","text":"3 条 run"}],"structured_content":null},"error":null,"status":"completed"}}"#;
+        assert_eq!(
+            parse_line("codex", mcp_ok),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "mcp_02",
+                "summary": "3 条 run", "isError": false,
+            })]
+        );
+        // 失败形态一（s6.jsonl:5 / s13-canary.jsonl:7）：result null、
+        // error.message 带文本、status failed
+        let mcp_fail_msg = r#"{"type":"item.completed","item":{"id":"mcp_03","type":"mcp_tool_call","server":"omt-exec","tool":"run__claim","arguments":{"homeId":"h_sandbox","runId":"RUN-0042"},"result":null,"error":{"message":"lease-stale: the claiming lease has expired"},"status":"failed"}}"#;
+        assert_eq!(
+            parse_line("codex", mcp_fail_msg),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "mcp_03",
+                "summary": "lease-stale: the claiming lease has expired", "isError": true,
+            })]
+        );
+        // 失败形态二（s14c.jsonl:5，S14 实测）：error null、错误文本在
+        // result.content 里、status failed
+        let mcp_fail_content = r#"{"type":"item.completed","item":{"id":"mcp_04","type":"mcp_tool_call","server":"omt-exec","tool":"run__get","arguments":{"homeId":"h_sandbox","runId":"RUN-9999"},"result":{"content":[{"type":"text","text":"run not found: RUN-9999"}],"structured_content":null},"error":null,"status":"failed"}}"#;
+        assert_eq!(
+            parse_line("codex", mcp_fail_content),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "mcp_04",
+                "summary": "run not found: RUN-9999", "isError": true,
+            })]
+        );
+
+        // file_change started/completed（s14a.jsonl:6,7——S14 实测两事件都有）
+        let fc_start = r#"{"type":"item.started","item":{"id":"fc_01","type":"file_change","changes":[{"path":"f.txt","kind":"modified"}],"status":"in_progress"}}"#;
+        assert_eq!(
+            parse_line("codex", fc_start),
+            vec![serde_json::json!({
+                "kind": "tool_call", "name": "apply_patch",
+                "input": { "changes": [{ "path": "f.txt", "kind": "modified" }] },
+                "toolId": "fc_01",
+            })]
+        );
+        let fc_done = r#"{"type":"item.completed","item":{"id":"fc_01","type":"file_change","changes":[{"path":"f.txt","kind":"modified"}],"status":"completed"}}"#;
+        assert_eq!(
+            parse_line("codex", fc_done),
+            vec![serde_json::json!({
+                "kind": "tool_result", "toolId": "fc_01",
+                "summary": "f.txt", "isError": false,
+            })]
+        );
+
+        // item.completed error → error 事件（s3.jsonl:2）
+        let item_err = r#"{"type":"item.completed","item":{"id":"item_07","type":"error","message":"model metadata warning (non-fatal)"}}"#;
+        assert_eq!(
+            parse_line("codex", item_err),
+            vec![
+                serde_json::json!({ "kind": "error", "message": "model metadata warning (non-fatal)" })
+            ]
+        );
+        // 未实测（exec_events.rs）：其他 item 类型 completed → raw 保留排查
+        let todo_done = r#"{"type":"item.completed","item":{"id":"item_08","type":"todo_list","todos":[{"content":"step","status":"done"}]}}"#;
+        let parsed = parse_line("codex", todo_done);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["kind"], "raw");
+        assert!(parsed[0]["text"].as_str().unwrap().contains("todo_list"));
+
+        // turn.completed → usage（s13-canary.jsonl:9：input 82003、cached
+        // 73344、output 243——D10：tokens = input+output，cached 不再加）
+        let turn_done = r#"{"type":"turn.completed","usage":{"input_tokens":82003,"cached_input_tokens":73344,"cache_write_input_tokens":0,"output_tokens":243,"reasoning_output_tokens":0}}"#;
+        assert_eq!(
+            parse_line("codex", turn_done),
+            vec![serde_json::json!({
+                "kind": "usage", "scope": "cumulative", "tokens": 82246u64, "cost": null,
+            })]
+        );
+        // turn.failed → error 事件（s3.jsonl:5）
+        let turn_fail = r#"{"type":"turn.failed","error":{"message":"The 'no-such-model-u14a' model is not supported when using Codex with a ChatGPT account."}}"#;
+        assert_eq!(
+            parse_line("codex", turn_fail),
+            vec![
+                serde_json::json!({ "kind": "error", "message": "The 'no-such-model-u14a' model is not supported when using Codex with a ChatGPT account." })
+            ]
+        );
+        // 顶层 error → error 事件（s3.jsonl:4，与 turn.failed 同文）
+        let top_err = r#"{"type":"error","message":"The 'no-such-model-u14a' model is not supported when using Codex with a ChatGPT account."}"#;
+        assert_eq!(
+            parse_line("codex", top_err),
+            vec![
+                serde_json::json!({ "kind": "error", "message": "The 'no-such-model-u14a' model is not supported when using Codex with a ChatGPT account." })
+            ]
+        );
+        // 回放嗅探：顶层 error（message 为字符串）同样输出 error 事件——
+        // 这是 pi/omp/opencode/claude 回放行为的唯一例外（A4）
+        assert_eq!(parse_line_auto(top_err)[0]["kind"], "error");
+
+        // 未实测（exec_events.rs）：未知顶层类型 → raw 不中断
+        let unknown_top = r#"{"type":"something.new","payload":1}"#;
+        assert_eq!(parse_line("codex", unknown_top)[0]["kind"], "raw");
+
+        // 全部 fixture 的实时/回放一致性（A2）
+        for line in [
+            msg,
+            reasoning,
+            cmd_start,
+            cmd_ok,
+            cmd_fail,
+            mcp_start,
+            mcp_ok,
+            mcp_fail_msg,
+            mcp_fail_content,
+            fc_start,
+            fc_done,
+            item_err,
+            todo_done,
+            turn_done,
+            turn_fail,
+            top_err,
+            unknown_top,
+        ] {
+            assert_eq!(
+                parse_line("codex", line),
+                parse_line_auto(line),
+                "实时与回放必须同口径：{line}"
+            );
+        }
+    }
+
+    /// U14A C2：s14b 实测——两条并行命令 started/completed 交错，结果按
+    /// item.id 配对不错位（fixture 为脱敏骨架）。
+    #[test]
+    fn codex_parallel_commands_pair_by_id() {
+        let a_start = r#"{"type":"item.started","item":{"id":"cmd_aa","type":"command_execution","command":"sleep 20","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+        let b_start = r#"{"type":"item.started","item":{"id":"cmd_bb","type":"command_execution","command":"echo hi","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+        // 交错：B 先完成，A 后完成
+        let b_done = r#"{"type":"item.completed","item":{"id":"cmd_bb","type":"command_execution","command":"echo hi","aggregated_output":"hi\n","exit_code":0,"status":"completed"}}"#;
+        let a_done = r#"{"type":"item.completed","item":{"id":"cmd_aa","type":"command_execution","command":"sleep 20","aggregated_output":"","exit_code":0,"status":"completed"}}"#;
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for line in [a_start, b_start, b_done, a_done] {
+            for part in parse_line("codex", line) {
+                if part["kind"] == "tool_call" {
+                    calls.push(part["toolId"].as_str().unwrap().to_string());
+                } else if part["kind"] == "tool_result" {
+                    results.push((
+                        part["toolId"].as_str().unwrap().to_string(),
+                        part["summary"].as_str().unwrap_or_default().to_string(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(calls, vec!["cmd_aa", "cmd_bb"]);
+        // 结果带各自 id——TranscriptView 按 ID 配对（F-TERM-201/208）
+        assert_eq!(
+            results,
+            vec![
+                ("cmd_bb".to_string(), "hi".to_string()),
+                ("cmd_aa".to_string(), "(no output)".to_string()),
+            ]
+        );
+    }
+
+    /// U14A C2：脱敏先于截断——command/aggregated_output/未知事件的文本
+    /// 过 sanitize_text 再截 400 字符；裸 JWT 这类无键令牌挡不住（计划
+    /// 注明不是完全防护）。
+    #[test]
+    fn codex_event_text_sanitized_and_truncated() {
+        // command 带 API key：input.command 必须脱敏
+        let cmd = r#"{"type":"item.started","item":{"id":"cmd_s1","type":"command_execution","command":"export OPENAI_API_KEY=sk-canary-abcdef123456 && ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#;
+        let parsed = parse_line("codex", cmd);
+        let input_text = parsed[0]["input"].to_string();
+        assert!(
+            !input_text.contains("sk-canary-abcdef123456"),
+            "{input_text}"
+        );
+        // aggregated_output 带键值对与 sk-：summary 脱敏
+        let out = r#"{"type":"item.completed","item":{"id":"cmd_s2","type":"command_execution","command":"env","aggregated_output":"OPENAI_API_KEY=sk-canary-abcdef123456\ntoken=raw-secret-1\n","exit_code":0,"status":"completed"}}"#;
+        let parsed = parse_line("codex", out);
+        let summary = parsed[0]["summary"].as_str().unwrap();
+        assert!(!summary.contains("sk-canary-abcdef123456"), "{summary}");
+        assert!(!summary.contains("raw-secret-1"), "{summary}");
+        // 构造形状：超长输出截 400 字符
+        let long = "x".repeat(1000);
+        let long_out = format!(
+            r#"{{"type":"item.completed","item":{{"id":"cmd_s3","type":"command_execution","command":"cat","aggregated_output":"{long}","exit_code":0,"status":"completed"}}}}"#
+        );
+        let parsed = parse_line("codex", &long_out);
+        assert_eq!(parsed[0]["summary"].as_str().unwrap().chars().count(), 400);
+        // 未知 item 的 raw.text 同样脱敏 + 截断
+        let raw_evt = format!(
+            r#"{{"type":"item.completed","item":{{"id":"i_s4","type":"todo_list","note":"OPENAI_API_KEY=sk-canary-abcdef123456 {long}"}}}}"#
+        );
+        let parsed = parse_line("codex", &raw_evt);
+        let raw_text = parsed[0]["text"].as_str().unwrap();
+        assert!(!raw_text.contains("sk-canary-abcdef123456"), "{raw_text}");
+        assert!(raw_text.chars().count() <= 400);
+    }
+
+    /// U14A C2：会话 id 与失败结论（D9）——thread.started 的 thread_id 归档；
+    /// turn.failed / 顶层 error 判失败，turn.completed 判成功（清除既有
+    /// 失败——重试语义，真实重试顺序未实测，见计划 Deferred）。
+    #[test]
+    fn codex_session_id_and_outcome() {
+        let thread =
+            r#"{"type":"thread.started","thread_id":"th-0123456789abcdef0123456789abcdef"}"#;
+        assert_eq!(
+            extract_session_id("codex", thread),
+            Some("th-0123456789abcdef0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            extract_session_id("codex", r#"{"type":"turn.started"}"#),
+            None
+        );
+
+        let turn_fail = r#"{"type":"turn.failed","error":{"message":"boom-529"}}"#;
+        assert_eq!(
+            extract_agent_outcome("codex", turn_fail),
+            Some(AgentEndOutcome::Failed {
+                detail: "boom-529".into()
+            })
+        );
+        let top_err = r#"{"type":"error","message":"transient stream error"}"#;
+        assert_eq!(
+            extract_agent_outcome("codex", top_err),
+            Some(AgentEndOutcome::Failed {
+                detail: "transient stream error".into()
+            })
+        );
+        let turn_done = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}"#;
+        assert_eq!(
+            extract_agent_outcome("codex", turn_done),
+            Some(AgentEndOutcome::Succeeded)
+        );
+        // 其他类型不改变结论
+        assert_eq!(
+            extract_agent_outcome(
+                "codex",
+                r#"{"type":"item.completed","item":{"id":"i","type":"error","message":"warn"}}"#
+            ),
+            None
+        );
+        // codex 判定不影响其他 provider
+        assert_eq!(extract_agent_outcome("pi", top_err), None);
+    }
+
+    /// U14A C1 的占位在 C2 落地：is_known_noise 的 codex 分支与
+    /// is_known_noise_auto（回放）覆盖 codex 噪声，pi 族仍不受影响。
+    #[test]
+    fn codex_noise_wired_into_known_noise() {
+        let thread = r#"{"type":"thread.started","thread_id":"th-xxx"}"#;
+        assert!(is_known_noise("codex", thread));
+        assert!(
+            is_known_noise_auto(thread),
+            "回放（无 provider 上下文）同样判噪"
+        );
+        assert!(!is_known_noise("pi", thread));
+        // turn.failed / 顶层 error 不是噪声（有事件产出）
+        assert!(!is_known_noise(
+            "codex",
+            r#"{"type":"turn.failed","error":{"message":"x"}}"#
+        ));
+        assert!(!is_known_noise(
+            "codex",
+            r#"{"type":"error","message":"x"}"#
+        ));
     }
 
     /// F-TERM-204（§133 复核）：只有 subtype=init 的 system 事件是噪声；
