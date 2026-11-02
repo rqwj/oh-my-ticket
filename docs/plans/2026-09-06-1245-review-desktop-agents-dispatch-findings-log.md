@@ -263,7 +263,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-213 | P2 | testing-gap | U14A C1 | `apps/desktop/tests/agents.spec.tsx`（`U14A C1：主 agent 不支持的 harness——「继续执行」…`）、`apps/desktop/tests/takeover.spec.tsx`（`U14A C1：harness 不支持主 agent…`） | §142：「继续执行不受影响」没有用例保护。agents.spec 直接渲染 `TranscriptView` 并无条件传 `onResumeAgent`，绕过了 `AgentsPanel` 里决定入口的判定；takeover.spec 标题写了这一项却没有断言，为它加的 `selectedAgentId`、`onResumeAgent` 也没被这条用例使用。变异：在 `AgentsPanel.tsx` 的 `onResumeAgent` 条件里加 `masterUnsupported` 判定，两个 spec 共 121 个用例全过 | fixed | `bc13182`：删掉 agents.spec 直渲染 TranscriptView 的用例（无条件传 onResumeAgent，测不到面板判定）；takeover.spec 新增面板级用例（harness_list 返回 masterUnsupported 的 codex、selectedAgentId 选中空闲 agent、传 onResumeAgent）——断言「继续执行」可用且点击回调被调用；既有用例标题/注释不再声称覆盖「继续执行」；renderPanel 补透传 loadHistoryTail（选中态拉历史尾窗必需）。变异：onResumeAgent 条件加 masterUnsupported 判定后新用例失败（回调未被调用） |
 | F-TERM-214 | P3 | gated_auto | U14A C1 | `crates/omt-exec/src/launch.rs:333`（`resume_terminal`）、`launch.rs:97` | §142：`resume_terminal` 先停存活的 shim 并等 finalize，之后才进 `start()` 的闸门。对不支持交互的 harness，存活的 exec 会被停掉，恢复随后被拒。目前界面走不到：「恢复会话」只在 `TerminalPane` 的已结束状态出现，codex 也没有交互 exec；但 `terminal_resume` 不校验 exec 的模式，这是后端硬闸的顺序缺口 | fixed | `bc13182`：闸门抽成 ensure_interactive_supported（start 与 resume_terminal 共用同一判定与文案，不写两份）；resume_terminal 在停存活 shim **之前**判定——恢复被拒时存活 exec 不再被连带停掉。C1 的 REGISTRY 没有不支持条目，该分支暂无对应用例（如实记录）；C3 e2e 要求已写进 codex 计划：断言交互恢复被拒时存活 headless exec 未被停 + 去闸门变异 |
 | F-TERM-215 | P3 | gated_auto | U14A C1 | `crates/omt-harness/src/adapters.rs:580` | §142：注释仍写 `is_claude_noise`，该函数已改名 | fixed | `bc13182`：adapters.rs parse_claude 注释里的 is_claude_noise 改名 is_known_noise |
-| F-TERM-216 | P3 | testing-gap | U14A C1 | `apps/desktop/tests/takeover.spec.tsx`（`U14A C1 / F-TERM-213…`） | §144：新用例没有等 `harness_list` 落地就点「继续执行」。mock 立即返回时变异 10 次全被抓；让 `harness_list` 晚 30 毫秒返回，同一变异 5 次全部存活。真实 IPC 不会同步返回，这条保护依赖 mock 的时序 | open | — |
+| F-TERM-216 | P3 | testing-gap | U14A C1 | `apps/desktop/tests/takeover.spec.tsx`（`U14A C1 / F-TERM-213…`） | §144：新用例没有等 `harness_list` 落地就点「继续执行」。mock 立即返回时变异 10 次全被抓；让 `harness_list` 晚 30 毫秒返回，同一变异 5 次全部存活。真实 IPC 不会同步返回，这条保护依赖 mock 的时序 | fixed | `7f788d0`：F-TERM-213 用例先等 harness_list 落地（「进入会话」置灰是数据已到的可观察信号）再断言和点击「继续执行」。验收变异（§144 R2 原样：M6 判定 + harness_list 晚 30ms 返回，延迟仅用于变异）：修复后 5/5 失败（列表落地后按钮被变异条件移除，回调未调用） |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4490,3 +4490,76 @@ P2、P3 都是临时探针，没有进仓库。P3 说明 `shim_alive` 分不出�
 | F-TERM-215 | 修复成立 |
 
 **§143 的一处说法不成立**：首轮 696 通过、0 失败，被解释成「资源竞争下计数缩水」。测试数不会因为资源竞争减少，0 失败时少 3 个，说明有用例没运行，或者统计漏了输出。当时的输出没有保留，这里无法判定原因，我串行重跑是 699。这个差异原因未明，不算资源竞争造成。之后计数出现差异时，保留每个测试二进制的计数再下结论。
+
+### §145. U14A C2 实施记录（2026-11-02，`7f788d0..fa248ec`）
+
+C1 复核通过（§144），C2 三个提交：`7f788d0`（F-TERM-216，并入 C1 要求）、`aab6bc1`（事件流适配）、`fa248ec`（executor 侧：退出详情/usage 差值/raw.log 0600——该提交顺带一行 adapters.rs 文档空行修复，clippy doc_lazy_continuation，amend 时未拆分，如实注明）。C3、C4 未开始。全程未运行真实 codex（连 --help 也不行）、未运行 GUI、未触碰 `TerminalPane.tsx` / `terminalCache.ts` / `~/.codex`；`~/omt-accept-bc/codex-spike/` 只读，用例 fixture 已脱敏（thread id / lease token / 本机路径替换为占位）。
+
+**A6：映射表逐行对照（fixture 源，样本 = ~/omt-accept-bc/codex-spike/）**
+
+| 映射行 | 样本来源 |
+|---|---|
+| thread.started（噪声 + thread_id） | s2.jsonl:1（全部 16 个流各 1 条） |
+| turn.started（噪声） | s2.jsonl:2 |
+| item.updated（噪声） | 未实测（exec_events.rs） |
+| agent_message 的 started（噪声） | 未实测（exec_events.rs） |
+| agent_message completed → assistant_text | s13-canary.jsonl:3 |
+| agent_message completed 空文本（噪声） | 未实测（exec_events.rs，构造） |
+| reasoning completed → assistant_thinking / 空文本 | 未实测（exec_events.rs，构造） |
+| command_execution started → tool_call | s13-canary.jsonl:4 |
+| command_execution completed 成功 | s14a.jsonl:5 |
+| command_execution completed 失败（exit 6） | s13-canary.jsonl:5 |
+| status=declined 判错误 | 未实测（exec_events.rs） |
+| exit_code 非 0 而 status=completed | 未实测（构造——真实样本两信号同向） |
+| mcp_tool_call started → tool_call | s6.jsonl:4 |
+| mcp_tool_call completed 成功（result.content） | s4b.jsonl:7 |
+| mcp_tool_call completed 失败·error.message | s6.jsonl:5、s13-canary.jsonl:7 |
+| mcp_tool_call completed 失败·文本在 result.content | s14c.jsonl:5（S14 实测） |
+| file_change started / completed | s14a.jsonl:6,7（S14 实测成对出现） |
+| item.completed error → error 事件 | s3.jsonl:2 |
+| item.completed 其他类型 → raw | 未实测（exec_events.rs，todo_list 构造） |
+| turn.completed → usage（D10） | s13-canary.jsonl:9（input 82003 / cached 73344 / output 243 → 82246；cached<input 支持 D10） |
+| turn.failed → error 事件 + 失败结论 | s3.jsonl:5 |
+| 顶层 error → error 事件 + 失败结论 | s3.jsonl:4（与 turn.failed 同文） |
+| 未知顶层类型 → raw | 未实测（构造） |
+| file_change「无配对 started 时补 tool_call」 | 设计取舍：stateless 逐行解析无法判定「无配对」——按主句实现（started→tool_call、completed→tool_result），无 started 的 completed 其 tool_result 按 ID 配不上会独立 raw 呈现、不静默丢失；实测成对出现（s14a） |
+
+**A2：真实样本逐行重放**——scratch example（跑完即删，不入库）重放 18 个样本文件 119 行：`parse_line("codex")` 与 `parse_line_auto` 逐行完全一致（mismatch=0）；噪声判定 32 行；**raw 残留 0**（留在 raw 的行均为 0——样本里没有 todo_list/web_search 等未实测类型）。
+
+**clippy 实测**（fa248ec 提交后、本节写入前）：
+
+```
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking omt-runtime v0.6.6 (…/crates/omt-runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 25s
+exit 0
+```
+
+| 检查（全部串行） | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，退出码 0 |
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 708 通过，0 失败，5 ignored（A1 基线 699，+9；逐测试二进制计数核对无缩水——omt-exec lib 282、omt-harness lib 90、exec_shim 11、exec_pty 20 等，其余与 §143 同） |
+| `cargo fmt --all -- --check` | 通过 |
+| 根目录 `pnpm typecheck` / `pnpm build:daemon` / `pnpm test` | 通过；daemon 构建就绪；447 全过 |
+| 桌面 `pnpm test` / `pnpm build` | 446 全过；build 通过 |
+
+| 变异 | 用例与失败原因 |
+|---|---|
+| F-TERM-216：M6 + harness_list 晚 30ms（§144 R2 原样） | `U14A C1 / F-TERM-213：…「继续执行」（headless）照常可用且可点击` 5/5 失败——回调未被调用 |
+| C2a-1 usage 口径改为 input+cached+output | `codex_events_map_to_unified_stream` 失败——tokens 82246 变 155590 |
+| C2a-2 command isError 去掉 exit_code 条件 | `codex_events_map_to_unified_stream` 失败——exit_code:1/status:completed 构造行 isError=false（真实样本两信号同向，需构造行覆盖） |
+| C2a-3 mcp summary 不取 result.content | `codex_events_map_to_unified_stream` 失败——s14c 形态 summary 变 (no output) |
+| C2a-4 脱敏出口改为原文 | `codex_event_text_sanitized_and_truncated` 失败——sk-canary 明文 |
+| C2a-5 parse_line_auto 去掉 codex 路由 | `codex_events_map_to_unified_stream` 失败——回放把事件行落 raw |
+| C2a-6 turn.completed 不判成功 | `codex_session_id_and_outcome` 失败——Some(Succeeded) 变 None |
+| C2b-1 classify 去掉 codex 分支 | `classify_codex_exit_one_prefers_error_text_then_stderr` 失败 |
+| C2b-2 reader 不留存 error 文本 | `codex_spawn_reader_captures_error_and_sanitizes` 失败——last_error_text 为 None |
+| C2b-3 stderr 尾部不去 stdin 提示行 | `classify_codex_exit_one_prefers_error_text_then_stderr` 失败——详情含 Reading additional input |
+| C2b-4 usage 不减基线 | `codex_finish_terminal_usage_thread_delta` 失败——250 变 1250 |
+| C2b-5 raw.log 不设 0600 | `codex_spawn_reader_captures_error_and_sanitizes` 失败——mode 断言 |
+
+如实记录三点：
+
+1. 全链路派发 e2e 留 C5：exec_shim 曾先写 6 条 codex e2e，全部因 shim 的 `resolve_launch` 拒绝未注册的 codex（descriptor 在 C3 才进 REGISTRY）而失败——改为 executor 直驱单测（spawn_reader 喂 Cursor、finish_terminal 直调）后通过。
+2. 重试语义（error 后 turn.completed 清除失败结论）的真实事件顺序未实测——用例为手写样本，计划 Deferred 已列。
+3. 脱敏依赖键名形态（key/token/secret…、`sk-` 词首），裸 JWT 这类无键令牌挡不住——adapters 注释已注明不是完全防护（计划 C2 原文要求）。
