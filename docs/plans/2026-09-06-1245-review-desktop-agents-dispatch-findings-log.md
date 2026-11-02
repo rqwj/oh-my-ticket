@@ -263,6 +263,7 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-213 | P2 | testing-gap | U14A C1 | `apps/desktop/tests/agents.spec.tsx`（`U14A C1：主 agent 不支持的 harness——「继续执行」…`）、`apps/desktop/tests/takeover.spec.tsx`（`U14A C1：harness 不支持主 agent…`） | §142：「继续执行不受影响」没有用例保护。agents.spec 直接渲染 `TranscriptView` 并无条件传 `onResumeAgent`，绕过了 `AgentsPanel` 里决定入口的判定；takeover.spec 标题写了这一项却没有断言，为它加的 `selectedAgentId`、`onResumeAgent` 也没被这条用例使用。变异：在 `AgentsPanel.tsx` 的 `onResumeAgent` 条件里加 `masterUnsupported` 判定，两个 spec 共 121 个用例全过 | fixed | `bc13182`：删掉 agents.spec 直渲染 TranscriptView 的用例（无条件传 onResumeAgent，测不到面板判定）；takeover.spec 新增面板级用例（harness_list 返回 masterUnsupported 的 codex、selectedAgentId 选中空闲 agent、传 onResumeAgent）——断言「继续执行」可用且点击回调被调用；既有用例标题/注释不再声称覆盖「继续执行」；renderPanel 补透传 loadHistoryTail（选中态拉历史尾窗必需）。变异：onResumeAgent 条件加 masterUnsupported 判定后新用例失败（回调未被调用） |
 | F-TERM-214 | P3 | gated_auto | U14A C1 | `crates/omt-exec/src/launch.rs:333`（`resume_terminal`）、`launch.rs:97` | §142：`resume_terminal` 先停存活的 shim 并等 finalize，之后才进 `start()` 的闸门。对不支持交互的 harness，存活的 exec 会被停掉，恢复随后被拒。目前界面走不到：「恢复会话」只在 `TerminalPane` 的已结束状态出现，codex 也没有交互 exec；但 `terminal_resume` 不校验 exec 的模式，这是后端硬闸的顺序缺口 | fixed | `bc13182`：闸门抽成 ensure_interactive_supported（start 与 resume_terminal 共用同一判定与文案，不写两份）；resume_terminal 在停存活 shim **之前**判定——恢复被拒时存活 exec 不再被连带停掉。C1 的 REGISTRY 没有不支持条目，该分支暂无对应用例（如实记录）；C3 e2e 要求已写进 codex 计划：断言交互恢复被拒时存活 headless exec 未被停 + 去闸门变异 |
 | F-TERM-215 | P3 | gated_auto | U14A C1 | `crates/omt-harness/src/adapters.rs:580` | §142：注释仍写 `is_claude_noise`，该函数已改名 | fixed | `bc13182`：adapters.rs parse_claude 注释里的 is_claude_noise 改名 is_known_noise |
+| F-TERM-216 | P3 | testing-gap | U14A C1 | `apps/desktop/tests/takeover.spec.tsx`（`U14A C1 / F-TERM-213…`） | §144：新用例没有等 `harness_list` 落地就点「继续执行」。mock 立即返回时变异 10 次全被抓；让 `harness_list` 晚 30 毫秒返回，同一变异 5 次全部存活。真实 IPC 不会同步返回，这条保护依赖 mock 的时序 | open | — |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4453,3 +4454,39 @@ exit 0
 | 变异 | 用例与失败原因 |
 |---|---|
 | F-TERM-213：AgentsPanel 的 onResumeAgent 条件加 `!masterUnsupported` 判定 | `U14A C1 / F-TERM-213：harness 不支持主 agent——「继续执行」（headless）照常可用且可点击` 失败——onResumeAgent 回调未被调用（§142 M6 从存活转为被抓） |
+
+### §144. `5734de8` · §143 复核
+
+评审方式：单上下文内联，在固定提交的临时 worktree 里实测。结论：F-TERM-213、214、215 的修复成立；新增 P3 F-TERM-216，一行等待即可修。**C1 收口**，216 并入 C2 的第一个提交，不单独停下复核。
+
+**实测结果（全部串行）**
+
+| 检查 | 结果 |
+|---|---|
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 699 通过，0 失败，5 ignored |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` | 退出码 0 |
+| 根目录 `pnpm typecheck`、`pnpm build:daemon`、`pnpm test` | 通过，447 全过 |
+| 桌面 `pnpm test`、`pnpm build` | 446 全过，build 通过 |
+
+第一轮 `cargo test` 和 clippy 失败，因为 `pnpm build:daemon` 不产出 `omt`，sidecar 不全。补上后重跑，上表是重跑结果。
+
+**变异与探针**
+
+| 项 | 改动 | 结果 |
+|---|---|---|
+| R1 | §142 M6 重复 10 次 | 10 次都被新用例抓住 |
+| R2 | M6，并让 `harness_list` 晚 30 毫秒返回 | **5 次全部存活**，见 F-TERM-216 |
+| P2 | 把 opencode 标成不支持，起一个存活的 headless exec，再调 `resume_terminal` | 被拒，错误文案正确，agent 状态 Running，exec 没有被停 |
+| P3 | 同 P2，再去掉 `resume_terminal` 里的判定 | 被拒，agent 状态 Killed，复现 F-TERM-214。此时 `shim_alive` 仍为 true |
+
+P2、P3 都是临时探针，没有进仓库。P3 说明 `shim_alive` 分不出这个缺陷：我的探针断言它时，去掉判定后用例照样通过。C3 必须断言 agent 状态仍是 Running，已写进 codex 计划 C3 的测试部分。
+
+**逐项结论**
+
+| ID | 结论 |
+|---|---|
+| F-TERM-213 | 修复成立。保护用例改到面板层，时序问题另记 F-TERM-216 |
+| F-TERM-214 | 修复成立，P2、P3 实测了修复前后的差别。仓库里仍无用例，C3 补上 |
+| F-TERM-215 | 修复成立 |
+
+**§143 的一处说法不成立**：首轮 696 通过、0 失败，被解释成「资源竞争下计数缩水」。测试数不会因为资源竞争减少，0 失败时少 3 个，说明有用例没运行，或者统计漏了输出。当时的输出没有保留，这里无法判定原因，我串行重跑是 699。这个差异原因未明，不算资源竞争造成。之后计数出现差异时，保留每个测试二进制的计数再下结论。

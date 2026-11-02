@@ -342,7 +342,7 @@ HarnessDescriptor {
 
 测试：argv 精确断言，覆盖首跑、指定模型、无人值守、续跑；没有 `policy.json` 时 codex 被拒绝；设置页能勾选；未安装 codex 时显示未就绪，不影响其他 harness；主 agent 启动、接管、交互式恢复三条路径 e2e 都被拒绝；`models_value` 的子进程收到 `CODEX_HOME`。
 
-交互闸门 e2e 的补充要求（§142 F-TERM-214/213）：交互恢复（`terminal_resume`）被拒时，**存活的 headless exec 没有被停**（判定在停 shim 之前）——e2e 要实际断言这一点，并用去掉闸门的变异确认用例失败。「继续执行」不受闸门影响的断言走 AgentsPanel 面板级用例（takeover.spec，§143）。
+交互闸门 e2e 的补充要求（§142 F-TERM-214/213）：交互恢复（`terminal_resume`）被拒时，**存活的 headless exec 没有被停**（判定在停 shim 之前）——e2e 要实际断言这一点，并用去掉闸门的变异确认用例失败。§144 实测：去掉 `resume_terminal` 的判定后，`shim_alive` 在恢复刚被拒时仍返回 true，而 agent 状态已是 Killed，所以用例必须断言 agent 状态仍是 Running，不能只看 `shim_alive`。`start` 和 `resume_terminal` 各有一处判定，两处分别做变异。「继续执行」不受闸门影响的断言走 AgentsPanel 面板级用例（takeover.spec，§143）。
 
 ## C4. MCP 注入
 
