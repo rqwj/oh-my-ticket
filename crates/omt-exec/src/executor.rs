@@ -234,6 +234,10 @@ pub struct ExecSession {
     /// 据此把「正常退出」纠正为 Failed。成功的 agent_end 清除它（重试后
     /// 成功）。detail 为原始 errorMessage（classify 出口统一脱敏限长）。
     agent_failure: Mutex<Option<String>>,
+    /// U14A C2（codex）：最后一条顶层 error 的文本——**不随 Succeeded
+    /// 清除**（agent_failure 会被 turn.completed 清掉，重试语义 D9）；
+    /// classify 在 codex 非 0 退出且无失败结论时用它做失败详情
+    last_error_text: Mutex<Option<String>>,
     /// F-TERM-146：未认领判定的 run 快照探针（shim 注入；None = 不判定，
     /// 测试注入的 manager 走此默认）。
     unclaimed_probe: Option<UnclaimedProbe>,
@@ -548,6 +552,7 @@ impl ExecutionManager {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: self
                 .unclaimed_probe
                 .lock()
@@ -786,11 +791,18 @@ fn spawn_reader(
     session: Arc<ExecSession>,
     on_event: EventSink,
 ) -> std::thread::JoinHandle<()> {
-    let mut log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&session.raw_log)
-        .ok();
+    // U14A C2：codex 的 raw.log 以 0600 创建（事件流可能带命令回显/
+    // 工具输出——与 claude 注入文件同级敏感；mode 仅在首次创建时生效）
+    let mut log = {
+        let mut builder = std::fs::OpenOptions::new();
+        builder.create(true).append(true);
+        #[cfg(unix)]
+        if harness == "codex" {
+            use std::os::unix::fs::OpenOptionsExt;
+            builder.mode(0o600);
+        }
+        builder.open(&session.raw_log).ok()
+    };
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader, Write};
         let reader = BufReader::new(pipe);
@@ -830,6 +842,18 @@ fn spawn_reader(
                 })];
             }
             for part in parts {
+                // U14A C2（codex）：留存最后一条 error 文本——不随 Succeeded
+                // 清除，classify 的 codex 退出详情用它（脱敏在出口统一做）
+                if harness == "codex"
+                    && part["kind"] == "error"
+                    && part["message"].as_str().is_some_and(|m| !m.is_empty())
+                {
+                    *session
+                        .last_error_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        part["message"].as_str().map(str::to_string);
+                }
                 // F-BENCH-14：usage 记账（message 求和 / cumulative 末值）。
                 // 事件照常发出——adapter 已停发 message_update 快照（F-U12-3
                 // 刷屏源），现在每条 = 一条消息的定值，per-turn 展示正合适。
@@ -850,6 +874,58 @@ fn spawn_reader(
             }
         }
     })
+}
+
+/// U14A C2（codex）：非 0 退出的失败详情——最后的顶层 error 文本优先；
+/// 否则取 raw.log 尾部（先去掉 `Reading additional input from stdin...`
+/// 行——S2 实测首跑即使 stdin 为空也会打印它），统一过 sanitize_stderr_tail。
+fn codex_exit_detail(session: &ExecSession) -> String {
+    if let Some(text) = session
+        .last_error_text
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        let sanitized = sanitize_stderr_tail(text);
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    let tail = std::fs::read_to_string(&session.raw_log)
+        .map(|text| {
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|l| !l.contains("Reading additional input from stdin"))
+                .collect();
+            let start = lines.len().saturating_sub(10);
+            lines[start..].join(
+                "
+",
+            )
+        })
+        .unwrap_or_default();
+    sanitize_stderr_tail(&tail)
+}
+
+/// U14A C2（codex）：usage 是线程累计（S4 实测）——续跑 exec 的用量 =
+/// 本 exec 的累计末值 − 同一会话（同 harness_session_id）上一个 exec
+/// 的累计末值。基线取按时间序在当前 exec 之前、同会话的最近一条。
+fn codex_usage_baseline(
+    execs: &[crate::agents::ExecRecord],
+    session_id: Option<&str>,
+    current_exec_id: &str,
+) -> u64 {
+    let Some(sid) = session_id else {
+        return 0;
+    };
+    execs
+        .iter()
+        .take_while(|e| e.exec_id != current_exec_id)
+        .filter(|e| e.harness_session_id.as_deref() == Some(sid))
+        .filter_map(|e| e.usage_cumulative)
+        .collect::<Vec<_>>()
+        .pop()
+        .unwrap_or(0)
 }
 
 /// 终态分类（§3.2 / F-U2-2）：desktop 发起的 kill → Killed(reason)；**外部**
@@ -896,6 +972,16 @@ fn classify(
         let sanitized = sanitize_stderr_tail(&detail);
         if !sanitized.is_empty() {
             return Terminal::Failed(sanitized);
+        }
+    }
+    // U14A C2（codex）：非 0 退出且流里没有失败结论——详情依次取最后
+    // 的顶层 error 文本、去掉 stdin 提示行后经 sanitize 的 stderr 尾部，
+    // **优先于未认领判定与起动窗分支**（此前只写 stderr 的失败会被改判
+    // 成「未认领」）
+    if code != 0 && session.harness == "codex" {
+        let detail = codex_exit_detail(session);
+        if !detail.is_empty() {
+            return Terminal::Failed(detail);
         }
     }
     let produced_output = session.first_event_seen.load(Ordering::Relaxed);
@@ -1065,6 +1151,22 @@ fn finish_terminal(session: &ExecSession, terminal: &Terminal) {
         |agent| {
             agent.status = status;
             agent.attachment = AgentAttachment::None;
+            // U14A C2（codex）：usage 线程累计的差值基线——在拿 exec
+            // 可变借用**之前**算（同表只读扫描；S4 实测口径）
+            let codex_usage = if session.harness == "codex" {
+                final_usage.map(|(tokens, _, _)| {
+                    (
+                        tokens,
+                        codex_usage_baseline(
+                            &agent.execs,
+                            captured_session.as_deref(),
+                            &session.exec_id,
+                        ),
+                    )
+                })
+            } else {
+                None
+            };
             let Some(exec) = agent
                 .execs
                 .iter_mut()
@@ -1078,7 +1180,15 @@ fn finish_terminal(session: &ExecSession, terminal: &Terminal) {
                 Terminal::Killed(reason) => exec.kill_reason = Some(reason.key()),
             }
             if let Some((tokens, cost, caliber)) = final_usage {
-                exec.usage_tokens = Some(tokens);
+                // U14A C2（codex）：usage_tokens 记线程累计的差值；累计
+                // 末值另存 usage_cumulative 供下一个续跑 exec 做基线
+                match codex_usage {
+                    Some((cumulative, baseline)) => {
+                        exec.usage_cumulative = Some(cumulative);
+                        exec.usage_tokens = Some(cumulative.saturating_sub(baseline));
+                    }
+                    None => exec.usage_tokens = Some(tokens),
+                }
                 exec.usage_cost = cost;
                 // F-BENCH-20：口径按实际产出分支写入（§35 nit：cumulative
                 // 不再误标 message-sum）
@@ -2893,6 +3003,7 @@ mod tests {
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: None,
         };
         let terminal = classify(
@@ -2972,6 +3083,7 @@ mod tests {
             stop_reason: Mutex::new(Some(KillReason::User)),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: None,
         };
         let terminal = classify(
@@ -3054,6 +3166,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: None,
         };
         // 探针缺席（测试注入的 manager 默认）→ Exited
@@ -3196,6 +3309,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: Some(Arc::new(|_, _, _| {
                 Ok(std::mem::take(&mut *DANGLING.lock().unwrap()))
             })),
@@ -3307,6 +3421,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: Some(Arc::new(|_, _, _| {
                 Ok(std::mem::take(&mut *DANGLING.lock().unwrap()))
             })),
@@ -3380,6 +3495,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: None,
         };
         // 无结论：exit 0 仍正常退出
@@ -3936,6 +4052,7 @@ mod tests {
             stop_reason: Mutex::new(None),
             terminal: Mutex::new(None),
             agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
             unclaimed_probe: None,
         };
         const THREADS: usize = 6;
@@ -5967,6 +6084,331 @@ mod tests {
             raw_texts.contains(&"plain-note-line"),
             "嗅探不认识的行仍回落 raw（Raw 视图不回归）：{raw_texts:?}"
         );
+    }
+
+    /// U14A C2：codex 测试用 session（harness=codex；raw_log 可预写内容）。
+    fn codex_test_session(
+        exec_id: &str,
+        seed: Option<&[&str]>,
+    ) -> (tempfile::TempDir, ExecSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let agent = agents::register_agent(
+            &runtime,
+            "h_cx",
+            "codex",
+            NewExec {
+                exec_id: exec_id.into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let agent_dir = crate::layout::agent_dir(&runtime, "h_cx", &agent.id).unwrap();
+        let raw_log =
+            crate::layout::exec_file(&agent_dir, exec_id, crate::layout::ExecFile::RawLog);
+        if let Some(lines) = seed {
+            std::fs::write(&raw_log, lines.join("\n") + "\n").unwrap();
+        }
+        // append_event_line 只追加不创建——真实流程在 reader 起跑前先写
+        // session_header（transcript 读取侧会过滤它）
+        let events_log =
+            crate::layout::exec_file(&agent_dir, exec_id, crate::layout::ExecFile::Jsonl);
+        std::fs::write(
+            &events_log,
+            format!("{{\"kind\":\"session_header\",\"execId\":\"{exec_id}\"}}\n"),
+        )
+        .unwrap();
+        let session = ExecSession {
+            exec_id: exec_id.into(),
+            agent_id: agent.id,
+            home_id: "h_cx".into(),
+            harness: "codex".into(),
+            node_id: None,
+            run_id: None,
+            pid: u32::MAX,
+            pgid: i32::MAX - 1,
+            program: PathBuf::from("/bin/echo"),
+            args: vec![],
+            cwd: PathBuf::from("/"),
+            started_at_epoch_ms: agents::now_epoch_ms(),
+            raw_log,
+            runtime_dir: runtime,
+            mcp: McpInjection::None,
+            lease_release: None,
+            usage_totals: std::sync::Mutex::new(UsageTotals::default()),
+            harness_session_id: std::sync::Mutex::new(None),
+            events_log,
+            started: Instant::now(),
+            sink: Arc::new(|_| {}),
+            seq: AtomicU64::new(0),
+            events_write: Mutex::new(()),
+            first_event_seen: AtomicBool::new(true),
+            finishing: AtomicBool::new(false),
+            stop_reason: Mutex::new(None),
+            terminal: Mutex::new(None),
+            agent_failure: Mutex::new(None),
+            last_error_text: Mutex::new(None),
+            unclaimed_probe: None,
+        };
+        (dir, session)
+    }
+
+    /// U14A C2（codex）：非 0 退出且无失败结论——详情依次取最后的顶层
+    /// error 文本、去掉 stdin 提示行的 stderr 尾部；优先于起动窗与未认领
+    /// 判定。pi 同形态不走这条路（A4：行为不变）。
+    #[test]
+    fn classify_codex_exit_one_prefers_error_text_then_stderr() {
+        let (dir, session) = codex_test_session(
+            "exec-cxc",
+            Some(&[
+                "[stdout] {\"type\":\"turn.started\"}",
+                "[stderr] Reading additional input from stdin...",
+                "[stderr] ERROR: required MCP servers failed to initialize",
+            ]),
+        );
+        let _ = dir;
+        let session = Arc::new(session);
+        // 无 error 文本 → stderr 尾部（剔除 stdin 提示行）
+        let terminal = classify(
+            &session,
+            Some(1),
+            None,
+            false,
+            None,
+            session.started,
+            STARTUP_WINDOW,
+        );
+        match terminal {
+            Terminal::Failed(detail) => {
+                assert!(
+                    detail.contains("required MCP servers failed to initialize"),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("Reading additional input"),
+                    "stdin 提示行必须剔除：{detail}"
+                );
+            }
+            other => panic!("期望 Failed，得到 {other:?}"),
+        }
+        // 有最后的顶层 error 文本 → 优先（且不随 Succeeded 清除——D9）
+        *session.last_error_text.lock().unwrap() = Some("stream error: overloaded".into());
+        let terminal = classify(
+            &session,
+            Some(1),
+            None,
+            false,
+            None,
+            session.started,
+            STARTUP_WINDOW,
+        );
+        match terminal {
+            Terminal::Failed(detail) => assert!(detail.contains("overloaded"), "{detail}"),
+            other => panic!("期望 Failed，得到 {other:?}"),
+        }
+        // pi 同形态不走 codex 分支（A4）：有输出 + exit 1 + 无结论 → Exited
+        let (dir2, pi_session) = codex_test_session("exec-cxc-pi", None);
+        let _ = dir2;
+        let pi_session = Arc::new({
+            let mut s = pi_session;
+            s.harness = "pi".into();
+            s
+        });
+        let terminal = classify(
+            &pi_session,
+            Some(1),
+            None,
+            false,
+            None,
+            pi_session.started,
+            STARTUP_WINDOW,
+        );
+        assert_eq!(terminal, Terminal::Exited(1));
+    }
+
+    /// U14A C2：spawn_reader 直驱（无需 harness 注册）——codex 流里的
+    /// error 文本留存、jsonl 脱敏、raw.log 0600。fixture 为 spike 脱敏骨架。
+    #[test]
+    fn codex_spawn_reader_captures_error_and_sanitizes() {
+        let (dir, session) = codex_test_session("exec-cxr", None);
+        let runtime = dir.path().join("runtime");
+        let session = Arc::new(session);
+        let input = "{\"type\":\"thread.started\",\"thread_id\":\"th-u14a-r1\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"c1\",\"type\":\"command_execution\",\"command\":\"env\",\"aggregated_output\":\"OPENAI_API_KEY=sk-canary-abcdef123456\\n\",\"exit_code\":0,\"status\":\"completed\"}}\n{\"type\":\"error\",\"message\":\"stream error: overloaded-529\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":600,\"cached_input_tokens\":100,\"cache_write_input_tokens\":0,\"output_tokens\":400,\"reasoning_output_tokens\":0}}\n";
+        let handle = spawn_reader(
+            std::io::Cursor::new(input.to_owned()),
+            "stdout",
+            "codex".to_string(),
+            session.clone(),
+            Arc::new(|_| {}),
+        );
+        handle.join().unwrap();
+        if std::env::var("CX_DEBUG").is_ok() {
+            eprintln!(
+                "JSONL={}",
+                std::fs::read_to_string(&session.events_log).unwrap_or_default()
+            );
+            eprintln!(
+                "RAW={}",
+                std::fs::read_to_string(&session.raw_log).unwrap_or_default()
+            );
+        }
+        // error 文本留存（不随 Succeeded 清除——供 classify 用）
+        assert_eq!(
+            *session.last_error_text.lock().unwrap(),
+            Some("stream error: overloaded-529".to_string())
+        );
+        // session id 归档
+        assert_eq!(
+            *session.harness_session_id.lock().unwrap(),
+            Some("th-u14a-r1".to_string())
+        );
+        // usage 记账：cumulative 末值 1000
+        assert_eq!(
+            session.usage_totals.lock().unwrap().final_totals(),
+            Some((1000, None))
+        );
+        // jsonl：事件在、假令牌不在
+        let jsonl = std::fs::read_to_string(&session.events_log).unwrap();
+        assert!(jsonl.contains("\"kind\":\"tool_result\""), "{jsonl}");
+        assert!(jsonl.contains("\"kind\":\"usage\""), "{jsonl}");
+        assert!(!jsonl.contains("sk-canary-abcdef123456"), "{jsonl}");
+        // raw.log 0600（U14A C2：codex 专用）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&session.raw_log)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "raw.log 必须 0600");
+        }
+        let _ = runtime;
+    }
+
+    /// U14A C2：usage 线程累计差值走真实 finish_terminal 两次——首个
+    /// exec 记全量并存累计末值；同会话续跑的第二个 exec 记差值。
+    #[test]
+    fn codex_finish_terminal_usage_thread_delta() {
+        let (dir, session1) = codex_test_session("exec-cxu1", None);
+        let session1 = Arc::new(session1);
+        {
+            let mut totals = session1.usage_totals.lock().unwrap();
+            totals.record(&serde_json::json!({ "kind": "usage", "scope": "cumulative", "tokens": 1000, "cost": null }));
+        }
+        *session1.harness_session_id.lock().unwrap() = Some("th-u14a-u1".to_string());
+        finish_terminal(&session1, &Terminal::Exited(0));
+        let e1 = agents::get_agent(&session1.runtime_dir, "h_cx", &session1.agent_id)
+            .unwrap()
+            .unwrap()
+            .execs
+            .into_iter()
+            .find(|e| e.exec_id == "exec-cxu1")
+            .unwrap();
+        assert_eq!(e1.usage_tokens, Some(1000), "首个 exec 无基线，记全量");
+        assert_eq!(e1.usage_cumulative, Some(1000));
+        assert_eq!(e1.harness_session_id.as_deref(), Some("th-u14a-u1"));
+
+        // 同 agent 追加第二个 exec（同会话续跑形态）
+        agents::append_exec(
+            &session1.runtime_dir,
+            "h_cx",
+            &session1.agent_id,
+            "codex",
+            NewExec {
+                exec_id: "exec-cxu2".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let mut session2 = codex_test_session("exec-cxu2", None).1;
+        session2.agent_id = session1.agent_id.clone();
+        session2.runtime_dir = session1.runtime_dir.clone();
+        session2.raw_log = session1.raw_log.clone();
+        session2.events_log = crate::layout::exec_file(
+            &crate::layout::agent_dir(&session1.runtime_dir, "h_cx", &session1.agent_id).unwrap(),
+            "exec-cxu2",
+            crate::layout::ExecFile::Jsonl,
+        );
+        {
+            let mut totals = session2.usage_totals.lock().unwrap();
+            totals.record(&serde_json::json!({ "kind": "usage", "scope": "cumulative", "tokens": 1250, "cost": null }));
+        }
+        *session2.harness_session_id.lock().unwrap() = Some("th-u14a-u1".to_string());
+        finish_terminal(&session2, &Terminal::Exited(0));
+        let e2 = agents::get_agent(&session2.runtime_dir, "h_cx", &session2.agent_id)
+            .unwrap()
+            .unwrap()
+            .execs
+            .into_iter()
+            .find(|e| e.exec_id == "exec-cxu2")
+            .unwrap();
+        assert_eq!(e2.usage_cumulative, Some(1250), "累计末值另存");
+        assert_eq!(e2.usage_tokens, Some(250), "差值 = 1250 − 1000（S4 口径）");
+        let _ = dir;
+    }
+
+    /// U14A C2（codex）：usage 线程累计的差值基线——取同会话（同
+    /// harness_session_id）、时间序在当前 exec 之前的最近一条累计末值。
+    #[test]
+    fn codex_usage_baseline_picks_last_same_session_exec() {
+        let exec = |id: &str, sid: Option<&str>, cum: Option<u64>| crate::agents::ExecRecord {
+            exec_id: id.into(),
+            node_id: None,
+            run_id: None,
+            started_at: "0".into(),
+            exit_code: None,
+            kill_reason: None,
+            failure_detail: None,
+            harness_session_id: sid.map(str::to_string),
+            transcript_file: None,
+            binary_path: None,
+            binary_args: vec![],
+            pid: None,
+            process_start_id: None,
+            usage_tokens: None,
+            usage_cost: None,
+            usage_caliber: None,
+            usage_cumulative: cum,
+            model: None,
+            reconciled: false,
+            shim_pid: None,
+            shim_start_id: None,
+            lease_release_pending: false,
+            launched_by: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
+            harness_session_ref: None,
+            pending_status_decision: false,
+        };
+        let execs = vec![
+            exec("e1", Some("th-1"), Some(100)),
+            exec("e2", Some("th-2"), Some(50)),
+            exec("e3", Some("th-1"), Some(300)), // 同会话更晚的（不应越过当前取到）
+        ];
+        // 当前是 e4（同会话 th-1）：基线取 e1..e3 里 th-1 的最近一条 = e3 的 300
+        assert_eq!(codex_usage_baseline(&execs, Some("th-1"), "e4"), 300);
+        // 换会话：无基线
+        assert_eq!(codex_usage_baseline(&execs, Some("th-9"), "e4"), 0);
+        // 无会话 id（thread id 未捕获）：无基线
+        assert_eq!(codex_usage_baseline(&execs, None, "e4"), 0);
     }
 
     /// §39 transcript-tail-traversal：home_id / exec_id 必须先过

@@ -690,6 +690,7 @@ fn codex_clean_value(v: &serde_json::Value) -> serde_json::Value {
 /// - `item.started` 只为三类工具预登记事件，其余 item 类型（agent_message、
 ///   reasoning、todo_list…）无产出——噪声；
 /// - 空文本的 `item.completed` agent_message / reasoning——无事件可出。
+///
 /// `turn.failed`、顶层 `error`、`turn.completed` 不是噪声（有事件产出）。
 fn codex_event_noise(ev: &serde_json::Value) -> bool {
     let item = &ev["item"];

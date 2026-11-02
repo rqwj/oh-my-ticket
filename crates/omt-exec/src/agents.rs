@@ -117,6 +117,11 @@ pub struct ExecRecord {
     /// 口径但无标记——开发期数据，按旧口径对待只影响展示精度。）
     #[serde(default)]
     pub usage_caliber: Option<String>,
+    /// U14A C2：codex 的线程累计 usage 末值（S4 实测 turn.completed 是
+    /// 线程累计）——同会话下一个续跑 exec 的用量基线（usage_tokens 记
+    /// 差值）。其他 harness 不写。
+    #[serde(default)]
+    pub usage_cumulative: Option<u64>,
     /// 本次派发选用的模型（F-VIEW3：续跑列表展示）。
     #[serde(default)]
     pub model: Option<String>,
