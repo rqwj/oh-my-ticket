@@ -87,23 +87,34 @@ pub fn problem_from_launch_error(err: &str) -> (&'static str, String, Option<Str
     ("LAUNCH_FAILED", err.to_string(), None)
 }
 
-pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
-    // F-TERM-56 的 claude headless 闸门已随 U14 移除：流适配器（claude-
-    // stream）、无人值守参数、MCP 注入（AdditionalArgs 的 spawn_args 进
-    // headless argv）均已就位。
-    // U14A C1：交互（TUI）模式要求 harness 声明支持——master_unsupported
-    //（codex，U15 之前）在入口拒绝。主 agent 启动、接管、交互式恢复都走
-    // 这里（不能只靠前端置灰）；「继续执行」是 headless 续跑，不经此判定
-    if matches!(req.mode, crate::spec::LaunchMode::Interactive { .. }) {
-        if let Some(d) = harness::descriptor_of(req.harness) {
+/// U14A C1 / F-TERM-214：交互（TUI）模式支持性闸门——`master_unsupported`
+/// 的 harness 拒绝（codex 主 agent 终端是 U15 的工作）。`start` 与
+/// `resume_terminal` 共用同一判定与文案；**resume 必须在停存活 shim 之前
+/// 调用**，否则恢复被拒时存活 exec 已被停掉（§142 指出的顺序缺口）。
+/// headless（含「继续执行」续跑）不经此判定。
+fn ensure_interactive_supported(
+    mode: &crate::spec::LaunchMode,
+    harness: &str,
+) -> Result<(), String> {
+    if matches!(mode, crate::spec::LaunchMode::Interactive { .. }) {
+        if let Some(d) = harness::descriptor_of(harness) {
             if let Err(reason) = harness::check_interactive_supported(d) {
                 return Err(format!(
-                    "{harness} 不支持交互模式：{reason}（headless 派发与「继续执行」续跑不受影响）",
-                    harness = req.harness
+                    "{harness} 不支持交互模式：{reason}（headless 派发与「继续执行」续跑不受影响）"
                 ));
             }
         }
     }
+    Ok(())
+}
+
+pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
+    // F-TERM-56 的 claude headless 闸门已随 U14 移除：流适配器（claude-
+    // stream）、无人值守参数、MCP 注入（AdditionalArgs 的 spawn_args 进
+    // headless argv）均已就位。
+    // U14A C1：交互（TUI）模式闸门——主 agent 启动、接管、交互式恢复都
+    // 走这里（不能只靠前端置灰）；「继续执行」是 headless 续跑，不经此判定
+    ensure_interactive_supported(&req.mode, req.harness)?;
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }
@@ -325,6 +336,16 @@ pub fn resume_terminal(
             "agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态后再恢复"
         ));
     }
+    // F-TERM-214：交互支持判定必须在**停存活 shim 之前**——恢复被拒时
+    // 存活的 headless exec 不能已经被停掉（terminal_resume 不校验 exec
+    // 模式，这里是后端硬闸的顺序要求）
+    ensure_interactive_supported(
+        &crate::spec::LaunchMode::Interactive {
+            cols: cols.max(1),
+            rows: rows.max(1),
+        },
+        &agent.harness,
+    )?;
     let session_ref = exec
         .harness_session_ref
         .clone()

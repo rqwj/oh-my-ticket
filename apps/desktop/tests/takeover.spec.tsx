@@ -140,6 +140,7 @@ interface PanelProps {
   nodesLoaded?: boolean
   selectedAgentId?: string | null
   onResumeAgent?: (agent: AgentRecord) => Promise<void>
+  loadHistoryTail?: (execId: string, homeId: string) => Promise<unknown[]>
   onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
   onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
   onRefreshAgents?: () => void
@@ -152,6 +153,7 @@ async function renderPanel(over: PanelProps = {}) {
     parseFailed: false,
     selectedAgentId: over.selectedAgentId ?? null,
     onResumeAgent: over.onResumeAgent,
+    loadHistoryTail: over.loadHistoryTail ?? vi.fn().mockResolvedValue([]),
     nodes: over.nodes ?? [],
     fetchRun: vi.fn().mockResolvedValue({ run: { id: 'RUN-1', status: 'running' }, items: [] }),
     eventsOf: () => [],
@@ -214,7 +216,7 @@ describe('U13 AgentsPanel：进入会话', () => {
     expect(screen.getByRole('button', { name: '强制终止' })).toBeTruthy()
   })
 
-  it('U14A C1：harness 不支持主 agent——「进入会话」置灰显示原因；「继续执行」不受影响', async () => {
+  it('U14A C1：harness 不支持主 agent——「进入会话」置灰显示原因', async () => {
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === 'harness_list') {
         return Promise.resolve({
@@ -235,8 +237,38 @@ describe('U13 AgentsPanel：进入会话', () => {
     await waitFor(() => expect(entryOf(idle)).toBeDisabled())
     const entry = entryOf(idle)
     expect(entry.title).toContain('尚未支持')
-    // 「继续执行」是 headless 续跑、不经交互闸门——TranscriptView 层的
-    // 对应用例见 agents.spec（U14A C1）
+    // 「继续执行」不受闸门影响的面板级断言在下一条用例（F-TERM-213）
+  })
+
+  it('U14A C1 / F-TERM-213：harness 不支持主 agent——「继续执行」（headless）照常可用且可点击', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'harness_list') {
+        return Promise.resolve({
+          harnesses: [{
+            id: 'codex', label: 'Codex', installed: true, detectedPath: '/usr/local/bin/codex',
+            detectedVersion: '0.166.0', enabled: true, binarySource: 'detected' as const,
+            manualPath: null, state: 'ready' as const, unattendedFlag: [],
+            masterUnsupported: 'Codex 主 agent 终端尚未支持（计划 U15）',
+          }],
+        })
+      }
+      return Promise.resolve({})
+    })
+    const idle = makeAgent('a-cdx2', 'exec-cdx2', { harness: 'codex' })
+    const onResumeAgent = vi.fn().mockResolvedValue(undefined)
+    await renderPanel({
+      agents: [idle],
+      onTakeoverAgent: vi.fn().mockResolvedValue(true),
+      onResumeAgent,
+      selectedAgentId: idle.id,
+    })
+    // 选中该 agent → 详情是 TranscriptView（headless worker），「进入会话」
+    // 置灰、下方的「继续执行」必须可用（面板判定在 AgentsPanel：
+    // 非 running/starting、非 orphan、最新 exec 带 ticket）
+    const resume = await screen.findByRole('button', { name: '继续执行' })
+    expect(resume).toBeEnabled()
+    fireEvent.click(resume)
+    await waitFor(() => expect(onResumeAgent).toHaveBeenCalledWith(idle))
   })
 
   it('接管中——行显示「接管中」标注，不给进入会话；面板按 interactive 切为终端', async () => {

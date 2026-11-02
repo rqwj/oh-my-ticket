@@ -639,20 +639,6 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(screen.queryByText(/回到最新/)).toBeNull()
   })
 
-  it('U14A C1：主 agent 不支持的 harness——「继续执行」（headless 续跑）照常可用', async () => {
-    const { TranscriptView } = await import('../src/TranscriptView')
-    const codexAgent = makeAgent('a-cdx-r', 'exec-cdx-r', {
-      harness: 'codex',
-      status: 'exited',
-      attachment: 'none',
-      lastSessionId: 'ses_cdx',
-    })
-    render(<TranscriptView agent={codexAgent} events={[]} onResumeAgent={() => Promise.resolve()} />)
-    const resume = screen.getByRole('button', { name: '继续执行' })
-    // 该 spec 未启用 jest-dom 匹配器——直接断言 disabled 属性
-    expect(resume.disabled, '交互闸门只管接管/主 agent，不管 headless 续跑').toBe(false)
-  })
-
   it('U10 一键续跑：空闲 agent 渲染「继续执行」，点击回调；live 不渲染', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const idle = makeAgent('agent-r', 'exec-r', { status: 'exited', attachment: 'none', lastSessionId: 'ses_x' })

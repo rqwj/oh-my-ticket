@@ -577,7 +577,7 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
             }
             out
         }
-        // system 噪声判定与 is_claude_noise 同源（[claude_event_noise]：
+        // system 噪声判定与 is_known_noise 同源（[claude_event_noise]：
         // init / hook_started / thinking_tokens / 成功的 hook_response）；
         // 其余子类型（api_retry、task_*、失败的 hook_response）落 raw
         // 便于排查，不得从 jsonl / exec__tail 消失
