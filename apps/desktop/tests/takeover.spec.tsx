@@ -262,10 +262,18 @@ describe('U13 AgentsPanel：进入会话', () => {
       onResumeAgent,
       selectedAgentId: idle.id,
     })
+    // F-TERM-216：先等 harness_list 落地——「进入会话」置灰是 harness
+    // 数据已到的可观察信号；此前直接找「继续执行」会在列表到达前渲染，
+    // harness_list 晚返回时（真实竞态）测不到面板判定
+    await waitFor(() => {
+      const entries = screen.getAllByRole('button', { name: '进入会话' })
+      expect(entries.length).toBeGreaterThanOrEqual(1)
+      for (const entry of entries) expect(entry).toBeDisabled()
+    })
     // 选中该 agent → 详情是 TranscriptView（headless worker），「进入会话」
-    // 置灰、下方的「继续执行」必须可用（面板判定在 AgentsPanel：
+    // 已置灰、下方的「继续执行」必须可用（面板判定在 AgentsPanel：
     // 非 running/starting、非 orphan、最新 exec 带 ticket）
-    const resume = await screen.findByRole('button', { name: '继续执行' })
+    const resume = screen.getByRole('button', { name: '继续执行' })
     expect(resume).toBeEnabled()
     fireEvent.click(resume)
     await waitFor(() => expect(onResumeAgent).toHaveBeenCalledWith(idle))
