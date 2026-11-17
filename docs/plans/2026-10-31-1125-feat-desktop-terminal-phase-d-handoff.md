@@ -1,8 +1,8 @@
 # 阶段 D 与验收遗留任务
 
-本文交给实现 agent。目标分四批：修掉 B/C 验收留下的问题，做 U14（claude 子 agent），做 U14A（codex 接入，2026-11-01 追加），做 U15（pi / omp / opencode 主 agent）。
+本文交给实现 agent。2026-11-16 用户将 Codex CLI 主 harness 提为当前优先级：在已完成的验收遗留修复与 U14 基础上，先做主计划 U16–U19（Codex 主控），再续做 U14A（Codex 子 agent），最后做 U15（pi / omp / opencode 主控）。保留原批次编号与 U-ID，新增优先批次，避免历史记录失去指向。
 
-- 分支：从 `feat/desktop-terminal-phase-c` 的 `a7ea84e` 新建 `feat/desktop-terminal-phase-d`。B、C 的 PR 由用户另行处理，不要动这两个分支。
+- 分支：继续现有 `feat/desktop-terminal-phase-d`；该分支原从 phase-c 的 `a7ea84e` 建立。B、C 的 PR 由用户另行处理，不要动这两个分支。保留当前未提交的 §146 评审与 C2 补充，不重建或覆盖它们。
 - 需求与设计：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`，U14、U14A、U15 按单元标题查找。
 - 问题原文：`docs/plans/2026-09-06-1245-review-desktop-agents-dispatch-findings-log.md` 的台账。动手前先读对应行，本文只写取舍。
 
@@ -10,24 +10,25 @@
 |---|---|---|
 | 1 | 验收遗留的 11 项 | 停下，等 review |
 | 2 | U14 | 停下，等 review |
-| 3 | U14A：codex 接入，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 每个单元完成后停下，等 review |
+| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 能力闸门可继续，启动/恢复需先收口专属 app-server 集成设计；后续每单元 review |
+| 3（顺延） | U14A：Codex 子 agent，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 保留 C2 未收口问题；U19 后继续剩余单元 |
 | 4 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
 
-每项一个独立提交，按表内顺序做。
+按表内顺序保留可独立审查的单元改动与验证记录；当前未经用户要求不提交。获得提交指令后，再按单元拆分提交。
 
 ## 工作约束
 
-- 不要启动真实 harness（claude、pi、omp、opencode，连 `--help` 也不行），测试用假 harness。
+- 实现 session 不要启动真实 harness（含 codex、claude、pi、omp、opencode，连 `--help` 也不行），测试用假 harness。U16/19 真实交互验证由用户或明确获授权的验收 session 在隔离环境执行；优先级调整本身不授权使用真实账号。
 - 不要运行 GUI，也不要在测试套件之外运行 `omt` 或 `omt-daemon`。
 - 不要碰 `~/.omt`、`~/.omt-stable`、`~/omt-accept`、`~/omt-accept-bc`。Rust 测试用全新的空临时目录，运行时清掉继承的环境：`env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test ...`。
-- 不要改 `TerminalPane.tsx` 和 `terminalCache.ts`，xterm 由另一个 session 在调研。唯一例外是 U15 计划点名的 `terminalKeymap.ts`。
-- 不要推送，不要开或合并 PR。
+- 不要改 `TerminalPane.tsx` 和 `terminalCache.ts`，保留 xterm 专项边界。`terminalKeymap.ts` 的 provider 适配可按 U17 的 CM6 结论或 U15 计划实施，不扩大到终端渲染重写。
+- 未经用户要求不提交、不推送、不开或合并 PR。
 - 协议以 `schema/*.schema.json` 为准，生成的 bindings 不要手改。
 - 代码注释和既有风格保持一致：中文注释，带 finding 编号。
 
 ## 共同的完成标准
 
-- 每项先写失败的测试，确认失败后再改。提交说明里写明修复前的失败现象。
+- 行为改动先写失败的测试，确认失败后再改；验证记录写明修复前的失败现象。U16 的纯验证准备不新增产品单测。
 - 涉及真实路径的项，用 `crates/omt-runtime/tests/` 的真二进制 e2e，不要只靠 mock。F-TERM-152、F-TERM-154 都是这样漏掉的。
 - 桌面组件测试要模拟真实条件，这两类问题都发生过：
   - `agents` 引用要保持稳定。静默轮询在数据不变时不更新引用，用新数组 rerender 会掩盖问题（F-TERM-161）。
@@ -43,7 +44,7 @@ cd apps/desktop && pnpm test && pnpm build
 
 如果改到 daemon 或协议，再跑根目录的 `pnpm typecheck`、`pnpm build:daemon`、`pnpm test`。
 
-- 在 findings log 的台账里，把对应行改成 `fixed` 并写上 commit；在日志末尾追加一节（从 §110 开始），说明改了什么、测试结果、哪些没做。
+- 实际修复并验证后再更新 findings log；提交前写清“未提交”，不要编造 commit。获准提交后补真实 commit；日志追加到当前末尾（本轮已有 §146），说明改动、实测结果和未做事项。
 - 无法复现或没做完的，如实写下来，不要标 `fixed`。
 
 ---
@@ -87,11 +88,28 @@ cd apps/desktop && pnpm test && pnpm build
 
 ---
 
-## 批次 3：U14A codex 接入
+## 当前优先：U16–U19 Codex 主 harness
 
-U14 已在台账 §140 收口。按 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md` 执行，单元、验收规格和约束都以该文档为准。
+当前目标是让用户在 OMT 中选择 Codex 作为主控，派发、查询输出、停止已有 harness 的子 agent，并在重连和恢复后继续管理它们。不是更换仓库开发工具，也不要求先完成 Codex worker。
 
-spike（C0）由用户或验收 session 运行。S2、S5、S6 通过、结论写进该文档之后，实现 agent 才开始写代码。
+1. **U16：交互验证与契约定案。** 已由用户明确授权的验收 session 完成 2026-11-17 隔离实测（Codex CLI 0.169.0），见 [U16 记录](2026-11-17-codex-master-u16-validation.md)与台账 §147。CM1–CM3、CM5 的外部契约已定案；首轮 CM4 的并发和连续两次恢复通过，但 hook 不覆盖提交前引用；后续协议方案及新的集成门禁见下文更新。CM6 只有 PTY 字节输入证据。旧 headless C0 不替代本轮结果，本轮授权也不改变其他实现 session 的真实账号边界。
+2. **U17：主控启动与 MCP。** 复用 C1 的通用设施和既有 master 身份校验，先加 mode/role 能力闸门，再注册 Codex 主控。暂不开放 Codex worker 或接管；不能把默认白名单当成能力闸门。
+3. **U18：会话跟踪与恢复。** 精确保存会话引用，连续两次恢复保持同一 agent 和子 agent 关联；缺失/歧义时明确失败，不能猜最近会话。
+4. **U19：派发与生命周期验收。** 真 daemon/CLI/shim + 假 harness 自动化，随后授权环境下用真实 Codex 主控派发至少两个已有 harness（含 Claude），覆盖完成、失败、停止、桌面重连和主控恢复。
+
+**U17 已完成（2026-11-17，实现提交 `1ecd262`）**：能力闸门、执行面 supervisor、认证 WS→stdio 桥、MCP/context 与假 Codex 的真 CLI/shim 集成已落地。正式评审 8 项全部修复，并修复复验发现的清理期间 shim 死亡竞态。最终 Rust workspace 732 passed / 0 failed / 5 ignored，根 TS 447/447，桌面 460/460；build/typecheck/clippy/fmt 与 daemon 链接隔离检查通过。设计、逐批证据和边界见 [U17 工作进度](2026-11-17-u17-work-progress.md)及台账 §149。接下来推进 U18；U19 真机验收尚未进行。
+
+**同日后续更新**：§148 与 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)已验证专属 app-server 协议可以在首次提交前识别新建、`/new`、`/resume`；空会话在 server 退出后仍不可恢复，须失败可见。推荐每 exec 专属 server + 原生 TUI，由执行面监督，按连接关联响应、排除 ephemeral 与预读；最终接入须使用实测生效的 loopback WebSocket 鉴权组合，不能将未鉴权 Unix socket 当作主控隔离。
+
+U17 已收口专属 server 的监督、鉴权与退出语义：已验证身份的 supervisor 单次解析配置，独立 token 只交给 TUI，桥接到私有 stdio，退出后清理整个 exec；真实 CLI/shim + 假 Codex 已覆盖身份与生命周期。首轮 `--no-daemon` 直启只保留作历史验证基线，不能替代最终组合的真实 CM1–CM5 复核。ConfigArgs、required MCP、显式环境传递和交互审批仍须 U19 实机确认。首跑上下文走 `developer_instructions`，受验证 SessionStart hook 仅补上下文，不绕过 hook trust。U18 收口当前引用/可恢复状态及切换、重试的状态机；当前恢复请求明确拒绝。U19 前补真实 IME、桌面粘贴/拖入、resize 和对应按键适配。
+
+共享路径若需要 C2 已知修复，保留 F-TERM 编号并只提前必要部分；§146 的 F-TERM-217–223 不因调整优先级自动关闭。当前不进行 xterm 专项重写，也不改变 F-TERM-172 的全局审批取舍。
+
+## 批次 3（顺延）：U14A codex 子 agent
+
+U14 已在台账 §140 收口。U19 后继续 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md` 的剩余工作，先处理 C2 §146；C3/C4 复用主控阶段先交付的描述符和注入，不覆盖已验收的主控能力。
+
+C0 已有 2026-11-02 的历史结论，C1 已收口；C2 尚未收口。主控有独立 U16 验证，不能以 C0 已通过替代。
 
 ## 批次 4：U15 其余 harness 主 agent
 
@@ -129,3 +147,5 @@ spike（C0）由用户或验收 session 运行。S2、S5、S6 通过、结论写
 2. **U14：** 主 agent 派发一个 claude 子 agent，查看它的只读 transcript；用不可用的模型派发，显示 failed 并写明错误。
 3. **U14A：** 主 agent 派发一个 codex 子 agent，查看只读 transcript；用不可用的模型派发，显示 failed 并写明错误；记录 codex 版本。
 4. **U15：** 每个通过 spike 的 harness 走完计划 Verification Contract 的手工清单，并记录 harness 版本。
+
+**当前先验收 U16–U19：** Codex 主控的启动、OMT 工具发现、跨 harness 派发/观察/停止、权限拒绝、后台继续、重连、连续恢复和双会话隔离。按主计划 U19 保存实际证据；Codex worker/接管在未验收时仍拒绝。

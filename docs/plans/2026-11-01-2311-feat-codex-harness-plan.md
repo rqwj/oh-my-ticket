@@ -1,6 +1,14 @@
 # Codex harness 接入：开发计划与验收规格
 
-对应主计划的 U14A，排在 U15 之前。本文可以直接交给实现 agent。
+对应主计划的 U14A（Codex 子 agent）。2026-11-16 用户调整优先级：先执行主计划新增的 U16–U19（Codex 主 harness），再继续本文剩余工作，最后推进 U15 的其他主控。本文不再以 worker 完成作为 Codex 主控前置。
+
+## Priority Update 2026-11-16
+
+- 当前主线见 `docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md` 的 U16–U19：Codex 在 OMT 交互终端中作为主控，派发、观察、停止已有 harness 子 agent，并支持重连和恢复。
+- 本文 C0/C1 的已有结论与基础设施可复用；C2 仍以 findings log §146 为准，F-TERM-217–223 未修复，原评审补充保留。C2–C5 不再整体阻塞主控；如共享路径被主控实际使用，只提前处理必要缺陷。
+- 主控与 worker 的启动/审批/会话契约分别验证。C0 的 headless 样本不能证明交互主控可用。主控注册后，未验收的 worker 和接管必须仍被 UI 与后端拒绝。
+- C3 的描述符注册、C4 的注入基础可能由 U17 先交付；后续执行本计划时复用已落实现，不重复注册、不覆盖主控支持。下文涉及“主控尚不支持”的历史描述按本节及逐项补充解释。
+- **2026-11-17 更新（U17 实现提交 `1ecd262`）**：U17 已实现 Codex 共享描述符、仅 Interactive/Master 能力、专属 server/TUI 启动与主控 MCP/context，并完成评审修复与自动化验证，见 [U17 工作进度](2026-11-17-u17-work-progress.md)。本计划 C3/C4 后续必须复用它；worker/takeover 尚未开放，主控恢复归 U18，最终真实支持验收归 U19。
 
 - 分支：在 `feat/desktop-terminal-phase-d` 上继续，基线 `35b91a1` 之后。
 - 主计划：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`。
@@ -12,8 +20,8 @@ codex 能作为 headless 子 agent 被 CLI、MCP 和桌面端派发：认领 run
 
 ## 不做
 
-- codex 主 agent 终端。U15 再做，本单元只保证它不会被误用（C1）。
-- 接管 codex 子 agent。同样留给 U15。
+- codex 主 agent 终端。已提前由主计划 U16–U19 单独交付，不属于本单元。
+- 接管 codex 子 agent。worker 完成后另做角色与会话恢复验收，不因主控已支持而自动开放。
 - 用量成本折算。事件流不带价格，`usageCost` 记 null。
 - 把 codex 加入默认白名单。用户在「派发策略」里勾选后才可经 CLI 和 MCP 派发。
 
@@ -295,7 +303,11 @@ S13 分两部分，都放回隔离的 `$CODEX_HOME`，结束后恢复：
 
 测试：上表每行一个用例，fixture 用 C0 的脱敏真实样本，没有样本的行在注释里写明来源是 `exec_events.rs`。覆盖乱序结果按 ID 配对；同一份样本走 `parse_line` 和 `parse_line_auto` 结果相同；`turn.failed` 后 exit 1 时 `failureDetail` 是真实错误；`error` 后 `turn.completed` 判成功；`aggregated_output` 和未知事件含假 `auth.json`、`OPENAI_API_KEY=sk-...` 时，jsonl 和 `exec__tail` 没有明文。
 
+C2 复核补充（§146）：`assistant_text`、`assistant_thinking` 不脱敏也不截断，与其他三家一致。失败详情的 stderr 尾部只取 raw.log 里的 `[stderr]` 行并去掉前缀，不混入 stdout。`last_error_text` 只收顶层 `error`，不收 `item.completed` 的 error。codex 的 raw 回落行，包括非 JSON、坏 JSON 和 stderr，同样先脱敏再截断。
+
 ## C3. 描述符、模型列表、设置页
+
+优先级调整后的增量边界：若 U17 已注册 Codex，沿用该描述符、交互参数和主控能力，仅补齐本单元的 headless 参数、模型列表及 worker 设置。下方的 `master_unsupported` 是原“worker 先行”方案，不能原样重新禁用已验收的主控；按主计划 KTD22 的 mode/role 能力矩阵处理。
 
 `crates/omt-harness/src/harness.rs` 的 `REGISTRY` 新增，具体值以 C0 结论为准：
 
@@ -325,7 +337,7 @@ HarnessDescriptor {
     session_prealloc_args: &[],
     system_prompt_args: &[],
     interactive_env: &[],
-    master_unsupported: Some("Codex 主 agent 终端尚未支持（计划 U15）"),
+    // 主控支持由 U16–U19 验证；实际能力字段按 KTD22，不在 C3 回退主控。
 }
 ```
 
@@ -340,9 +352,9 @@ HarnessDescriptor {
 - `mcp_injection.rs` 的错误文案 `v1 仅 opencode/omp/pi` 同步更新。
 - 注释里的「三家」「四家」按实际改。
 
-测试：argv 精确断言，覆盖首跑、指定模型、无人值守、续跑；没有 `policy.json` 时 codex 被拒绝；设置页能勾选；未安装 codex 时显示未就绪，不影响其他 harness；主 agent 启动、接管、交互式恢复三条路径 e2e 都被拒绝；`models_value` 的子进程收到 `CODEX_HOME`。
+测试：argv 精确断言，覆盖首跑、指定模型、无人值守、续跑；没有 `policy.json` 时 Codex worker 派发被拒绝；设置页能勾选 worker；未安装 codex 时显示未就绪，不影响其他 harness；主控启动/恢复按 U17/U18 已验收能力继续可用，未验收的 worker/接管仍拒绝；`models_value` 的子进程收到 `CODEX_HOME`。
 
-交互闸门 e2e 的补充要求（§142 F-TERM-214/213）：交互恢复（`terminal_resume`）被拒时，**存活的 headless exec 没有被停**（判定在停 shim 之前）——e2e 要实际断言这一点，并用去掉闸门的变异确认用例失败。§144 实测：去掉 `resume_terminal` 的判定后，`shim_alive` 在恢复刚被拒时仍返回 true，而 agent 状态已是 Killed，所以用例必须断言 agent 状态仍是 Running，不能只看 `shim_alive`。`start` 和 `resume_terminal` 各有一处判定，两处分别做变异。「继续执行」不受闸门影响的断言走 AgentsPanel 面板级用例（takeover.spec，§143）。
+交互闸门 e2e 的补充要求（§142 F-TERM-214/213）：改为对“未支持的模式/角色”做负例，不能再断言所有 Codex 交互都拒绝。交互恢复（`terminal_resume`）被拒时，**存活的 headless exec 没有被停**（判定在停 shim 之前）；断言 agent 状态仍为 Running，不能只看 `shim_alive`。`start` 和 `resume_terminal` 分别做移除能力判定的变异。worker 验收开放后，“继续执行”不受仅接管限制的断言仍走 AgentsPanel 面板级用例（takeover.spec，§143）。
 
 ## C4. MCP 注入
 
@@ -360,12 +372,12 @@ HarnessDescriptor {
 要点：
 
 - 值按 TOML 字符串转义，路径含空格、引号和反斜杠都要正确。打包版路径是 `/Applications/Oh My Ticket.app/...`。
-- 只支持 worker。`master` 为 true 时返回错误，防止绕过 C1。
+- 本单元增加 worker 分支；若 U17 已提供主控注入，保留它并按角色选择 actor 和配置。worker 使用 `exec:<execId>`，master 使用经服务端校验的 `master:<execId>`；不能沿用旧方案把 `master=true` 一律拒绝，也不能给 worker 主控身份。接管能力另验收。
 - 这些参数由 `shim.rs` 追加在 prompt 之后，真实 argv 是 `exec <flags> <prompt> -c ...` 和 `exec <flags> resume <id> <prompt> -c ...`。S4、S4b、S5 按这个顺序验证。如果 `exec resume` 不接受，修改组合方式并补 argv 用例。
 - 脱敏在 `sanitize_args` 本身处理：`-c`、`--config` 后面含 `=` 的参数，以及 `--config=k=v` 连写，一律输出 `<key>=***`；键以 `mcp_servers.omt-exec.` 开头时保留原值，方便诊断。
 - 工具审批只放宽到 `omt-exec` 这一个 server，用上面的 `default_tools_approval_mode`，或该 server 下单个工具的 `approval_mode`。任何全局放宽（改 `approval_policy`、`--approve-for-me`、`danger-full-access`、`--dangerously-bypass-hook-trust`、放开网络）都必须由用户决定，并记录在「Spike 结论」后才可实现。
 
-测试：转义用例；argv 含注入参数；release 无文件操作；master 被拒绝；用户 `config.toml` 没有被写入；`-c` 脱敏覆盖内联表 `env={...}` 和 `http_headers={Authorization="Basic x"}`，断言 session_header、session_start、`binaryArgs` 三处，并确认 claude 的无值 `-c` 不会吞掉下一个 flag。
+测试：转义用例；argv 含注入参数；release 无文件操作；master/worker actor 与配置隔离、worker 无主控工具权限；用户 `config.toml` 没有被写入；`-c` 脱敏覆盖内联表 `env={...}` 和 `http_headers={Authorization="Basic x"}`，断言 session_header、session_start、`binaryArgs` 三处，并确认 claude 的无值 `-c` 不会吞掉下一个 flag。
 
 ## C5. 派发 e2e 和文档
 
@@ -417,7 +429,7 @@ pnpm typecheck && pnpm build:daemon && pnpm test
 | 编号 | 操作 | 通过标准 |
 |---|---|---|
 | M1 | 设置页查看 Codex | 显示就绪和版本，启用开关即时生效，`CODEX_HOME` 是隔离目录 |
-| M2 | 打开「打开终端」菜单 | Codex 置灰并写明原因，不能启动 |
+| M2 | 打开「打开终端」菜单 | 保留 U17–U19 已验收的 Codex 主控能力，不因 worker 接入回退；未支持模式仍明确标注 |
 | M3 | master 派发 codex 子 agent 做小任务 | 子 agent 嵌套显示，退出码 0，run 完成，`executorActor` 含 `/exec:` |
 | M4 | 打开 transcript | 工具有结果，没有一直停在「…」，只读，有 reasoning item 时可看，启动行缩略 |
 | M5 | 用不可用模型派发 | failed，写明真实错误，用量不为假值 |
@@ -435,7 +447,7 @@ pnpm typecheck && pnpm build:daemon && pnpm test
 ### 完成定义
 
 - A1 到 A6、M1 到 M13 全部通过，或不通过的项由用户明确接受。
-- 主计划 U14A 写明结论。U15 是否把 codex 作为第四个 harness，由用户决定。
+- 主计划 U14A 写明 worker 结论；Codex 主控已由用户决定优先列入 U16–U19，不再等待本单元决定是否纳入 U15。
 - 没有未记录的 open P0、P1、P2。
 
 ## 工作约束

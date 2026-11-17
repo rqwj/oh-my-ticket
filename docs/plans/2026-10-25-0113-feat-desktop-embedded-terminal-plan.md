@@ -8,12 +8,14 @@ artifact_readiness: implementation-ready
 product_contract_source: ce-brainstorm
 execution: code
 deepened: 2026-10-25
+updated: 2026-11-17
 ---
 
 # Desktop Embedded Terminal and Workspace Rail - Plan
 
 ## Goal Capsule
 
+- **当前优先级（2026-11-16）**：先交付 Codex CLI 主 harness，在 OMT 内派发、查看和停止已有 harness 的子 agent，并支持主控会话重连与恢复。追加 U16–U19，沿用既有 U-ID；U14A 的 Codex 子 agent 剩余工作及 U15 的其他主控排在其后。U16 按验证项设置准入条件：CM1–CM3、CM5 定案后进入 U17；U18 还需 CM4 定案；CM6 的验证及其要求的按键适配须在 U19 终端验收前完成。历史 headless spike 不替代这些交互证据。
 - **Objective**：桌面端内嵌终端，作为与主 agent 日常对话、派发 ticket 的入口；同时用左侧工作区图标栏替换右上角的工作区切换弹窗。
 - **Authority hierarchy**：
   1. Product Contract 的 R 决定产品行为；
@@ -21,15 +23,16 @@ deepened: 2026-10-25
   3. Implementation Units 不得推翻上面两者。
 
   omt self-hosting、通用 worktree 隔离、多目录工作区不在本期范围，只作为上下文出现。
-- **Execution profile**：Deep。共 15 个单元，分 A–D 四个阶段（见 Sequencing）。在从 `main` 新建的分支上、独立 worktree 里实现，不在 `feat/harness-benchmark` 上动代码。
+- **Execution profile**：Deep。保留 U1–U15 与 U14A，追加 U16–U19，仍分 A–D 四个阶段。当前接力基线是 `feat/desktop-terminal-phase-d` 的既有实现；B/C 分支与 PR 仍由用户另行处理，不因本次调整重开旧阶段或合并分支。
 - **Stop conditions**：遇到以下情况先停下来，向用户说明后再继续：
   - 某个 session-settled 决策被证明做不到，例如脱离进程的 PTY 重连无法恢复屏幕，或者 claude 的 `--settings` hook 无法上报会话 ID；
   - spec v2 会破坏正在运行的 exec；
   - KD-E9 检查失败；
   - 需要改动 Product Contract 的范围。
-- **Tail ownership**：按仓库约定，由执行方（`ce-work`）负责提交、PR 和 CI。
-- **Open blockers**：无。主 agent 派发所依赖的子项目 2（CLI / MCP 本地工具族 + policy）已于 2026-10-23 完成。
-- **前置条件（开工前）**：子项目 1、2 和 findings log §49–§63 的修复目前只在 `feat/harness-benchmark` 上（截至 2026-10-25 比 `main` 多 99 个提交），`main` 上还没有 `crates/omt-exec/src/{policy,grants,control}.rs`、`crates/omt-runtime/src/{local_tools,local_impl}.rs` 等本计划引用的文件。先把 `feat/harness-benchmark` 合入 `main`，再按 Execution profile 从 `main` 开分支；否则新分支缺少执行面和 MCP 派发能力。
+- **Tail ownership**：执行方记录实际验证结果；当前阶段未经用户要求不提交、不推送、不创建或合并 PR。
+- **Open blockers（2026-11-17）**：U16 已有 `codex-cli 0.169.0` [首轮实测](2026-11-17-codex-master-u16-validation.md)及 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)。CM4 已验证专属 app-server 协议可在首次提交前识别新建、`/new`、`/resume`，双会话与连续恢复通过；空会话退出后不可恢复，必须失败可见。[U17 实现与自动化验证](2026-11-17-u17-work-progress.md)已完成（实现提交 `1ecd262`），专属 server 的监督、鉴权、配置与生命周期已收口，并通过真 CLI/shim + 假 Codex 身份链测试。U18 仍需实现引用状态机与恢复；U19 必须复核最终已鉴权桥接组合的真实 CM1–CM5，旧直启与新协议证据不能混作整体验收。CM6 的真实 IME、桌面粘贴/拖入和 resize 尚未验证，U19 前必须补齐。U16 不标为全部通过，Codex 主控尚未完成最终支持验收。
+- **已有前置**：当前分支已有执行面、CLI/MCP 本地工具、主控身份与派发链路。2026-10-25 的“先合入 harness-benchmark 再开工”是历史分支要求，不再作为本轮前置；不据此推断远端已合并。
+- **Product Contract preservation**：本次按用户要求更新 R25，并增加 R35，将 Codex 主控提前；已有其他 harness、权限边界和生命周期要求保留。
 
 ---
 
@@ -37,7 +40,7 @@ deepened: 2026-10-25
 
 ### Summary
 
-桌面端最左侧新增工作区图标栏，用来切换和管理工作区；它取代右上角的切换弹窗。Agents 页可以打开内嵌终端：在工作区目录中启动 claude、pi、omp 或 opencode 的原生 TUI。终端会话就是主 agent，它派发的子 agent 嵌套显示在它下面；关闭桌面端后，会话继续运行。
+桌面端最左侧新增工作区图标栏，用来切换和管理工作区；它取代右上角的切换弹窗。Agents 页可以打开内嵌终端：在工作区目录中启动 claude、codex、pi、omp 或 opencode 的原生 TUI。终端会话就是主 agent，它派发的子 agent 嵌套显示在它下面；关闭桌面端后，会话继续运行。当前优先补齐 Codex 主控，使用户能通过它操作已有的其他 harness。
 
 ### Problem Frame
 
@@ -65,7 +68,7 @@ deepened: 2026-10-25
 - **拖入 ticket 时插入 ID 引用，不插入文件路径。** Governs R16。(session-settled: user-approved — chosen over 拖入 ticket 文件路径: ID 是 omt MCP 能直接解析的引用)
 - **派发仍由 policy 管。** 终端主 agent 的派发授权未开启时，打开终端给出提示。Governs R21, R27。(session-settled: user-approved — chosen over 终端会话绕过 policy: 保留 KD-E5 的派发闸门)
 - **只能接管未运行的子 agent，接管后 ticket 状态由用户裁决。** Governs R22, R23。(session-settled: user-approved — chosen over 运行中也可进入 / omt 自动改状态: 避免两个输入源同时驱动同一会话)
-- **四个 harness 的终端和只读 transcript 都要支持，允许分阶段交付，claude 先做。** Governs R20, R25。(session-settled: user-approved — chosen over 只支持 claude: 主 agent 的 harness 由用户选择)
+- **保留原四个 harness 的覆盖，增加 Codex，并优先交付 Codex 主控。** Claude 已有主控能力继续保留；Codex 子 agent 和其他主控按后续阶段完成。Governs R20, R25, R35。(session-settled: user-directed — chosen over 先完成 Codex 子 agent 再进入 U15 主控: 用户当前需要 Codex CLI 主控操作其他 harness)
 - **时长上限分三项，全部可配置。** 每个上限都由用户掌控，不对交互式会话写死豁免。Governs R24。(session-settled: user-directed — chosen over 交互式 exec 直接不受上限约束: 用户要求上限可配置)
 - **多目录工作区本期不做，只做三处低成本预留：工作区有独立显示名、终端 cwd 写成「主目录」、父子关联带 homeId。** 以后无论选哪种多目录模型，都不用推翻本期的布局和数据关联。Governs R7, R11, R18。(session-settled: user-approved — chosen over 先定多目录模型 / 完全不预留: 预留成本低，且不锁定模型)
 - **升级后如果连不回原会话，提示用户恢复该 harness 会话。** Governs R13。(session-settled: user-approved — chosen over 直接报错丢弃会话: 会话历史仍在 harness 侧)
@@ -130,16 +133,17 @@ flowchart LR
 
 **Harness 覆盖**
 
-- R25. claude、pi、omp、opencode 都能在内嵌终端中作为主 agent 运行，允许分阶段交付，claude 先做。
+- R25. claude、codex、pi、omp、opencode 都能在内嵌终端中作为主 agent 运行，允许分阶段交付。已有 claude 主控保留，当前优先交付 codex，pi、omp、opencode 主控随后推进。
 - R34. claude 能作为子 agent 被派发后，claude 加入 policy 的默认 harness 白名单。
+- R35. Codex 主控可经 OMT 工具发现已有 harness、派发 ticket/run、查看子 agent 状态与输出、停止自己的子 agent；遵守 R18、R21、R27、R29、R30。主控启动及恢复不以 Codex headless worker 或接管能力完成为前提；尚未验收的模式须在 UI 和服务端明确拒绝，不能因注册同一 harness 而隐式开放。
 
 ### Key Flows
 
 - F1. 和主 agent 讨论需求并派发
-  - **Trigger:** 用户在 Agents 页点「打开终端」，选择 claude。
+  - **Trigger:** 用户在 Agents 页点「打开终端」，选择已支持的主控 harness；本轮验收选择 codex。
   - **Actors:** A1, A2, A3
-  - **Steps:** 终端在工作区主目录中启动 claude；用户从 ticket 栏拖入 ticket 进行讨论；主 agent 经 omt MCP 派发 ticket；子 agent 出现在主 agent 下方；用户点开子 agent 查看只读 transcript。
-  - **Covered by:** R10, R11, R16, R17, R18, R19, R21, R27
+  - **Steps:** 终端在工作区主目录中启动所选 harness；用户从 ticket 栏拖入 ticket 进行讨论；主 agent 经 omt MCP 派发 ticket 给已支持的子 harness；子 agent 出现在主 agent 下方；主控可查询状态与输出，用户可点开子 agent 查看只读 transcript。
+  - **Covered by:** R10, R11, R16, R17, R18, R19, R21, R27, R35
 - F2. 关闭桌面端后回来
   - **Trigger:** 终端会话运行中，用户退出桌面端，之后重新打开。
   - **Actors:** A1, A2
@@ -246,7 +250,9 @@ flowchart LR
 - KTD18. **R23 的待裁决状态记在 exec 记录上。** 接管 exec 结束时写入 `pendingStatusDecision: true`，桌面端下次打开或刷新 agents 时弹出裁决对话框；裁决完成或对应节点已删除后清除。Governs R23。
 - KTD19. **「没有项目目录」统一用一个判定。** 复用现有的 workspace scope 判定（Q-13，`workspace_scope_denial`）：全局 home、`OMT_HOME` 指向非 `.omt` 结尾的路径都算没有项目目录。前端以后端返回的 `terminalCapable` 字段为准，不自己猜。Governs R12。
 - KTD20. **pi、omp、opencode 的会话引用。** pi 用 `--session-id` 预分配；omp 每个 exec 用独立的 `--session-dir`，以其中唯一的会话文件路径作为恢复句柄；opencode 在启动后对比 session 列表的前后差异来发现会话 ID。主 agent 的 MCP 注入改为按 exec 独立，不与子 agent 共用 `.pi`/`.omp` 项目里同一个条目。具体做法在 U15 的 spike 中定案。Governs R20, R25。
-- KTD21. **主 agent 启动时注入上下文。** TUI 主 agent 不会像子 agent 那样收到 `prompt.md`，所以需要单独告诉它所在的工作区。claude 用 `--append-system-prompt` 注入一段简短说明，包括：当前工作区路径和 homeId、ticket ID 的引用格式、用 omt MCP 的 `exec__start` 派发 ticket 的约定、派发授权关闭时会得到什么错误。其他 harness 在 U15 中找各自的等价方式。说明里不包含它自己的 agentId，因为父子关联由服务端写入（KTD8），不需要模型知道。Governs R17, R18。
+- KTD21. **主 agent 启动时注入上下文。** TUI 主 agent 不会像子 agent 那样收到 `prompt.md`，所以需要单独告诉它所在的工作区。claude 用 `--append-system-prompt` 注入一段简短说明，包括：当前工作区路径和 homeId、ticket ID 的引用格式、用 omt MCP 的 `exec__start` 派发 ticket 的约定、派发授权关闭时会得到什么错误。Codex 在 U16 验证等价通道、U17 实现；pi、omp、opencode 在 U15 中验证并实现。说明里不包含它自己的 agentId，因为父子关联由服务端写入（KTD8），不需要模型知道。Governs R17, R18。
+- KTD22. **Codex 能力按 mode/role 分开开放。** U17 先开放 Interactive/Master；Headless/Worker 和 Interactive/Takeover 仍关闭，直到各自验收完成。能力由共享 Rust 层判定并投影给 UI；启动前检查，恢复检查必须先于停止旧 exec。现有 `master_unsupported` 不能单独表达这个矩阵，不以默认白名单代替后端能力检查。Governs R25, R35。
+- KTD23. **Codex 交互契约先验证，复用主控身份与控制链。** U16 记录当前版本的 TUI 启动、上下文、MCP 环境传递与会话引用证据；U17/U19 再验证真实 shim 下的完整链路。身份仍用 KTD6–KTD8 的持久化记录、活进程身份和最近 shim 祖先校验，不因 provider 接入放宽。交互 argv/审批与 worker argv/审批分离，不用旧 headless 样本推断 TUI 支持。Governs R13, R17, R18, R26, R27, R35。
 
 ### High-Level Technical Design
 
@@ -348,14 +354,17 @@ flowchart LR
   end
   subgraph D["阶段 D 其余 harness + claude 子 agent"]
     U14
+    U16 --> U17 --> U18 --> U19
     U14A
     U15
   end
   U2 --> U8
   U10 --> U11
   U7 --> U14
-  U14 --> U14A
-  U14A --> U15
+  U13 --> U16
+  U14 --> U16
+  U19 -. "推进顺序，非技术依赖" .-> U14A
+  U14A -. "推进顺序，非技术依赖" .-> U15
   U13 --> U15
 ```
 
@@ -367,9 +376,9 @@ flowchart LR
 
 ### Sequencing
 
-按阶段 A → B → C → D 推进。阶段 A 可以单独合入并上线。阶段 B 内部的依赖链是 U3 → U4 → U5 → U6 → U8；U7 可以和 U4–U6 并行。阶段 C 依赖 U10 完成交互式 exec 的生命周期。阶段 D 中 U14 只依赖 U7，U14A（2026-11-01 追加）排在 U14 之后、U15 之前，U15 依赖阶段 C。U14A 对 U15 只是先后顺序：它的 spike 不通过时记录结论并继续 U15。
+阶段 A–C 和 U14 沿用既有实现与验收记录。2026-11-16 起剩余工作按 U16（Codex 主控验证）→ U17（主控启动与 MCP）→ U18（会话恢复）→ U19（跨 harness 派发验收）→ U14A 剩余工作 → U15 推进。U16–U19 复用 U14A C1 已实现的通用设施，不等待 C2–C5 完成；共享代码缺陷若实际进入主控路径，只提取必要修复，并保留其原 finding 编号及验证记录。U14A/U15 的先后顺序不是技术依赖，Codex worker 的问题不阻止其他主控后续验证。
 
-实现在独立 worktree 的新分支上做。当前工作区的 `feat/harness-benchmark` 上有另一个 agent 正在提交，不要在这个分支上动代码。
+当前在 `feat/desktop-terminal-phase-d` 接力，保留未提交的 §146 评审和 C2 补充；不能把此次优先级调整记录成 C2 已修复。若为实现另建隔离工作区，必须带上这些最新规格，不能退回只含 §145 的旧基线。
 
 ### System-Wide Impact
 
@@ -440,7 +449,11 @@ flowchart LR
 | U12 | 父子关联、嵌套与跨工作区派发 | `crates/omt-exec/src/{agents.rs,local.rs,grants.rs}`、`apps/desktop/src/AgentsPanel.tsx` | U11 |
 | U13 | 接管子 agent | `crates/omt-exec/src/{launch.rs,agents.rs,local.rs}`、`apps/desktop/src/{AgentsPanel.tsx,StatusDecisionDialog.tsx}` | U12 |
 | U14 | claude 子 agent 与只读 transcript | `crates/omt-harness/src/{harness.rs,adapters.rs}`、`crates/omt-exec/src/policy.rs` | U7 |
-| U14A | codex harness 接入与 spike | 见 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md` | U14 |
+| U16 | Codex 主控交互验证与契约定案 | 本文 U16 的验证矩阵 | U13、U14、已完成的 U14A C1 |
+| U17 | Codex 主控启动、能力闸门与 MCP | `crates/omt-harness/src/harness.rs`、`crates/omt-exec/src/{launch,mcp_injection,shim}.rs`、桌面入口 | U16 |
+| U18 | Codex 主控会话跟踪与恢复 | `crates/omt-exec/src/{agents,shim,launch}.rs`、会话引用回传入口 | U17 |
+| U19 | Codex 主控派发与生命周期验收 | `crates/omt-runtime/tests/{exec_master_dispatch,exec_pty}.rs`、桌面测试与文档 | U18 |
+| U14A | codex 子 agent 接入与 spike | 见 `docs/plans/2026-11-01-2311-feat-codex-harness-plan.md`；U19 后继续剩余工作 | U14 |
 | U15 | pi / omp / opencode 主 agent 终端 | `crates/omt-harness/src/harness.rs`、`crates/omt-exec/src/mcp_injection.rs`、`apps/desktop/src/terminalKeymap.ts` | U13 |
 
 ### 阶段 A：图标栏与工作区设置
@@ -926,9 +939,118 @@ flowchart LR
 
 **Verification**：crate 测试通过；手工让主 agent 派发一个 claude 子 agent 并查看它的 transcript。
 
-### U14A. codex harness 接入与 spike
+### U16. Codex 主控交互验证与契约定案
 
-**Goal**：确认 codex 能否作为 harness 接入 OMT，通过后支持 headless 子 agent 和只读 transcript。主 agent 终端不在本单元内，通过后作为第四个 harness 并入 U15。
+**Goal**：确认 Codex CLI 作为交互主控所需的外部契约，形成 U17/U18 的可执行设计。当前首先准备此清单；本节未记录实测通过前，不把后续实现视为已定案。
+
+**Requirements**：R13、R15、R17、R25、R26、R35；KTD21–KTD23。
+
+**Dependencies**：U13、U14、已完成的 U14A C1；不依赖 U14A C2–C5。
+
+**Files**：本计划本节的验证结果；`docs/plans/2026-10-31-1125-feat-desktop-terminal-phase-d-handoff.md`；结果进入既有 findings log，失败不得写为通过。
+
+**Approach**：先核对当时安装版本的官方契约，再由获授权的验收 session 在隔离环境做最小交互探针。2026-11-02 的 `codex-cli 0.166.0` headless C0 仅作历史参考；不复制凭据、不覆盖用户配置，也不把本节当成运行真实 harness 的授权。探针可以验证普通 MCP 发现、环境与进程结构，不要求未实现的 OMT Codex 主控已可派发；完整主控身份与派发在 U17/U19 验证。
+
+| 验证项 | 操作与通过信号 | 定案内容 |
+|---|---|---|
+| CM1 启动与审批 | 新建 TUI，完成一次对话及一次允许/拒绝工具操作；无 headless 自动退出 | 交互首跑/恢复参数，保留交互审批，不继承 worker 的无人值守覆盖项 |
+| CM2 上下文 | 注入工作区、homeId、ticket 引用及派发/查询/停止约定；不触发未经用户提交的任务；恢复后仍有上下文 | 经验证的上下文通道；不能把 Claude flag 或裸字符串拼接当成通用实现 |
+| CM3 MCP 与进程 | 隔离 stdio MCP 可发现；记录受控身份标记是否传入 MCP 子进程、父子进程关系、runtime socket 可达性 | MCP 注入方式、必要 env 传递、U17 最近 shim 祖先验证的预期；不绕过服务端身份校验 |
+| CM4 会话引用 | 首次对话、会话切换、同工作区双主控、同一会话连续两次恢复，能精确区分引用 | 可信获取与更新渠道、并发归属、恢复基线；不能猜“最近会话”或从屏幕文本解析 ID |
+| CM5 失败与配置 | 未登录、失效会话、MCP 启动失败、同名配置冲突均有可读错误；带空格路径有效 | 失败检测与清理边界、用户配置兼容限制；不把 PTY 已启动等同于工具可用 |
+| CM6 终端交互 | 中文输入、粘贴、Ctrl+C/Esc、Shift+Enter、resize、ticket 引用粘贴均符合 R15/R16 | 是否只需 `terminalKeymap.ts` 的 provider 分支，记录必须另行协调的 xterm 问题 |
+
+**Test expectation**：本单元不改产品行为，不新增产品单测；保存版本、输入、脱敏输出、观察到的环境键名/进程关系和失败证据，不保存环境值或凭据。
+
+**Verification**：每项有“实测行为 → 选定方式 → 证据位置”，未知或失败项明确阻断对应实现。能精确恢复会话、能向 MCP 传递必需身份信息是主控交付条件；不能满足时先报告方案缺口，不退回任意外部 MCP 权限或隐式新建会话。
+
+**实测结果（2026-11-17，未提交）**：完整证据与边界见 [Codex 主 harness U16 验证记录](2026-11-17-codex-master-u16-validation.md)，台账 §147。CM1–CM3、CM5 已形成 U17 可执行契约：原生 TUI 使用 `--no-daemon` / `--strict-config`，保留交互审批；MCP 使用 ConfigArgs、`required=true` 和显式 `env_vars`；同名 URL/stdio 冲突显式失败。首跑 `developer_instructions` 可用，恢复时修改该参数未刷新上下文，改用已验证的 `SessionStart.additionalContext`，保留 hook 信任交互。两个同工作区会话及连续两次精确恢复通过；但 hook 延迟至首次提交，空会话及 `/new` 后未提交的引用仍缺可信观测，CM4 保持部分通过并阻断 U18 定案。CM6 仅 PTY 字节层面部分通过，不能替代真实桌面验收。
+
+**CM4 后续（同日，未提交）**：台账 §148 与[后续调查](2026-11-17-codex-master-cm4-followup.md)验证原生 TUI 连接专属 app-server 可在提交前捕获会话引用；非空会话连续两次跨 server 重启恢复成功。空会话有当前 ID，但 server 退出后无已保存会话。候选方案需按请求/响应关联并排除 ephemeral thread，采用经验证的 loopback WebSocket 鉴权组合；Unix socket 不能仅靠设置 WS token 参数就视为已鉴权。该路线改变启动拓扑，不能不经集成设计直接替换上面的首轮直启参数。
+
+### U17. Codex 主控启动、能力闸门与 MCP
+
+**实现记录（2026-11-17，实现提交 `1ecd262`）**：能力矩阵、主控 supervisor、认证 WebSocket→stdio 桥、MCP/context 与真实 CLI/shim 的假 Codex 集成已实现。专属 server 的监督/鉴权/退出设计及评审修复证据见 [U17 工作进度](2026-11-17-u17-work-progress.md)和台账 §149；当前启动拓扑为每 exec 专属 server + 原生 TUI。此实现不代替 U18 会话引用/恢复和 U19 最终真实 Codex/GUI 验收，也不开放 Codex worker/takeover。
+
+**Goal**：从 OMT 打开 Codex 主控，获得合法主控身份和 OMT 工具，尚未验收的 Codex worker/接管仍不可用。
+
+**Requirements**：R10–R12、R17、R21、R25–R27、R35；KTD6–KTD8、KTD21–KTD23。
+
+**Dependencies**：U16 的 CM1–CM3、CM5 定案。
+
+**Files**：`crates/omt-harness/src/{harness,sanitize}.rs`、`crates/omt-exec/src/{launch,mcp_injection,shim}.rs`、`apps/desktop/src/store.ts`、`apps/desktop/src/{AgentsPanel,ExecutionDialog,HarnessManagerTab}.tsx`；必要时 `apps/desktop/src-tauri/src/terminal.rs`，以及承载上下文 hook 入口的 `crates/omt-runtime/src/cli_main.rs`（会话引用持久化仍归 U18）。测试：上述 Rust 文件内测试、`crates/omt-runtime/tests/{exec_pty,exec_master_dispatch,mcp_spec,local_tools_cli}.rs`、`apps/desktop/tests/{execution-dialog,harness-manager,exec-plane,takeover}.spec.tsx`。
+
+CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` 的 Codex 分支，覆盖 `apps/desktop/tests/{terminal-keymap,terminal-keymap-xterm}.spec.ts`；不扩展为 `TerminalPane.tsx` / `terminalCache.ts` 重写。该适配须在 U19 终端验收前完成。
+
+**启动拓扑补充门禁（CM4 后续调查）**：能力闸门可先推进；完整启动实现前，按[推荐集成方向](2026-11-17-codex-master-cm4-followup.md#推荐的集成方向与剩余门禁)收口执行面 supervisor、专属 app-server、通信鉴权及生命周期的文件/测试范围。`--no-daemon` 单进程直启只代表首轮已验证基线，不能承担完整的提交前会话观测。保持原生 TUI，不将 app-server 监督移入领域 daemon。
+
+**Approach**：
+1. 先实现 KTD22 的模式/角色能力检查，再注册 Codex 交互描述符和已验证的 argv/context 通道；按 U16 记录区分首跑参数注入与 hook 上下文补充，保留 hook 信任交互和失败可见性，不把恢复时的 `developer_instructions` 覆盖当作已验证通道。模型配置复用 Harness 设置，不以模型列表自动发现作为主控闭环前置。
+2. 利用 `ConfigArgs` 等已有注入抽象，为主控注入明确 runtime-dir 和 `master:<execId>` actor；确保 MCP 子进程收到正确的 `OMT_MASTER_EXEC`。按 U16 证据选择参数编码，不改用户配置文件。
+3. 沿用 `validate_master_identity`、`master_gate` 和 `terminalMasterDispatch`。仅供主控的注入不能给 worker/takeover 使用；普通外部 MCP 仍遵守原有权限。
+4. UI 读取后端能力：主控可选，未支持的 worker/接管显示原因。worker 派发的手动选择、绑定 agent、定向 agent、工作区保存的默认值和首个可用项回退都须检查后端 worker 能力，不能只过滤下拉列表或只检查 enabled；最终生效的 harness 不支持 worker 时禁用提交并显示原因。即使手改 policy 把 codex 加入白名单，后端也拒绝未支持模式。
+
+**Patterns to follow**：Claude 的按 exec 注入与角色处理、`compose_interactive_args`、`launch::start` 的前置校验；新增能力须保持已有四家行为。`shim.rs` 当前依赖非空上下文参数才注入，且会话基线依赖预分配参数；不能只新增 descriptor 就宣称通用兼容。
+
+**Test scenarios**：
+1. 真 CLI/shim + 假 Codex 记录 argv：新建主控为 Interactive/Master，不含 headless 和无人值守参数；context/runtime/MCP 配置经正确通道传入。
+2. MCP tools/list 暴露 harness 与 exec 工具；错配 actor、缺失标记、已死 shim、worker 冒用祖先 master 全部拒绝。最近 shim 检查不能降级。
+3. Codex worker/接管从桌面、CLI、MCP 均拒绝且没有新 run/agent 残留；交互恢复被拒时原运行 exec 未被停止。Claude 等已有模式不退化。
+4. 未安装/未启用、MCP 初始化失败、配置冲突、路径含空格/引号/反斜杠均有准确结果；env 值和凭据不进入记录与错误。
+5. 若 CM6 要求按键适配，Codex 的 Shift+Enter 写入实测序列且不提交输入，其他 harness 按键映射保持不变。
+6. Codex 已启用但仅支持主控时，分别覆盖手动选择、绑定/定向 agent、保存的默认值和首个可用项回退：不能成为可提交的 worker；不支持原因可见，没有可用 worker 时禁用提交。已有支持 worker 的 harness 仍可正常选择和派发。
+
+**Verification**：能力矩阵、argv 和真实服务端身份链测试通过；U16 CM3 的环境/进程假设在真实 Codex 下由 U19 复核。
+
+### U18. Codex 主控会话跟踪与恢复
+
+**Goal**：为每个 Codex 主控保存准确会话引用，重连和重复恢复后仍管理同一组子 agent。
+
+**Requirements**：R13、R14、R18、R28、R35；KTD23。
+
+**Dependencies**：U17、U16 CM4 定案。
+
+**当前门禁（2026-11-17）**：`SessionStart` 的提交前观测缺口已有专属 app-server 协议候选方案，见[后续实测](2026-11-17-codex-master-cm4-followup.md)。U18 定案前收口当前引用/可恢复状态的区别、按连接关联成功响应、ephemeral/预读过滤、未覆盖切换路径和断线重试；并与 U17 的 server 监督及鉴权契约一致。空会话退出后恢复失败必须可见，不得默认恢复最后一个 hook 引用或隐式新建。最终已鉴权组合的完整 CM1–CM5 仍需复核。
+
+**Files**：`crates/omt-exec/src/{agents,shim,launch}.rs`、`crates/omt-harness/src/harness.rs`；按 CM4 结果调整 `crates/omt-runtime/src/cli_main.rs` 的可信回传入口或新增 provider 会话发现模块。桌面错误/恢复状态使用 `apps/desktop/src/{store.ts,agentUi.tsx}`。测试：`crates/omt-runtime/tests/{exec_pty,exec_master_dispatch}.rs`、Rust 模块内测试、`apps/desktop/tests/takeover.spec.tsx`。
+
+**Approach**：复用 agent/exec 记录存会话引用；采用 CM4 的唯一归属证据，不能依赖 headless `thread.started` 事件作为 TUI 的既定来源。恢复先校验能力和引用，再按现有停止/finalize 顺序创建同 agent 的新 exec；保存恢复基线与后续会话切换。引用缺失、歧义或失效时给出明确错误，禁止自动恢复到另一个会话。
+
+**Patterns to follow**：`resume_terminal`、已有 session ref 更新机制；F-TERM-78/106/214 的恢复基线、role 保留和拒绝前不停止旧进程规则。
+
+**Test scenarios**：
+1. 首跑引用持久化，连续恢复两次仍为同一会话；agentId 不变、execId 更新、role 始终为 Master；会话切换后恢复最新的本会话引用。
+2. 同工作区两个 Codex 主控并发启动不串引用；错误/越权回传不得修改另一 exec。无会话消息、缺失/失效引用的恢复失败可见。
+3. 旧 shim 仍活时先确认终止和 finalize 再恢复，不出现双活；恢复失败记录可诊断，不伪报正常完成。
+4. 恢复后的主控可查询/停止自己原有的子 agent，不能停止另一主控的子 agent；Takeover 仍不能通过恢复提升为 Master。
+
+**Verification**：真 shim 的恢复与父子关联测试通过，真实 Codex 的双会话及连续恢复结果记入 U19。
+
+### U19. Codex 主控跨 harness 派发与生命周期验收
+
+**Goal**：证明 Codex 主控能完成派发、观察、停止和恢复后的继续管理，达到 R35。
+
+**Requirements**：R13、R15–R19、R21、R27–R30、R33、R35。
+
+**Dependencies**：U17、U18。
+
+**Files**：`crates/omt-runtime/tests/{exec_master_dispatch,exec_pty,mcp_spec,local_tools_cli}.rs`、`apps/desktop/tests/{agents,exec-policy,execution-dialog,takeover}.spec.tsx`；必要修复留在 `crates/omt-exec/src/{local,launch,policy}.rs`。更新 `README.md`、`docs/runtime/operations.md`、本计划和 findings log。
+
+**Approach**：先用真实 daemon/CLI/shim 与假 Codex/worker 覆盖完整调用链，再在授权隔离环境用真实 Codex 主控派发现有 harness。只复用现有工具与权限，不新增编排协议；自动化测试不依赖真实账号或在线模型。
+
+**Test scenarios**：
+1. harness/list、models、exec/start、list、status、tail、policy 可用；对现有 claude/pi/omp/opencode 分别用假 worker 验证派发与 parent 服务端归属；真实验收至少两个已安装 harness，其中一个是 Claude。
+2. 一个任务完成并能读回结果，另一个长任务可由该主控停止；运行失败、未认领和取消分别正确落状态，不能凭进程 exit 0 认定 run 成功。
+3. terminalMasterDispatch 关闭/开启即时生效；目标白名单、并发/时长、图标栏跨工作区边界不放宽；普通 MCP 关闭时合法 master 仍按独立开关判断。对非自身子 agent 的停止请求被拒绝。
+4. 关闭/重开桌面端后主控与子执行继续并可 attach；主控停止时分别验证保留/停止子 agent；daemon 重启后可重连，响应阶段失败的写请求不自动重放。
+5. 真实 Codex MCP 进程通过最近 shim 祖先验证；重连、两次恢复、中文输入和快捷键符合 CM1–CM6；MCP 审批拒绝有可见反馈，不静默开启全局免审批。
+6. 未支持的 Codex worker 与接管继续拒绝，已有 Claude 主控与其他 workers 的行为保持；不把 U14A §146 的缺陷因“主控已可用”标为修复。
+
+**Verification**：自动化门禁全过，真实版本与主控/子执行验收证据记录完整。U19 完成后才将 Codex 主控标为可用；不代表 Codex 子 agent 或接管已完成。
+
+### U14A. codex 子 agent 接入与 spike
+
+**Goal**：支持 Codex headless 子 agent 和只读 transcript。主 agent 已拆至优先的 U16–U19；本单元不再决定主控是否开工，Codex 子 agent 的接管仍在其 worker 验收后单独验证。
 
 **来源**：2026-11-01 用户追加范围，要求排在 U15 之前。codex 此前不在 `REGISTRY` 和本计划内。
 
@@ -979,7 +1101,7 @@ flowchart LR
 2. spike 结论追加到 `docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md` 的 Sources 一节。
 3. 根据结论定案每个 harness 的做法，再写实现。
 4. 某个 harness 验证不通过时，「打开终端」的 harness 选择中将它置灰并注明原因，不阻塞其他 harness。
-5. U14A 通过时，codex 作为第四个 harness 加入本单元的 spike；U14A 不通过时，本单元不涉及 codex。
+5. Codex 主控已提前拆至 U16–U19，不再等待或加入本单元。Codex 子 agent 的接管在 U14A worker 验收后补充角色与恢复验证，不能由“主控可用”直接推定可用。
 
 **Execution note**：spike 优先，每个 harness 的 spike 结论确定后再写对应的实现和测试。
 
@@ -999,18 +1121,18 @@ flowchart LR
 | 范围 | 命令或检查 | 适用单元 |
 |---|---|---|
 | Rust 格式与静态检查 | `cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings` | 所有 Rust 单元 |
-| Rust 测试 | `cargo test --workspace`（包括 `crates/omt-runtime/tests/exec_pty.rs`、`exec_master_dispatch.rs`） | U3–U7, U10–U15 |
+| Rust 测试 | `cargo test --workspace`（包括 `crates/omt-runtime/tests/exec_pty.rs`、`exec_master_dispatch.rs`） | U3–U7, U10–U15, U17–U19 |
 | KD-E9 | 现有检查：daemon 二进制不链接 omt-exec | U5, U6, U11 |
 | 根目录 TS | `pnpm typecheck`；先 `pnpm build:daemon` 再 `pnpm test` | U4, U11（daemon 与协议相关时） |
-| 桌面端 | 在 `apps/desktop` 下运行 `pnpm test` 和 `pnpm build` | U1, U2, U8–U13 |
-| 手工验收 | 真机清单：中文输入法、复制粘贴、Ctrl+C 和 Esc、斜杠命令、权限确认、Shift+Enter、resize 时不闪烁、拖入 ticket 后不自动提交、关掉桌面端后会话继续并能连回、升级后恢复、时长上限预警、接管与状态裁决。每一项都记录 harness 版本 | U8–U10, U13, U15 |
+| 桌面端 | 在 `apps/desktop` 下运行 `pnpm test` 和 `pnpm build` | U1, U2, U8–U13, U17–U19 |
+| 手工验收 | 真机清单：中文输入法、复制粘贴、Ctrl+C 和 Esc、斜杠命令、权限确认、Shift+Enter、resize 时不闪烁、拖入 ticket 后不自动提交、关掉桌面端后会话继续并能连回、升级后恢复、时长上限预警、接管与状态裁决；Codex 主控按 CM1–CM6 与 U19，接管不在其首批范围。每一项都记录 harness 版本 | U8–U10, U13, U15, U16–U19 |
 
-CI 只跑 macOS，已经覆盖上表中的自动化命令。手工验收清单的结果，写进本计划 Sources 一节所在的段落。
+CI 只跑 macOS；当前 workflow 未包含桌面前端 build/test，执行方仍须实际运行，不能用 Rust workspace CI 代替。U17–U19 同样执行上表 Rust/TS 门禁，Rust 测试清除继承的 OMT_RUNTIME_DIR/OMT_HOME，并按 CI 暂存两个 sidecar。手工验收结果记入 findings log 并在本计划引用；U16 已有 2026-11-17 隔离实测及 §147，CM4/CM6 尚未全部通过。
 
 ## Definition of Done
 
 **全局**：
-- R1–R34 都有对应的实现和测试，或者手工验收记录；AE1–AE7 都有测试覆盖。
+- R1–R35 都有对应的实现和测试，或者手工验收记录；AE1–AE7 都有测试覆盖。
 - Verification Contract 中的全部自动化命令通过。
 - 执行面设计文档和 README 已按 Documentation Notes 更新。
 - 没有遗留的实验代码或被放弃的实现；`WorkspaceSwitcher.tsx` 已删除；临时 spike 代码不进仓库。
@@ -1021,6 +1143,7 @@ CI 只跑 macOS，已经覆盖上表中的自动化命令。手工验收清单�
 - 阶段 A：图标栏、右键菜单、工作区设置可以单独上线；原顶栏和切换弹窗已移除。
 - 阶段 B：claude 主 agent 能在终端里打开、交互、关闭桌面端后继续运行、连回和恢复；手工验收清单中与 claude 相关的项全部通过。
 - 阶段 C：claude 主 agent 能派发 pi 子 agent，子 agent 嵌套显示；能接管子 agent 并完成状态裁决；子 agent 无法再派发。
-- 阶段 D：claude 子 agent 的 transcript 可读；codex 的 spike 结论已记录，通过时可作为子 agent 派发；pi、omp、opencode 以及通过 U14A 的 codex 中，通过 spike 验证的 harness 能作为主 agent 使用，未通过的在界面上置灰并注明原因。
+- 阶段 D 当前优先验收：U16–U19 完成，Codex 可作为主控派发、观察和停止已有 harness 子 agent，重连与恢复保持会话和父子身份；未验收的 Codex worker/接管不开放。
+- 阶段 D 后续验收：claude 子 agent 的 transcript 可读；U14A 完成后 Codex 可作为子 agent 派发；U15 验证通过的 pi、omp、opencode 可作为主控，未通过的置灰并注明原因。Codex 接管须另有 worker 完成后的验收证据。
 
 **每个单元**：Test scenarios 全部有对应测试，Verification 中列出的命令通过。

@@ -264,6 +264,14 @@ branch: feat/desktop-agents-dispatch
 | F-TERM-214 | P3 | gated_auto | U14A C1 | `crates/omt-exec/src/launch.rs:333`（`resume_terminal`）、`launch.rs:97` | §142：`resume_terminal` 先停存活的 shim 并等 finalize，之后才进 `start()` 的闸门。对不支持交互的 harness，存活的 exec 会被停掉，恢复随后被拒。目前界面走不到：「恢复会话」只在 `TerminalPane` 的已结束状态出现，codex 也没有交互 exec；但 `terminal_resume` 不校验 exec 的模式，这是后端硬闸的顺序缺口 | fixed | `bc13182`：闸门抽成 ensure_interactive_supported（start 与 resume_terminal 共用同一判定与文案，不写两份）；resume_terminal 在停存活 shim **之前**判定——恢复被拒时存活 exec 不再被连带停掉。C1 的 REGISTRY 没有不支持条目，该分支暂无对应用例（如实记录）；C3 e2e 要求已写进 codex 计划：断言交互恢复被拒时存活 headless exec 未被停 + 去闸门变异 |
 | F-TERM-215 | P3 | gated_auto | U14A C1 | `crates/omt-harness/src/adapters.rs:580` | §142：注释仍写 `is_claude_noise`，该函数已改名 | fixed | `bc13182`：adapters.rs parse_claude 注释里的 is_claude_noise 改名 is_known_noise |
 | F-TERM-216 | P3 | testing-gap | U14A C1 | `apps/desktop/tests/takeover.spec.tsx`（`U14A C1 / F-TERM-213…`） | §144：新用例没有等 `harness_list` 落地就点「继续执行」。mock 立即返回时变异 10 次全被抓；让 `harness_list` 晚 30 毫秒返回，同一变异 5 次全部存活。真实 IPC 不会同步返回，这条保护依赖 mock 的时序 | fixed | `7f788d0`：F-TERM-213 用例先等 harness_list 落地（「进入会话」置灰是数据已到的可观察信号）再断言和点击「继续执行」。验收变异（§144 R2 原样：M6 判定 + harness_list 晚 30ms 返回，延迟仅用于变异）：修复后 5/5 失败（列表落地后按钮被变异条件移除，回调未调用） |
+| F-TERM-217 | P1 | correctness | U14A C2 | `crates/omt-harness/src/adapters.rs:778`、`adapters.rs:784` | §146：`assistant_text` 和 `assistant_thinking` 走了 `codex_clean`，回答被截到 400 字符，并被 `sanitize_line` 改写。探针：1500 字符的回答落进 jsonl 只剩 400 字符，claude 同长度不截断；「下一步的关键 key: 先改 adapters，再补三条用例…」变成「下一步的关键 key: ***」。计划的脱敏范围只有 `tool_call.input`、`tool_result.summary`、`raw.text`。样本里最长回答 268 字符，所以真实样本和用例都没暴露 | open | |
+| F-TERM-218 | P2 | correctness | U14A C2 | `crates/omt-exec/src/executor.rs:882`（`codex_exit_detail`） | §146：详情取 raw.log 最后 10 行，stdout 和 stderr 混在一起，计划要求的是 stderr 尾部。探针：流中途崩溃，前面有一条 3000 字符的命令输出，详情 2000 字节全是 stdout JSON，真实错误被截掉；只有 stdout 事件时，事件 JSON 原样写进 `failureDetail`，并从 0600 的 raw.log 复制进 agent.json。现有用例的种子带 `[stdout]` 行，却没断言它不在详情里 | open | |
+| F-TERM-219 | P2 | security | U14A C2 | `crates/omt-harness/src/adapters.rs:31`、`adapters.rs:34` | §146：非 JSON 行和坏 JSON 在进入 `parse_codex` 前就落 raw，没有脱敏和截断。codex 的全部 stderr 都走这条路。探针：stderr 的 `OPENAI_API_KEY=sk-canary-…` 明文进 jsonl，`exec__tail` 读的就是 jsonl；1000 字符的行不截断。计划要求 `raw.text` 先脱敏再截断 | open | |
+| F-TERM-220 | P3 | correctness | U14A C2 | `crates/omt-exec/src/executor.rs:847` | §146：`last_error_text` 收下所有 `kind == error` 的事件，计划和字段注释都写「顶层 error」。`item.completed` 的 error 是非致命警告（`s3.jsonl:2`）。探针：警告之后 stderr 崩溃、exit 1，失败详情是「Model metadata … not found」，真实错误丢失 | open | |
+| F-TERM-221 | P3 | correctness | U14A C2 | `crates/omt-harness/src/adapters.rs:337` | §146：`parse_line_auto` 的顶层 error 分支原样输出 message，与实时路径不同。探针：实时 `OPENAI_API_KEY= ***`，回放是明文；空 message 实时落 raw，回放输出 error。jsonl 存在时回放不走这里，所以只影响 jsonl 缺失的回落路径 | open | |
+| F-TERM-222 | P3 | documentation | U14A C2 | `crates/omt-harness/src/adapters.rs:669`、`adapters.rs:1093` | §146：注释写 `leaseToken` 在这层被挡，实际没有：`sanitize_text` 依赖键名，而这里只拿到值。探针：`leaseToken` 明文留在 `tool_call.input`，与计划 C0 记录的「与 claude 相同」一致。用例注释说 fixture 里的 leaseToken 已换成占位，fixture 其实没有这个字段 | open | |
+| F-TERM-223 | P3 | testing-gap | U14A C2 | `crates/omt-exec/src/executor.rs:981`、`executor.rs:6255`、`crates/omt-harness/src/adapters.rs` 的 codex 用例 | §146：变异「classify 去掉 `code != 0`」和「raw.log 0600 扩到所有 harness」都存活，后者违反 A4 却无用例发现。计划 C2 列的用例缺四项：`turn.failed` 后 exit 1 走真实 reader 和 classify、`error` 后 `turn.completed` 走真实路径判成功、`exec__tail` 无明文、假 `auth.json` 和未知事件无明文。用例里还留着 `CX_DEBUG` 调试打印 | open | |
+| F-TERM-224 | P3 | product-gap | U14A C2 | `crates/omt-harness/src/adapters.rs`（usage 事件）、`apps/desktop/src/TranscriptView.tsx:346` | §146：`usage_tokens` 已记差值，但 jsonl 的 usage 事件仍是线程累计值，续跑 exec 的 transcript 显示累计数，与归档用量不同。计划只要求「记录」差值，这里是显示差异 | deferred | 放到 C5 手工验收时一起看，不阻塞 C2。adapter 是无状态的，要改得让 reader 拿到基线 |
 | F-SELF-3 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入释放） | 注入释放删除了 `.pi/mcp.json` 但留下空的 `.pi/` 目录（该目录由注入创建）；git 不显示空目录，但会残留在用户项目里 | open | — |
 | F-SELF-1 | P2 | gated_auto | 执行面/run | `dispatch.rs:1537-1539` `LEASE_TTL_MS`、`runs.rs:174` | 认领租约固定 15 分钟且**从未接上续期**（注释称随 U5b janitor 落地，未实现）；CLI/MCP 默认时长上限 30 分钟、桌面端 120 分钟——任何超过 15 分钟的派发都必然 `run__report` 被拒（`lease-stale: the claiming lease has expired`），工作已完成但 run 状态无法记录，exec 退出后 item 回到 pending、可能被重复派发。自托管试点 U1 首次真实单元即触发（29.6 分钟） | fixed(9cfa834，PR #11) | — |
 | F-SELF-2 | P3 | advisory | 执行面/注入 | `mcp_injection.rs`（pi 项目注入） | omt 为 pi 写入工作区的 `.pi/mcp.json` 在 exec 期间是未跟踪、未忽略的文件；被派发的 agent 若用 `git add -A` 提交会把指向本次启动器的临时注入带进仓库。本次 agent 未提交、退出后注入已清理 | open | — |
@@ -4563,3 +4571,92 @@ exit 0
 1. 全链路派发 e2e 留 C5：exec_shim 曾先写 6 条 codex e2e，全部因 shim 的 `resolve_launch` 拒绝未注册的 codex（descriptor 在 C3 才进 REGISTRY）而失败——改为 executor 直驱单测（spawn_reader 喂 Cursor、finish_terminal 直调）后通过。
 2. 重试语义（error 后 turn.completed 清除失败结论）的真实事件顺序未实测——用例为手写样本，计划 Deferred 已列。
 3. 脱敏依赖键名形态（key/token/secret…、`sk-` 词首），裸 JWT 这类无键令牌挡不住——adapters 注释已注明不是完全防护（计划 C2 原文要求）。
+
+### §146. `60f81c9` · U14A C2 review
+
+评审方式：单上下文内联，在固定提交的临时 worktree 里实测，探针只留在临时目录。结论：**C2 不收口**。F-TERM-216 修复成立；事件映射本身正确；新增 P1 一项、P2 两项、P3 四项，另有一项 P3 延后。修完 217 到 223 后复核。
+
+**实测结果（全部串行）**
+
+| 检查 | 结果 |
+|---|---|
+| `env -u OMT_RUNTIME_DIR -u OMT_HOME cargo test --workspace` | 708 通过，0 失败，5 ignored。omt-exec lib 282、omt-harness lib 90、exec_pty 20、exec_shim 11，与 §145 一致 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` | 退出码 0 |
+| 根目录 `pnpm typecheck`、`pnpm test` | 通过，447 全过 |
+| 桌面 `pnpm test`、`pnpm build` | 446 全过，build 通过 |
+| A2：18 个样本文件 119 行重放 | 我单独写探针复现：`parse_line` 与 `parse_line_auto` 0 处不一致，噪声 32 行且都被判为已知噪声，raw 0 行。事件计数 assistant_text 27、tool_call 21、tool_result 21、usage 15、error 3 |
+| A6 行号 | 表中 17 处样本引用逐条打开核对，事件类型、状态、退出码都对得上 |
+
+A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
+
+**变异**
+
+| 项 | 改动 | 结果 |
+|---|---|---|
+| R1 | §142 M6 重复 5 次 | 5 次都被抓住 |
+| R2 | M6，并让 `harness_list` 晚 30 毫秒返回 | 5 次都被抓住，F-TERM-216 修复成立 |
+| MX1 | classify 的 codex 分支去掉 `code != 0` | **存活**，见 F-TERM-223 |
+| MX2 | raw.log 0600 扩到所有 harness | **存活**，见 F-TERM-223 |
+| MX3 | `is_known_noise_auto` 去掉 codex | 被 `codex_noise_wired_into_known_noise` 抓住 |
+| MX5 | `codex_usage_baseline` 去掉 `take_while` | 存活。当前 exec 在收口时还没有累计值，这个条件目前不起作用，删掉或保留都行 |
+| MX7 | 基线去掉同会话过滤 | 被 `codex_usage_baseline_picks_last_same_session_exec` 抓住 |
+
+**探针**
+
+| 项 | 输入 | 结果 |
+|---|---|---|
+| P1 | 1000 字符的回答和思考，再加 claude 对照 | codex 都是 400，claude 是 1000。F-TERM-217 |
+| E7 | 1500 字符回答走 `spawn_reader` | jsonl 里 400 字符。F-TERM-217 |
+| P2 | 回答含「key: 」 | 该行其余内容变成 `***`。F-TERM-217 |
+| E1 | 3000 字符的 stdout 事件后 stderr 崩溃，exit 1 | 详情 2000 字节全是 `[stdout]` JSON，没有真实错误。F-TERM-218 |
+| E1b | 只有 stdout 事件，stderr 只有 stdin 提示，exit 1 | 事件 JSON 写进 `failureDetail`。F-TERM-218 |
+| E3、P4 | stderr 和坏 JSON 带假 key，以及 1000 字符的长行 | jsonl 有明文，长行不截断。F-TERM-219 |
+| E2 | `s3.jsonl:2` 形态的警告后 stderr 崩溃，exit 1 | 详情是那条警告。F-TERM-220 |
+| P5 | 带假 key 的顶层 error 和未知事件，以及空 message 的 error | 回放是明文，空 message 时实时和回放结果不同。F-TERM-221 |
+| P3 | `arguments` 带 `leaseToken` | 明文保留。F-TERM-222 |
+| P6 | 假 `auth.json` 的多行和单行形态，以及裸 JWT | 带键名的令牌都被挡住，裸 JWT 不挡，与计划注明的限制一致 |
+| E4 | `error` 后 `turn.completed`，exit 0 | Exited(0)，符合 D9 |
+| E5 | `turn.failed` 后 exit 1 和 exit 0 | 都是 Failed，详情是真实错误 |
+
+**确认没问题的部分**：`codex_event_noise` 与 `parse_codex` 一致；usage 差值和同会话基线正确，`s4b-first` 与 `s4b` 确是同一 thread；raw.log 只在 `spawn_reader` 创建，0600 生效；E4、E5 的退出语义正确。
+
+**file_change 无配对 started 的偏离**：§145 没有按计划补 `tool_call`，这个取舍我接受。`parse_line` 无状态，做不到；`TranscriptView.tsx:342` 确实把配不上的结果显示成独立一行，不会丢。但实测只有一对样本，C5 手工验收时再看一次。
+
+**另记两点，不单独编号**：codex 首跑时 stderr 的 `Reading additional input from stdin...` 会进 transcript，修 F-TERM-219 时顺手按已知噪声处理。实时路径把 stderr 回落行标成 `stream: stdout`（E3），回放才改回 stderr，这是四家共有的旧行为，A4 要求不变，这里不动。
+
+**F-TERM-222 的处理**：只改注释。`leaseToken` 明文与 claude 相同，C0 已记录；要改就应该各家一起改，不放在 C2。
+
+## §147 — 2026-11-17 U16 Codex 主控隔离交互验证（未提交）
+
+用户明确授权执行 U16，并在本次专用 `CODEX_HOME` 完成登录。基线 `feat/desktop-terminal-phase-d` / `60f81c9`，实测 `codex-cli 0.169.0`。完整方法、输入、脱敏观察、临时证据位置及限制见 [U16 验证记录](2026-11-17-codex-master-u16-validation.md)。本轮仅更新文档，不表示 OMT Codex 主控已实现或验收。
+
+- **CM1–CM3、CM5 的外部契约已定案，可进入 U17**：原生 TUI 真实对话成功；MCP Allow 执行一次、Esc 拒绝后服务端调用计数不增加；`--no-daemon` 下 MCP/hook 父进程对应各自 CLI；OMT 环境键必须显式加入 `env_vars`；临时 runtime socket 可达。失效会话、required MCP 缺失、同名 URL/stdio 冲突均可读失败；含空格 cwd 有效。
+- **上下文有重要限制**：首跑 `developer_instructions` 有效；恢复时更改该参数未刷新开发者上下文。补测 `SessionStart.additionalContext` 成功传入完整派发/查询/停止约定，同时保留原会话口令。实现需采用该恢复通道并保留 hook 信任交互。
+- **CM4 部分通过，仍阻断 U18 定案**：同 cwd 双主控引用独立，A 连续两次精确恢复仍为同一 hook ID 且保留口令；B `/new` 后提交得到新 ID。但 hook 延迟到首次提交，空会话或 `/new` 后未提交就退出时无新引用回传。不得猜最新会话、解析终端 ID 或默认旧引用代表新会话；先补可信观测方案或取得明确的恢复语义决策。
+- **CM6 部分通过**：中文字节、bracketed paste、Shift+Enter、Ctrl+C 清稿、Esc 工具拒绝可用；工单文本粘贴未自动提交。真实 IME、桌面剪贴板/拖入、resize/重绘及 xterm 集成未验证，U19 前补齐。
+- **没有声称验证的链路**：真实 OMT shim 的主控身份与最近祖先、跨 harness 派发/查询/停止、后台存活/重连、恢复后父子权限、Codex worker / takeover。它们仍按 U17–U19 / U14A 原门禁推进；§146 的既有 finding 状态不变。
+
+真实会话均正常退出；早期自动 PTY 驱动有两个超时探针，记录为未正常完成，不算生命周期通过。最终检查本轮记录的进程已无残留。凭据、原始 Codex 运行时文件未加入仓库；仅保留隔离临时目录和本文脱敏摘要。本轮无产品行为变更，未重跑产品测试/构建；文档差异与证据一致性单独检查。
+
+## §148 — 2026-11-17 CM4 提交前引用的协议调查（未提交）
+
+用户要求继续调查 CM4。沿用专用 Codex home 与 `codex-cli 0.169.0`，未修改产品代码；方法、精确 ID、证据索引及限制见 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)。§147 的第一轮观察仍成立，本节补充新的候选路线。
+
+- **引用渠道已找到并实测**：原生 TUI 连接专属 app-server；按请求 ID 关联 `thread/start` / `thread/resume` 响应，可在首次提交前获取新建、`/new`、`/resume` 的引用。无需授信 SessionStart hook，也不读取终端 ID、猜最近文件。同 cwd/同 home 双 server 的真实会话 ID 独立；同一非空会话经过两次 server/TUI 重启后精确恢复，均回忆原口令和 homeId。
+- **不能保存任意 thread/started 的最后一个 ID**：实测 TUI 还会发起 `ephemeral=true` 的临时辅助 thread 请求，并预读其他会话；应排除 ephemeral 与预读，失败响应不覆盖当前引用。其他切换路径、fork、乱序和重连尚需集成覆盖。
+- **空会话持久化限制已确认**：空会话即便有协议 ID，server 退出后仍显示 `No saved session found`，TUI 退出 1。应区分当前引用与可恢复状态，并明确失败；禁止悄悄恢复旧会话或发送假消息强迫保存。
+- **MCP 与审批在候选协议路径可用**：MCP 父进程是对应专属 app-server，OMT 环境键显式传入；真实 Allow 调用成功，Esc 取消无服务端调用。未验证真实 shim/actor 授权，不以进程结构代替身份测试。
+- **通信边界影响方案选择**：未鉴权 Unix socket 允许同 OS 用户的独立客户端初始化并只读列出 loaded threads；本版本 Unix listener 加 WS token 参数后，无/错 token 握手仍为 101，TUI 的 token-env 参数也拒绝 unix remote。改用 app-server 本身监听 loopback WebSocket 后，有效 token 能启动非 ephemeral thread，前后端入口对无/错 token 均为 401。未输出或保留 token 值；临时 token 已清理。
+- **判定**：CM4 从“缺少观测渠道”推进为“协议候选方案已验证，集成契约待收口”。建议每 exec 专属 app-server + 原生 TUI，由执行面监督；U17/U18 先补监督、鉴权、引用状态机和退出语义。最终已鉴权组合的完整 CM1–CM5 尚未重跑，不把直启、Unix 和 WS 的各自通过项混为整体验收。CM6、U19、Codex worker/takeover 和 §146 finding 状态不变。
+
+## §149 — 2026-11-17 U17 Codex 主控启动与 MCP（实现提交 `1ecd262`，自动化验证通过）
+
+- **范围**：共享能力矩阵注册 Codex Interactive/Master；UI 与 CLI/MCP/启动/恢复入口拒绝尚未支持的 worker、takeover、resume。执行面增加每 exec 专属 supervisor，沿用 detached shim/PTY 与既有主控身份、派发策略和控制链。
+- **启动契约**：`exec-shim → omt codex-master → 专属 app-server + 原生 TUI`。监督进程持有认证 loopback WebSocket，桥接到 server 私有 stdio；每 exec 随机 token 仅给 TUI 环境，MCP/context 不写用户全局配置，领域 daemon 不链接执行面。不写虚假会话引用。
+- **最终验证**：Rust workspace 732 passed / 0 failed / 5 ignored（63 个测试结果），含假 Codex + 真 CLI/shim/MCP 集成 11/11、既有 master dispatch 18/18、PTY 20/20；根 TS 447/447，桌面 460/460。根 typecheck/build、桌面 build、workspace all-targets clippy/fmt、diff 与 daemon 链接边界通过。原有 sidecar/target 已恢复，没有运行真实 harness 或 GUI。
+- **正式评审修复**：`ce-code-review` run `20261117-135503-d1183005`，status complete；十项 persona 与一批独立 validator 确认 8 项（2 P1、6 P2），5 个串行文件批次全部修复，无未处理 actionable finding：#1 worker 拒绝前 declare home；#2 MCP Codex 配置凭据泄露；#3 无可用 worker 时已有 run 操作不可达及异步旧结果；#4 未认证建链成功误判；#5 写背压无期限；#6 配置快照混用；#7 清理期晚 stop 覆盖退出；#8 故障测试缺少实际触发证据。
+- **额外生命周期修复**：复验捕获 supervisor 清理期间 shim 死亡会遗留活孙进程，已用明确 EOF 清理阶段稳定复现，并由授权后的父身份 guard 在全部子进程清理后复查收口。PTY 冻结退出分类时保留其他 provider 已接受 stop 的 KILL 升级，三项真实 PTY 回归通过。五种故障模式均断言触发/阶段/PID/诊断；故意提前退出的负面对照会被测试拒绝。
+- **证据与进度**：设计、逐批 red/green、原 review receipt、apply-result 与最终检查见 [U17 工作进度](2026-11-17-u17-work-progress.md)。最终日志 `/tmp/omt-u17-final-{build,clippy,workspace-tests}.log`。实现与自动化验证在此收口；代码与测试已提交为 `1ecd262`，本节及前期计划/验证记录随文档提交归档。
+- **剩余门禁**：U18 会话跟踪/恢复尚未开放；U19 须对最终桥接组合重跑真实 CM1–CM5、跨 harness 派发及 CM6 GUI。Codex worker/takeover 和 §146 的既有 C2 finding 不因此关闭。不提交、不推送、不操作用户默认运行目录。
+
+本轮已记录的 wrapper、TUI、app-server、MCP PID 无残留；临时监听端点和 token 文件已移除。正常探针 TUI 退出 0；空会话恢复与不支持的 unix token 参数按预期退出 1。早期 wrapper 对空会话失败未传播退出码，已修正临时探针，判定以记录的子 TUI exit=1 为准。无产品改动，不新增产品测试；检查结构化证据一致性和文档差异。
