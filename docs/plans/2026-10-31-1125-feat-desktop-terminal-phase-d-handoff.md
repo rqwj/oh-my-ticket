@@ -10,7 +10,7 @@
 |---|---|---|
 | 1 | 验收遗留的 11 项 | 停下，等 review |
 | 2 | U14 | 停下，等 review |
-| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 能力闸门可继续，启动/恢复需先收口专属 app-server 集成设计；后续每单元 review |
+| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 已提交，U18 实现已提交为 `a636f7b`，自动化评审完成；接下来 U19，后续每单元 review |
 | 3（顺延） | U14A：Codex 子 agent，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 保留 C2 未收口问题；U19 后继续剩余单元 |
 | 4 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
 
@@ -97,11 +97,13 @@ cd apps/desktop && pnpm test && pnpm build
 3. **U18：会话跟踪与恢复。** 精确保存会话引用，连续两次恢复保持同一 agent 和子 agent 关联；缺失/歧义时明确失败，不能猜最近会话。
 4. **U19：派发与生命周期验收。** 真 daemon/CLI/shim + 假 harness 自动化，随后授权环境下用真实 Codex 主控派发至少两个已有 harness（含 Claude），覆盖完成、失败、停止、桌面重连和主控恢复。
 
-**U17 已完成（2026-11-17，实现提交 `1ecd262`）**：能力闸门、执行面 supervisor、认证 WS→stdio 桥、MCP/context 与假 Codex 的真 CLI/shim 集成已落地。正式评审 8 项全部修复，并修复复验发现的清理期间 shim 死亡竞态。最终 Rust workspace 732 passed / 0 failed / 5 ignored，根 TS 447/447，桌面 460/460；build/typecheck/clippy/fmt 与 daemon 链接隔离检查通过。设计、逐批证据和边界见 [U17 工作进度](2026-11-17-u17-work-progress.md)及台账 §149。接下来推进 U18；U19 真机验收尚未进行。
+**U17 已完成（2026-11-17，实现提交 `1ecd262`）**：能力闸门、执行面 supervisor、认证 WS→stdio 桥、MCP/context 与假 Codex 的真 CLI/shim 集成已落地。正式评审 8 项全部修复，并修复复验发现的清理期间 shim 死亡竞态。最终 Rust workspace 732 passed / 0 failed / 5 ignored，根 TS 447/447，桌面 460/460；build/typecheck/clippy/fmt 与 daemon 链接隔离检查通过。设计、逐批证据和边界见 [U17 工作进度](2026-11-17-u17-work-progress.md)及台账 §149。U18 的后续完成状态见下文；U19 真机验收尚未进行。
+
+**U18 已完成（2026-11-17，实现提交 `a636f7b`）**：当前引用与持久能力分开记录；按认证连接关联选择响应，精确预检通过后预约目标并等待旧 shim 死亡/finalize，再创建同 agent 的新 Master exec。连续两次恢复、原有子 agent 查询/停止、空会话和歧义拒绝均有真 CLI/shim + 假 harness 覆盖。正式评审四项全部修复，额外 UI stale 投影回归也已修复。最终 Rust workspace 760 passed / 0 failed / 5 ignored，Codex 集成 28/28，桌面 462/462，build/typecheck/clippy/fmt 和链接隔离通过。逐批证据见 [U18 工作进度](2026-11-17-u18-work-progress.md)及台账 §150。下一步是 U19；真实账号和 GUI 仍按上述明确授权边界执行。
 
 **同日后续更新**：§148 与 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)已验证专属 app-server 协议可以在首次提交前识别新建、`/new`、`/resume`；空会话在 server 退出后仍不可恢复，须失败可见。推荐每 exec 专属 server + 原生 TUI，由执行面监督，按连接关联响应、排除 ephemeral 与预读；最终接入须使用实测生效的 loopback WebSocket 鉴权组合，不能将未鉴权 Unix socket 当作主控隔离。
 
-U17 已收口专属 server 的监督、鉴权与退出语义：已验证身份的 supervisor 单次解析配置，独立 token 只交给 TUI，桥接到私有 stdio，退出后清理整个 exec；真实 CLI/shim + 假 Codex 已覆盖身份与生命周期。首轮 `--no-daemon` 直启只保留作历史验证基线，不能替代最终组合的真实 CM1–CM5 复核。ConfigArgs、required MCP、显式环境传递和交互审批仍须 U19 实机确认。首跑上下文走 `developer_instructions`，受验证 SessionStart hook 仅补上下文，不绕过 hook trust。U18 收口当前引用/可恢复状态及切换、重试的状态机；当前恢复请求明确拒绝。U19 前补真实 IME、桌面粘贴/拖入、resize 和对应按键适配。
+U17 已收口专属 server 的监督、鉴权与退出语义：已验证身份的 supervisor 单次解析配置，独立 token 只交给 TUI，桥接到私有 stdio，退出后清理整个 exec；真实 CLI/shim + 假 Codex 已覆盖身份与生命周期。首轮 `--no-daemon` 直启只保留作历史验证基线，不能替代最终组合的真实 CM1–CM5 复核。ConfigArgs、required MCP、显式环境传递和交互审批仍须 U19 实机确认。首跑上下文走 `developer_instructions`，受验证 SessionStart hook 仅补上下文，不绕过 hook trust。U18 已实现当前引用/可恢复状态、切换和重试；恢复入口仅接受当前已确认的精确引用，预检拒绝不停止原执行。辅助响应省略 ephemeral 字段的兼容假设、预检实际不启动 MCP/hooks、故障对账后恢复仍须 U19 复核。U19 前补真实 IME、桌面粘贴/拖入、resize 和对应按键适配。
 
 共享路径若需要 C2 已知修复，保留 F-TERM 编号并只提前必要部分；§146 的 F-TERM-217–223 不因调整优先级自动关闭。当前不进行 xterm 专项重写，也不改变 F-TERM-172 的全局审批取舍。
 

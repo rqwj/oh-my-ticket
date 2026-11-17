@@ -4660,3 +4660,15 @@ A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
 - **剩余门禁**：U18 会话跟踪/恢复尚未开放；U19 须对最终桥接组合重跑真实 CM1–CM5、跨 harness 派发及 CM6 GUI。Codex worker/takeover 和 §146 的既有 C2 finding 不因此关闭。不提交、不推送、不操作用户默认运行目录。
 
 本轮已记录的 wrapper、TUI、app-server、MCP PID 无残留；临时监听端点和 token 文件已移除。正常探针 TUI 退出 0；空会话恢复与不支持的 unix token 参数按预期退出 1。早期 wrapper 对空会话失败未传播退出码，已修正临时探针，判定以记录的子 TUI exit=1 为准。无产品改动，不新增产品测试；检查结构化证据一致性和文档差异。
+
+## §150 — 2026-11-17 U18 Codex 主控会话跟踪与精确恢复（实现提交 `a636f7b`，自动化验证通过）
+
+- **范围与行为**：每条已认证专属连接关联 primary `thread/start` / `thread/resume` 响应；首次提交前即记录当前引用，排除通知/预读与辅助会话。兼容增加选择、独立存储校验和恢复预约状态；通用 hook 不得改写 Codex 引用，不回落旧 `last_session_id`，未支持切换明确拒绝。
+- **恢复顺序**：私有 stdio 探针只执行 initialize/initialized/thread/read，限时校验精确引用；失败不停止原执行。校验后以引用/版本 CAS 原子预约，等待旧 shim 退出和 finalize，再创建同 agent、新 exec、Master；新执行必须确认确切引用。连续两次恢复后，原主控实际派发的假 pi worker 仍能查询并停止，其他主控子项拒绝。
+- **正式评审及修复**：`ce-code-review` run `20261117-153502-dbdb4228`，status complete；九个独立 reviewer + 一批独立 validator，最终 1 P1 / 3 P2，全部修复：#1 未收口选择不能被 clean close/EOF + exit 0 误记成功；#4 矛盾辅助响应不能绕过精确恢复；#5 辅助容量按活跃生命周期回收、超额只局部拒绝；#6 预检过滤配置独有宿主会话变量并保留 provider 认证。没有外部跨模型审查。
+- **额外 UI 修复**：不可恢复投影不再携带会被 stale 回应解读为正常退出的 exit 信息；真实异步 stale 模拟已 red→green，重试按钮实测传入当前 exec。未修改 TerminalPane/cache。
+- **最终验证**：Rust workspace **760 passed / 0 failed / 5 ignored**（63 个测试结果），含 Codex 集成 **28/28**、既有 master dispatch **18/18**、PTY **20/20**；桌面 **462/462**。根 typecheck/build、桌面 build、workspace all-targets clippy/fmt、diff 与 KD-E9 链接隔离通过。原 sidecar 和 target 已核对恢复；没有真实 harness/GUI 或默认用户运行目录操作。
+- **证据纪律**：首个引用、UI、请求 ID 边界及正式评审修复都有实际 red→green；早期恢复/预约代码的部分测试在实现后补入，其三项受控负面对照分别捕获精确确认、CAS、预检被移除，不冒称全部测试先行。详情和所有日志索引见 [U18 工作进度](2026-11-17-u18-work-progress.md)，最终日志 `/tmp/omt-u18-final-*.log`；原 review receipt 与 `apply-result.json` 分别保存。
+- **剩余门禁**：U19 复核最终真实 Codex 0.169.0 组合、预检只读路径的实际 MCP/hooks 行为、恢复上下文与审批、同 cwd 双主控/连续恢复/故障对账、至少两个已有 harness（含 Claude）及 CM6 GUI。辅助响应省略 ephemeral 字段时仅沿用关联请求的兼容推断，须在 U19 核对真实字段契约。Codex worker/takeover 和 §146 C2 finding 不因此关闭。
+
+本单元实现与自动化验证完成；用户要求提交后，实现与测试已提交为 `a636f7b`，本节与进度/交接记录随文档提交归档。未推送，下一单元为 U19。
