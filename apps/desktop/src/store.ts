@@ -129,16 +129,30 @@ export interface HarnessEntry {
   state: 'ready' | 'notDetected' | 'pendingVerification'
   /** 无人值守放行 flag（弹窗确认文案与预览说明用） */
   unattendedFlag: string[]
-  /** U14A C1：主 agent（交互/TUI）能力声明——不支持的原因；null/缺省 =
-   *  支持。「打开终端」菜单与「接管」入口据此置灰并显示原因（后端
-   *  launch::start 的 Interactive 分支另有硬闸） */
+  /** Rust 能力投影：null/缺省表示支持，非空字符串为不可用原因。 */
   masterUnsupported?: string | null
+  workerUnsupported?: string | null
+  takeoverUnsupported?: string | null
   /**
    * U7 起投影携带的已存用户配置（回显编辑用，v1 env 值为字面量）；
    * 旧 fixture/降级缺省按空处理。
    */
   extraArgs?: string[]
   env?: Record<string, string>
+}
+
+/** 旧投影只有 masterUnsupported 时保留原来的交互接管语义。 */
+export function takeoverUnsupportedReason(entry: HarnessEntry | undefined): string | null {
+  return entry?.takeoverUnsupported === undefined
+    ? entry?.masterUnsupported ?? null
+    : entry.takeoverUnsupported
+}
+
+/** worker 的默认、手动、绑定和定向入口使用同一可用性判定。 */
+export function workerUnavailableReason(entry: HarnessEntry | undefined): string | null {
+  if (!entry) return 'Harness 能力信息尚不可用'
+  if (entry.workerUnsupported) return entry.workerUnsupported
+  return entry.enabled ? null : `Harness ${entry.label} 未启用`
 }
 
 /** harness_list：类型表 × 探测 × 用户配置投影。 */

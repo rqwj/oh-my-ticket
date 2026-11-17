@@ -23,7 +23,7 @@ import { harnessConfigSet, harnessList, type HarnessEntry, type HarnessUserConfi
 import type { HomeInfo } from './types'
 
 /** 保留键镜像 Rust harness.rs 的 RESERVED_ENV_KEYS（精确匹配，不做大小写折叠）。 */
-const RESERVED_ENV_KEYS = ['OMT_RUNTIME_DIR', 'OMT_HOME', 'PATH']
+const RESERVED_ENV_KEYS = ['OMT_RUNTIME_DIR', 'OMT_HOME', 'PATH', 'OMT_EXEC_ID', 'OMT_MASTER_EXEC', 'OMT_CODEX_REMOTE_TOKEN']
 
 const STATE_TEXT: Record<HarnessEntry['state'], string> = {
   ready: '就绪',
@@ -261,8 +261,11 @@ export function HarnessManagerTab({ homes }: Props) {
               </div>
             </div>
             <p className="settings-hint">
-              {draft.enabled ? '已启用——可被派发；开关即时保存。' : '未启用——仅阻止新派发，不影响已运行的 Agent；开关即时保存。'}
+              {draft.enabled ? (entry.workerUnsupported ? '已启用——可使用已支持的执行模式；开关即时保存。' : '已启用——可被派发；开关即时保存。') : '未启用——仅阻止新派发，不影响已运行的 Agent；开关即时保存。'}
             </p>
+            {entry.workerUnsupported && <p className="settings-hint">{entry.workerUnsupported}</p>}
+            {entry.takeoverUnsupported && <p className="settings-hint">{entry.takeoverUnsupported}</p>}
+            {entry.masterUnsupported && <p className="settings-hint">{entry.masterUnsupported}</p>}
             {/* 禁用语义呈现：仅挡新派发，存活 Agent 不受影响（U7） */}
             {!entry.enabled && liveCount > 0 && (
               <div className="info-banner" role="status">

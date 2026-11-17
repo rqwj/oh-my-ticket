@@ -715,6 +715,7 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 cols: 80,
                 rows: 24,
+                cleanup_process_group: false,
             };
             let screen = runtime.join(format!("{exec_id}.screen"));
             let runtime = runtime.to_path_buf();

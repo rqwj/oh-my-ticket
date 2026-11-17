@@ -207,10 +207,10 @@ pub struct HarnessDescriptor {
     /// KTD11/R15：交互（TUI）模式的额外 env（值非敏感——静态字面量，可进
     /// descriptor）。claude：DOM 渲染器 + NO_FLICKER（spike 实测闪烁最少）。
     pub interactive_env: &'static [(&'static str, &'static str)],
-    /// U14A C1：不支持交互（TUI）模式的原因（主 agent 终端/接管/交互式
-    /// 恢复会据此拒绝；None = 支持）。现有四家都是 None；codex 在 U15
-    /// 之前声明原因。headless 派发与「继续执行」续跑不受影响。
+    /// 模式/角色能力：None = 已支持；Some = 拒绝原因。由执行面与 UI 共用。
     pub master_unsupported: Option<&'static str>,
+    pub worker_unsupported: Option<&'static str>,
+    pub takeover_unsupported: Option<&'static str>,
 }
 
 /// dispatch prompt 的传递渠道（provider 适配差异，注册表静态声明）。
@@ -243,6 +243,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         system_prompt_args: &[],
         interactive_env: &[],
         master_unsupported: None,
+        worker_unsupported: None,
+        takeover_unsupported: None,
     },
     HarnessDescriptor {
         id: "omp",
@@ -266,6 +268,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         system_prompt_args: &[],
         interactive_env: &[],
         master_unsupported: None,
+        worker_unsupported: None,
+        takeover_unsupported: None,
     },
     HarnessDescriptor {
         id: "pi",
@@ -293,6 +297,8 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         system_prompt_args: &[],
         interactive_env: &[],
         master_unsupported: None,
+        worker_unsupported: None,
+        takeover_unsupported: None,
     },
     HarnessDescriptor {
         id: "claude",
@@ -320,6 +326,34 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         system_prompt_args: &["--append-system-prompt"],
         interactive_env: &[("CLAUDE_CODE_NO_FLICKER", "1")],
         master_unsupported: None,
+        worker_unsupported: None,
+        takeover_unsupported: None,
+    },
+    HarnessDescriptor {
+        id: "codex",
+        label: "Codex CLI",
+        binary_name: "codex",
+        probe_args: &["--version"],
+        unattended_flag: &[],
+        prompt_channel: PromptChannel::Argv,
+        // Future worker composition data; execution remains gated until accepted.
+        argv_prefix: &["exec"],
+        // Interactive master connects to an execution-owned dedicated app-server;
+        // the supervisor supplies its endpoint and context, not a generic prompt flag.
+        interactive_argv_prefix: &[],
+        headless_flags: &[],
+        login_args: &["login"],
+        model_args: &["--model"],
+        model_list_args: &[],
+        json_args: &["--json"],
+        resume_args: &["resume"],
+        tool_hint: "The omt tools (exec__start, run__claim, ...) are declared by the omt-exec MCP server — call them directly as tools.",
+        session_prealloc_args: &[],
+        system_prompt_args: &[],
+        interactive_env: &[],
+        master_unsupported: None,
+        worker_unsupported: Some("Codex worker 后台派发尚未验收；当前仅支持主控终端"),
+        takeover_unsupported: Some("Codex 接管尚未验收；当前仅支持主控终端"),
     },
 ];
 
@@ -364,6 +398,7 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "OMT_EXEC_ID",
     // KTD6：主 agent 的独立身份（U11 注入；先占住保留键，用户配置不得覆盖）
     "OMT_MASTER_EXEC",
+    "OMT_CODEX_REMOTE_TOKEN",
 ];
 
 pub fn validate_env(env: &BTreeMap<String, String>) -> Result<(), String> {
@@ -873,15 +908,29 @@ fn probe_descriptor(detected: Option<&Path>, d: &HarnessDescriptor) -> Option<St
     })
 }
 
-/// U14A C1：交互（TUI）模式是否被该 harness 支持——`master_unsupported`
-/// 声明不支持原因（codex 主 agent 终端是 U15 的工作）。主 agent 启动、
-/// 接管、交互式恢复都在 `launch::start` 入口经此判定（不能只靠前端）；
-/// headless（含「继续执行」续跑）不经此判定。
+/// 纯库能力模型，不依赖执行面的 LaunchMode / ExecRole。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessExecution {
+    HeadlessWorker,
+    InteractiveMaster,
+    InteractiveTakeover,
+}
+
+pub fn check_execution_supported(
+    d: &HarnessDescriptor,
+    execution: HarnessExecution,
+) -> Result<(), &'static str> {
+    let reason = match execution {
+        HarnessExecution::HeadlessWorker => d.worker_unsupported,
+        HarnessExecution::InteractiveMaster => d.master_unsupported,
+        HarnessExecution::InteractiveTakeover => d.takeover_unsupported.or(d.master_unsupported),
+    };
+    reason.map_or(Ok(()), Err)
+}
+
+/// 兼容旧主控调用方；接管和 worker 必须使用明确的能力类型。
 pub fn check_interactive_supported(d: &HarnessDescriptor) -> Result<(), &'static str> {
-    match d.master_unsupported {
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    check_execution_supported(d, HarnessExecution::InteractiveMaster)
 }
 
 pub fn harness_entry(d: &HarnessDescriptor, cfg: Option<&HarnessUserConfig>) -> serde_json::Value {
@@ -939,9 +988,10 @@ pub fn harness_entry(d: &HarnessDescriptor, cfg: Option<&HarnessUserConfig>) -> 
         "manualPath": manual_path,
         "state": state,
         "unattendedFlag": d.unattended_flag,
-        // U14A C1：主 agent 能力声明（None → null）——「打开终端」菜单与
-        // 「接管」入口据此置灰并显示原因
+        // Shared mode/role capabilities (None → null); UI does not infer a whitelist.
         "masterUnsupported": d.master_unsupported,
+        "workerUnsupported": d.worker_unsupported,
+        "takeoverUnsupported": check_execution_supported(d, HarnessExecution::InteractiveTakeover).err(),
         // U7 (R-A)：设置页编辑需要回显已存配置（v1 值为字面量）——否则任何
         // 保存（含 Enabled 切换）都会以未知空值全量替换既有 env/args。只读
         // 投影，零语义变化；§3.1 secrets 纪律约束的是 transcript/execs/预览，
@@ -1022,16 +1072,13 @@ pub fn models_value(runtime_dir: &Path, harness: &str) -> Result<serde_json::Val
 mod tests {
     use super::*;
 
-    /// U14A C1：master_unsupported 能力声明——check_interactive_supported
-    /// 纯函数判定交互（TUI）模式支持性；现有四家都是 None（不受影响）；
-    /// 声明了原因的 harness（codex，U15 之前）在 launch::start 的
-    /// Interactive 分支被拒。harness_list 投影携带 masterUnsupported。
+    /// Legacy master capability projection remains available to existing callers.
     #[test]
     fn master_unsupported_gates_interactive_mode() {
-        // 现有四家：全部支持交互（None），判定通过
+        // All registered harnesses support the interactive master role.
         for d in REGISTRY {
             assert_eq!(d.master_unsupported, None, "{} 不应声明不支持", d.id);
-            check_interactive_supported(d).expect("现有四家交互模式必须可用");
+            check_interactive_supported(d).expect("registered master must be supported");
         }
         // 假描述符：声明原因 → Err(原因)（主 agent 启动/接管/交互恢复共用）
         let mut fake = REGISTRY[0];
@@ -1041,15 +1088,48 @@ mod tests {
             Err("Fake 主 agent 终端尚未支持（计划 U15）")
         );
         // 投影：harness_list 携带 masterUnsupported（None → null）
-        let entry = harness_entry(&fake, None);
+        let cfg = HarnessUserConfig {
+            binary: BinarySource::Manual {
+                path: "/nonexistent/omt-u17-probe".into(),
+            },
+            ..Default::default()
+        };
+        let entry = harness_entry(&fake, Some(&cfg));
         assert_eq!(
             entry["masterUnsupported"],
             serde_json::json!("Fake 主 agent 终端尚未支持（计划 U15）")
         );
         assert_eq!(
-            harness_entry(descriptor_of("claude").unwrap(), None)["masterUnsupported"],
+            harness_entry(descriptor_of("claude").unwrap(), Some(&cfg))["masterUnsupported"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn u17_codex_registration_projects_separate_capabilities() {
+        let d = descriptor_of("codex").expect("U17 registers Codex");
+        let cfg = HarnessUserConfig {
+            binary: BinarySource::Manual {
+                path: "/nonexistent/omt-u17-codex".into(),
+            },
+            ..Default::default()
+        };
+        let entry = harness_entry(d, Some(&cfg));
+        assert!(entry["masterUnsupported"].is_null());
+        assert!(entry["workerUnsupported"].is_string());
+        assert!(entry["takeoverUnsupported"].is_string());
+        assert!(check_execution_supported(d, HarnessExecution::InteractiveMaster).is_ok());
+        assert!(check_execution_supported(d, HarnessExecution::HeadlessWorker).is_err());
+        assert!(check_execution_supported(d, HarnessExecution::InteractiveTakeover).is_err());
+        for id in ["claude", "pi", "omp", "opencode"] {
+            for execution in [
+                HarnessExecution::InteractiveMaster,
+                HarnessExecution::HeadlessWorker,
+                HarnessExecution::InteractiveTakeover,
+            ] {
+                assert!(check_execution_supported(descriptor_of(id).unwrap(), execution).is_ok());
+            }
+        }
     }
 
     /// KTD11：claude 进入注册表，会话预分配 / 系统提示注入 / 交互 env 就位。
@@ -1237,6 +1317,7 @@ mod tests {
             "PATH",
             "OMT_EXEC_ID",
             "OMT_MASTER_EXEC",
+            "OMT_CODEX_REMOTE_TOKEN",
         ] {
             env.insert(reserved.to_string(), "x".to_string());
             assert!(validate_env(&env).is_err(), "{reserved} 应为保留键");
@@ -1882,9 +1963,10 @@ mod tests {
         assert_eq!(pending["state"], "pendingVerification");
         assert_eq!(pending["installed"], false, "F-U1-5：路径缺失不得报已安装");
 
-        // 默认配置（Detected）→ installed 跟随探测（测试环境无 omp 也可能真有——
-        // 只断言 state 与 installed 自洽）
-        let projected = harness_entry(d, None);
+        // Detected projection without probing an installed real harness.
+        let mut missing = *d;
+        missing.binary_name = "omt-nonexistent-harness-u17";
+        let projected = harness_entry(&missing, None);
         let installed = projected["installed"].as_bool().unwrap();
         let state = projected["state"].as_str().unwrap();
         assert_eq!(
@@ -1898,6 +1980,19 @@ mod tests {
     #[test]
     fn list_value_projects_every_registry_entry() {
         let tmp = tempfile::tempdir().unwrap();
+        for d in REGISTRY {
+            upsert_config(
+                tmp.path(),
+                d.id,
+                HarnessUserConfig {
+                    binary: BinarySource::Manual {
+                        path: tmp.path().join("missing").display().to_string(),
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
         let value = list_value(tmp.path()).unwrap();
         let ids: Vec<&str> = value["harnesses"]
             .as_array()

@@ -23,7 +23,7 @@ import type {
   CrossHomeChild,
 } from './types'
 import type { HarnessEntry } from './store'
-import { harnessList } from './store'
+import { harnessList, takeoverUnsupportedReason } from './store'
 import { claimedCountForExec, danglingBindingsOf, nodeTitlesById } from './store'
 import {
   agentDisplayName,
@@ -424,6 +424,11 @@ export function AgentsPanel({
   const enabledHarnesses = harnesses.filter(h => h.enabled)
   const openTerminalWith = async (harness: string) => {
     if (!onOpenTerminal) return
+    const entry = harnesses.find(h => h.id === harness)
+    if (!entry?.enabled || entry.state !== 'ready' || entry.masterUnsupported) {
+      setTerminalError(entry?.masterUnsupported ?? 'Harness 尚未启用或未就绪')
+      return
+    }
     setTerminalMenuOpen(false)
     setTerminalError(null)
     setOpeningTerminal(true)
@@ -814,6 +819,9 @@ export function AgentsPanel({
   // P-10：live 且本会话无事件 = 重启后的存活 exec → 接回实时流（exec_attach）。
   const selected = agents.find(a => a.id === selectedAgentId) ?? null
   const selectedExec = selected ? latestExecOf(selected) : null
+  const selectedWorkerUnsupported = selected
+    ? harnesses.find(h => h.id === selected.harness)?.workerUnsupported
+    : null
   // §89 F-TERM-106/115：已结束的接管会话切回 transcript（F3）；master
   // 终端保留最后一屏（R28）
   const selectedTakeoverEnded =
@@ -1015,10 +1023,7 @@ export function AgentsPanel({
     if (agent.execs.some(e => e.pendingStatusDecision)) {
       return { active: false, reason: '上一次接管还在等待 ticket 状态裁决' }
     }
-    // U14A C1：harness 不支持交互（TUI）模式——接管是交互式续接，置灰
-    //并显示原因；「继续执行」（headless 续跑）不受影响。后端 launch::start
-    // 的 Interactive 分支另有硬闸，这里只是入口如实
-    const unsupported = harnesses.find(h => h.id === agent.harness)?.masterUnsupported
+    const unsupported = takeoverUnsupportedReason(harnesses.find(h => h.id === agent.harness))
     if (unsupported) {
       return { active: false, reason: unsupported }
     }
@@ -1389,7 +1394,8 @@ export function AgentsPanel({
               selected.status !== 'running' &&
               selected.status !== 'starting' &&
               selected.attachment !== 'orphan' &&
-              selectedExec.nodeId
+              selectedExec.nodeId &&
+              !selectedWorkerUnsupported
                 ? async () => {
                     setResumeError(null)
                     try {
@@ -1403,6 +1409,9 @@ export function AgentsPanel({
           />
         ) : (
           <TranscriptView agent={null} events={[]} />
+        )}
+        {selected && selectedExec?.mode !== 'interactive' && selectedWorkerUnsupported && (
+          <p className="empty-hint">{selectedWorkerUnsupported}</p>
         )}
         {gatePopup}
         {deleteTarget && (

@@ -6,7 +6,7 @@
 //! - **reader**：无论是否有客户端都持续读 PTY；每块数据同时喂 vt100 屏幕
 //!   模型、1 MiB 原始字节环形缓冲（偏移单调递增）与当前客户端的有界队列；
 //!   客户端跟不上时丢弃它的积压、改发快照，从不阻塞 PTY。
-//! - **wait**：`child.wait()` 是退出的**唯一权威**（孙进程可能继续持有
+//! - **wait**：子进程 wait 状态是退出的**唯一权威**（孙进程可能继续持有
 //!   slave，reader EOF 不可信）。退出时写 `.screen`、给客户端发 Exit 帧、
 //!   保留 socket 3 秒供重连客户端获悉终态、unlink socket。
 //! - **accept**：每个 exec 一个 UDS（`<rt>/pty/<hash>.sock`，目录 0700、
@@ -46,6 +46,8 @@ const EXIT_SOCKET_GRACE: Duration = Duration::from_secs(3);
 const CAP_WARNING_LEAD: Duration = Duration::from_secs(5 * 60);
 /// 客户端 Hello 的等待上限（UID 校验后）。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Stop decisions and nonblocking child-exit observation share this cadence.
+const HOST_TICK: Duration = Duration::from_millis(50);
 
 /// `<rt>/pty/` 目录。
 pub fn socket_dir(runtime_dir: &Path) -> PathBuf {
@@ -76,6 +78,9 @@ pub struct PtySpawnSpec {
     pub cwd: PathBuf,
     pub cols: u16,
     pub rows: u16,
+    /// A supervised provider may leave descendants when its group leader exits.
+    /// Sweep that owned group before publishing the terminal outcome.
+    pub cleanup_process_group: bool,
 }
 
 /// 宿主收口结果（shim 据此分类终态）。
@@ -290,9 +295,9 @@ struct HostShared {
     /// PTY 输入端（KTD1：只取一次、始终持有，drop 会向 TUI 写 \n^D——宿主
     /// 状态整体 leak，不析构）
     writer: Mutex<Box<dyn Write + Send>>,
-    /// 本侧请求的停止原因（发信号前置位；wait 线程据此归因）
-    requested_kill: Mutex<Option<KillReason>>,
-    signaled: AtomicBool,
+    /// Stop decisions and exit observation are serialized. Once observed,
+    /// cleanup cannot change the terminal classification or accept late stops.
+    lifecycle: Mutex<LifecycleState>,
     /// uid 校验（KTD2：getpeereid；测试注入模拟跨用户对端）
     uid_check: UidCheck,
     exec_id: String,
@@ -571,10 +576,11 @@ fn getpeereid_of(stream: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(uid)
 }
 
-/// 杀伤状态机（宿主主循环驱动）。
+/// Shared by the waiter and control loop; never held across a blocking wait.
 #[derive(Default)]
-struct KillState {
-    requested: bool,
+struct LifecycleState {
+    exit_observed: bool,
+    requested_kill: Option<KillReason>,
     escalated: bool,
     requested_at: Option<Instant>,
 }
@@ -674,8 +680,7 @@ pub fn run_host(
         outcome: Mutex::new(None),
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
-        requested_kill: Mutex::new(None),
-        signaled: AtomicBool::new(false),
+        lifecycle: Mutex::new(LifecycleState::default()),
         closing: Arc::new(AtomicBool::new(false)),
         done: Arc::new(AtomicBool::new(false)),
         uid_check: uid_check.unwrap_or_else(|| Box::new(getpeereid_of)),
@@ -719,11 +724,27 @@ pub fn run_host(
 
     // wait 线程：退出唯一权威
     {
+        let cleanup_process_group = spec.cleanup_process_group;
         let screen_path = screen_path.to_path_buf();
         let socket = socket.clone();
         std::thread::spawn(move || {
-            let status = child.wait();
-            let (code, signal, success) = match &status {
+            let (status, requested) = loop {
+                let mut lifecycle = shared.lifecycle.lock().unwrap_or_else(poisoned);
+                let status = match child.try_wait() {
+                    Ok(Some(status)) => Ok(status),
+                    Err(err) => Err(err),
+                    Ok(None) => {
+                        drop(lifecycle);
+                        std::thread::sleep(HOST_TICK);
+                        continue;
+                    }
+                };
+                // The same lock guards stop/timeout signaling. Freeze the
+                // classification before the post-exit process-group sweep.
+                lifecycle.exit_observed = true;
+                break (status, lifecycle.requested_kill);
+            };
+            let (code, signal) = match &status {
                 Ok(status) => (
                     if status.success() {
                         Some(0)
@@ -733,14 +754,10 @@ pub fn run_host(
                         None
                     },
                     status.signal().map(str::to_string),
-                    status.success(),
                 ),
-                Err(err) => (None, Some(format!("wait 失败: {err}")), false),
+                Err(err) => (None, Some(format!("wait 失败: {err}"))),
             };
-            let requested = *shared.requested_kill.lock().unwrap_or_else(poisoned);
-            let outcome = if let Some(reason) =
-                requested.filter(|_| shared.signaled.load(Ordering::SeqCst))
-            {
+            let outcome = if let Some(reason) = requested {
                 PtyHostOutcome {
                     code: None,
                     kill_reason: Some(reason),
@@ -759,7 +776,11 @@ pub fn run_host(
                     failed_detail: None,
                 }
             };
-            let _ = success;
+            if cleanup_process_group {
+                kill_pgroup(pid, libc::SIGTERM);
+                std::thread::sleep(Duration::from_millis(500));
+                kill_pgroup(pid, libc::SIGKILL);
+            }
 
             // 最后一屏（0600，随 agent 删除；R28 只读回放）——锁内生成、锁外
             // 写盘（IO 不占 screen 临界区）
@@ -838,53 +859,58 @@ pub fn run_host(
     // F-TERM-46：checked_add——上游校验 notwithstanding，防御性避免超大
     // Duration 令 Instant 加法 panic（shim 直接崩、exec 永不收口）
     let deadline = max_duration.and_then(|d| Instant::now().checked_add(d));
-    let mut kill_state = KillState::default();
     let mut cap_warned = false;
     loop {
-        if let Some(outcome) = shared.outcome.lock().unwrap_or_else(poisoned).clone() {
-            return Ok(outcome);
-        }
-        if let Some(deadline) = deadline {
-            let remain = deadline.saturating_duration_since(Instant::now());
-            if remain <= CAP_WARNING_LEAD && !cap_warned {
-                if let Some(client) = shared.client_slot.lock().unwrap_or_else(poisoned).clone() {
-                    client.push_control(encode_frame(
-                        FrameType::CapWarning,
-                        &pty_proto::encode_cap_warning(remain.as_secs()),
-                    ));
-                    cap_warned = true;
+        let outcome = shared.outcome.lock().unwrap_or_else(poisoned).clone();
+        let mut lifecycle = shared.lifecycle.lock().unwrap_or_else(poisoned);
+        if !lifecycle.exit_observed {
+            if let Some(deadline) = deadline {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                if remain <= CAP_WARNING_LEAD && !cap_warned {
+                    if let Some(client) = shared.client_slot.lock().unwrap_or_else(poisoned).clone()
+                    {
+                        client.push_control(encode_frame(
+                            FrameType::CapWarning,
+                            &pty_proto::encode_cap_warning(remain.as_secs()),
+                        ));
+                        cap_warned = true;
+                    }
                 }
             }
-        }
-        let reason = if stop.load(Ordering::SeqCst) {
-            Some(KillReason::User)
-        } else {
-            deadline
-                .filter(|d| Instant::now() >= *d)
-                .map(|_| KillReason::MaxDuration)
-        };
-        if reason.is_some() && !kill_state.requested {
-            *shared.requested_kill.lock().unwrap_or_else(poisoned) = reason;
-            kill_state = KillState {
-                requested: true,
-                escalated: false,
-                requested_at: Some(Instant::now()),
+            let reason = if stop.load(Ordering::SeqCst) {
+                Some(KillReason::User)
+            } else {
+                deadline
+                    .filter(|d| Instant::now() >= *d)
+                    .map(|_| KillReason::MaxDuration)
             };
-            shared.signaled.store(true, Ordering::SeqCst);
-            // KTD1：SIGHUP + TERM（让 harness 保存会话），宽限后 KILL
-            kill_pgroup(pid, libc::SIGHUP);
-            kill_pgroup(pid, libc::SIGTERM);
+            if reason.is_some() && lifecycle.requested_kill.is_none() {
+                lifecycle.requested_kill = reason;
+                lifecycle.requested_at = Some(Instant::now());
+                // KTD1：SIGHUP + TERM（让 harness 保存会话），宽限后 KILL
+                kill_pgroup(pid, libc::SIGHUP);
+                kill_pgroup(pid, libc::SIGTERM);
+            }
         }
-        if kill_state.requested
-            && !kill_state.escalated
-            && kill_state
+        // A stop accepted before exit still owes the existing KILL escalation
+        // for unsupervised providers. Supervised providers instead finish their
+        // explicit post-exit group sweep; neither path accepts a new stop.
+        if lifecycle.requested_kill.is_some()
+            && !lifecycle.escalated
+            && (!lifecycle.exit_observed || !spec.cleanup_process_group)
+            && lifecycle
                 .requested_at
                 .is_some_and(|at| at.elapsed() >= KILL_GRACE)
         {
             kill_pgroup(pid, libc::SIGKILL);
-            kill_state.escalated = true;
+            lifecycle.escalated = true;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        drop(lifecycle);
+        // Finish any due escalation before returning the published outcome.
+        if let Some(outcome) = outcome {
+            return Ok(outcome);
+        }
+        std::thread::sleep(HOST_TICK);
     }
 }
 
@@ -913,6 +939,185 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exit_then_stop_during_group_cleanup(code: i32) -> PtyHostOutcome {
+        let tmp = tempfile::Builder::new()
+            .prefix("omt-pty-exit-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let cleaning = tmp.path().join("cleaning");
+        let ready = tmp.path().join("ready");
+        let script = r#"
+trap '' HUP
+(
+    trap 'echo cleanup > "$1"' TERM
+    echo ready > "$2"
+    while :; do sleep 0.01; done
+) &
+while [ ! -f "$2" ]; do sleep 0.01; done
+exit "$3"
+"#;
+        let spec = PtySpawnSpec {
+            shell: "/bin/sh".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "pty-exit-test".into(),
+                cleaning.display().to_string(),
+                ready.display().to_string(),
+                code.to_string(),
+            ],
+            env: Default::default(),
+            cwd: tmp.path().into(),
+            cols: 80,
+            rows: 24,
+            cleanup_process_group: true,
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let host = scope.spawn(|| {
+                run_host(
+                    &spec,
+                    tmp.path(),
+                    "exec-cleanup",
+                    &tmp.path().join("screen"),
+                    &stop,
+                    None,
+                    None,
+                    &|_| {},
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cleaning.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Only the host's post-exit sweep sends TERM: this marker proves
+            // child exit was observed before the stop request, without sleeps
+            // that guess when child.wait completed.
+            let observed_cleanup = cleaning.exists();
+            stop.store(true, Ordering::SeqCst);
+            let outcome = host.join().unwrap().unwrap();
+            assert!(observed_cleanup, "post-exit group sweep was not reached");
+            outcome
+        })
+    }
+
+    #[test]
+    fn late_stop_during_group_cleanup_preserves_success() {
+        assert_eq!(
+            exit_then_stop_during_group_cleanup(0),
+            PtyHostOutcome {
+                code: Some(0),
+                kill_reason: None,
+                failed_detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn late_stop_during_group_cleanup_preserves_failure() {
+        assert_eq!(
+            exit_then_stop_during_group_cleanup(7),
+            PtyHostOutcome {
+                code: Some(7),
+                kill_reason: None,
+                failed_detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn accepted_stop_still_escalates_after_unsupervised_leader_exits() {
+        use std::sync::atomic::AtomicU32;
+        let tmp = tempfile::Builder::new()
+            .prefix("omt-pty-stop-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let grandchild_file = tmp.path().join("grandchild");
+        let spec = PtySpawnSpec {
+            shell: "/bin/sh".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+trap '' HUP
+trap 'exit 0' TERM
+/bin/sh -c 'trap "" HUP TERM; echo $$ > "$1"; exec sleep 30' grandchild "$1" &
+while :; do sleep 0.01; done
+"#
+                .into(),
+                "pty-stop-test".into(),
+                grandchild_file.display().to_string(),
+            ],
+            env: Default::default(),
+            cwd: tmp.path().into(),
+            cols: 80,
+            rows: 24,
+            cleanup_process_group: false,
+        };
+        let stop = AtomicBool::new(false);
+        let leader = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let host = scope.spawn(|| {
+                run_host(
+                    &spec,
+                    tmp.path(),
+                    "exec-stop",
+                    &tmp.path().join("screen"),
+                    &stop,
+                    None,
+                    None,
+                    &|pid| leader.store(pid, Ordering::SeqCst),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let grandchild = loop {
+                let pid = std::fs::read_to_string(&grandchild_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                if pid.is_some() || Instant::now() >= deadline {
+                    break pid;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let identity =
+                grandchild.and_then(|pid| crate::executor::process_start_identity(pid).ok());
+            stop.store(true, Ordering::SeqCst);
+            let leader = leader.load(Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while crate::executor::process_start_identity(leader).is_ok()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Prove the leader has actually been reaped while the descendant
+            // remains alive, before the 3-second escalation becomes due.
+            let leader_exited = crate::executor::process_start_identity(leader).is_err();
+            let descendant_held_on =
+                crate::control::identity_alive(grandchild, identity.as_deref());
+            let outcome = host.join().unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while crate::control::identity_alive(grandchild, identity.as_deref())
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let survived = crate::control::identity_alive(grandchild, identity.as_deref());
+            if survived {
+                // Reap only this fixture's verified survivor on an assertion
+                // failure; do not leave the regression's fake process behind.
+                unsafe { libc::kill(grandchild.unwrap() as i32, libc::SIGKILL) };
+            }
+            assert!(identity.is_some(), "fake grandchild never became ready");
+            assert!(
+                leader_exited && descendant_held_on,
+                "post-leader-exit phase was not reached"
+            );
+            assert_eq!(outcome.kill_reason, Some(KillReason::User));
+            assert!(!survived, "accepted stop lost its group KILL escalation");
+        });
+    }
 
     #[test]
     fn ring_buffer_keeps_tail_and_replays_ranges() {

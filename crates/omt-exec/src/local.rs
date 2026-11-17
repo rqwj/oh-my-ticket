@@ -34,6 +34,15 @@ fn io(message: impl Into<String>) -> Problem {
     Problem::new("IO", message.into())
 }
 
+fn launch_problem(err: String) -> Problem {
+    let (code, message, field) = crate::launch::problem_from_launch_error(&err);
+    Problem::with_details(code, message, |d| {
+        if let Some(field) = field {
+            d.insert("field".into(), field.into());
+        }
+    })
+}
+
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -235,6 +244,11 @@ pub fn harness_list(ctx: &Ctx) -> Result<Value, Problem> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let args = if entry["id"] == "codex" {
+                omt_harness::sanitize::sanitize_codex_args(&args)
+            } else {
+                args
+            };
             if let Some(obj) = entry.as_object_mut() {
                 obj.remove("env");
                 obj.insert("envKeys".into(), Value::Array(keys));
@@ -526,6 +540,14 @@ pub fn exec_start(
     } else {
         crate::policy::check_launch(&policy, origin, harness).map_err(|d| d.into_problem())?;
     }
+    // The CLI/MCP adapter resolves (and may declare) homes before launch::start.
+    // Reject unsupported workers here too, before any daemon-side mutation.
+    crate::launch::ensure_execution_supported(
+        &crate::spec::LaunchMode::Headless,
+        crate::agents::ExecRole::Worker,
+        harness,
+    )
+    .map_err(launch_problem)?;
     // §49 maxDurationSec 校验：0 / <60 / 非整数（"600"、30.5、-1）一律
     // INVALID_INPUT——非整数此前被静默忽略改用 policy 上限；0/30 则会被
     // watchdog 首个 tick 以 MaxDuration 杀掉、run 无人认领。
@@ -628,14 +650,7 @@ pub fn exec_start(
         resume_session: resume_session.as_deref(),
         ..request
     };
-    let outcome = crate::launch::start(&|m, p| rpc(m, p), &request).map_err(|err| {
-        let (code, message, field) = crate::launch::problem_from_launch_error(&err);
-        Problem::with_details(code, message, |d| {
-            if let Some(field) = field {
-                d.insert("field".into(), field.into());
-            }
-        })
-    })?;
+    let outcome = crate::launch::start(&|m, p| rpc(m, p), &request).map_err(launch_problem)?;
     serde_json::to_value(outcome).map_err(|e| io(e.to_string()))
 }
 
@@ -1274,6 +1289,36 @@ mod tests {
         assert_eq!(err.details.as_ref().unwrap()["field"], "allowFromMcp");
     }
 
+    #[test]
+    fn codex_worker_is_rejected_before_home_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::policy::save(
+            tmp.path(),
+            &crate::policy::ExecPolicy {
+                allow_from_cli: true,
+                allow_from_mcp: true,
+                harnesses: vec!["codex".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // No daemon is available: reaching home resolution would return IO
+        // instead of the shared unsupported-mode error. In particular, a CLI
+        // path must never be declared before this capability check.
+        for (origin, home) in [
+            (LaunchOrigin::Cli, json!({"home": tmp.path()})),
+            (LaunchOrigin::Mcp, json!({"homeId": "h_unopened"})),
+        ] {
+            let mut args = home;
+            args["harness"] = json!("codex");
+            args["nodeId"] = json!("T-1");
+            let err = exec_start(&ctx(tmp.path()), origin, &args, None).unwrap_err();
+            assert_eq!(err.code, "LAUNCH_FAILED", "{origin:?}: {err:?}");
+            assert!(err.message.contains("Codex") && err.message.contains("worker"));
+        }
+        assert!(!tmp.path().join("agents").exists());
+    }
+
     /// Q-4：停止不受 allowFrom* 与 policy 文件有效性约束（止损方向不 fail closed）。
     #[test]
     fn exec_stop_ignores_policy_even_when_invalid() {
@@ -1322,6 +1367,59 @@ mod tests {
         );
         assert!(out.contains("API_KEY"), "键名保留：{out}");
         assert!(!out.contains("\"env\""), "env 字段整体换成 envKeys：{out}");
+    }
+
+    #[test]
+    fn harness_list_redacts_opaque_codex_config_but_preserves_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Never probe an installed harness in this security regression.
+        for descriptor in omt_harness::harness::REGISTRY {
+            omt_harness::harness::upsert_config(
+                tmp.path(),
+                descriptor.id,
+                omt_harness::harness::HarnessUserConfig {
+                    binary: omt_harness::harness::BinarySource::Manual {
+                        path: tmp.path().join("missing-harness").display().to_string(),
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let config =
+            r#"model_providers.company.http_headers={"X-Custom-Auth"="OPAQUE_CREDENTIAL_731"}"#;
+        for args in [
+            vec!["-c".into(), config.into()],
+            vec!["--config".into(), config.into()],
+            vec![format!("--config={config}")],
+        ] {
+            omt_harness::harness::upsert_config(
+                tmp.path(),
+                "codex",
+                omt_harness::harness::HarnessUserConfig {
+                    enabled: true,
+                    binary: omt_harness::harness::BinarySource::Manual {
+                        path: tmp.path().join("missing-codex").display().to_string(),
+                    },
+                    extra_args: args.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let public = harness_list(&ctx(tmp.path())).unwrap().to_string();
+            assert!(
+                !public.contains("OPAQUE_CREDENTIAL_731"),
+                "{args:?}: {public}"
+            );
+            let settings = omt_harness::harness::list_value(tmp.path()).unwrap();
+            let codex = settings["harnesses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["id"] == "codex")
+                .unwrap();
+            assert_eq!(codex["extraArgs"], json!(args));
+        }
     }
 
     /// Q-13：全局 home、或 workspace 根等于用户主目录 → 拒绝；workspace home

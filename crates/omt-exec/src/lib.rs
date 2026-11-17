@@ -2,6 +2,7 @@
 //! 后续 Task 加入 launcher / shim / 控制与对账。daemon 代码路径不引用本 crate。
 
 pub mod agents;
+pub mod codex_master;
 pub mod control;
 pub mod daemon_link;
 pub mod desktop_settings;

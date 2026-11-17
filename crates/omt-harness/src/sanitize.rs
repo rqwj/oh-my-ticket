@@ -299,6 +299,32 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Codex `-c` accepts arbitrary nested TOML (including opaque HTTP header
+/// credentials). Redact whole config values before the initial exec snapshot;
+/// key-name heuristics cannot safely inspect this language.
+pub fn sanitize_codex_args(args: &[String]) -> Vec<String> {
+    let mut next_config = false;
+    let redacted: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if next_config {
+                next_config = false;
+                "***".into()
+            } else if arg == "-c" || arg == "--config" {
+                next_config = true;
+                arg.clone()
+            } else if arg.starts_with("--config=") {
+                "--config=***".into()
+            } else if arg.starts_with("-c") && !arg.starts_with("--") {
+                "-c***".into()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    sanitize_args(&redacted)
+}
+
 /// §53 F-SP2-6：curl 的 header flag——大写 `-H`（大小写敏感：`-h` 是
 /// help）或 `--header`（大小写不敏感）。返回 flag 前缀的字节长度（连写
 /// 值紧跟其后）。

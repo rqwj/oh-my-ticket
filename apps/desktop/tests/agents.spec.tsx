@@ -1754,6 +1754,18 @@ describe('U8 AgentsPanel：打开终端', () => {
     expect(claude.disabled).toBe(false)
   })
 
+  it('U17: Codex master remains selectable while worker and takeover are blocked', async () => {
+    mockHarnessList([{ ...claudeHarness, id: 'codex', label: 'Codex', masterUnsupported: null,
+      workerUnsupported: 'worker blocked', takeoverUnsupported: 'takeover blocked' }])
+    const onOpenTerminal = vi.fn().mockResolvedValue(null)
+    await renderPanel({ agents: [], onOpenTerminal })
+    fireEvent.click(await screen.findByRole('button', { name: /打开终端/ }))
+    const codex = await screen.findByRole('menuitem', { name: /Codex/ }) as HTMLButtonElement
+    expect(codex.disabled).toBe(false)
+    fireEvent.click(codex)
+    await waitFor(() => expect(onOpenTerminal).toHaveBeenCalledWith('codex', 80, 24))
+  })
+
   it('AE1：terminalCapable=false（全局 home）→ 不显示「打开终端」，显示说明', async () => {
     mockHarnessList([claudeHarness])
     await renderPanel({ agents: [], onOpenTerminal: vi.fn(), terminalCapable: false })

@@ -306,7 +306,16 @@ fn run_inner(
     if spec.home_id != home_id || spec.agent_id != agent_id || spec.exec_id != exec_id {
         return Err("spec 与命令行参数不一致".into());
     }
-    let plan = omt_harness::harness::resolve_launch(runtime_dir, &spec.harness)?;
+    // Codex's authenticated supervisor resolves its plan exactly once, after
+    // login-shell startup, and applies that same snapshot to both children.
+    let plan = if spec.harness == "codex" && spec.mode.is_interactive() {
+        None
+    } else {
+        Some(omt_harness::harness::resolve_launch(
+            runtime_dir,
+            &spec.harness,
+        )?)
+    };
     // §41：launcher 的 SIGTERM（身份落档失败）可能在这里之前就到了——不做
     // MCP 注入、不拉起 harness
     if opts.stop.load(Ordering::SeqCst) {
@@ -334,7 +343,7 @@ fn run_inner(
             agent_id,
             exec_id,
             &spec,
-            &plan,
+            plan.as_ref(),
             mcp,
             cwd,
             cols,
@@ -344,6 +353,7 @@ fn run_inner(
         );
     }
 
+    let plan = plan.expect("headless launch resolves its plan in the shim");
     let prompt_file =
         omt_harness::harness::prompt_file_path(&agent_dir, exec_id, plan.prompt_channel);
     let mcp = crate::mcp_injection::prepare(
@@ -484,7 +494,7 @@ fn run_interactive(
     agent_id: &str,
     exec_id: &str,
     spec: &LaunchSpec,
-    plan: &omt_harness::harness::LaunchPlan,
+    plan: Option<&omt_harness::harness::LaunchPlan>,
     mcp: crate::mcp_injection::McpInjection,
     cwd: PathBuf,
     cols: u16,
@@ -502,7 +512,8 @@ fn run_interactive(
     // 仍有句柄，不会静默新开空会话）。hook 上报后覆盖。
     // U13：takeover 同样落基线（resume 句柄经此字段续命）；不预分配——
     // takeover 必然带 resume_session（launch 侧已拒绝无会话的接管）。
-    let baseline_session: Option<String> = if !plan.session_prealloc_args.is_empty()
+    let baseline_session: Option<String> = if plan
+        .is_some_and(|p| !p.session_prealloc_args.is_empty())
         && spec.role != crate::agents::ExecRole::Worker
     {
         let value = match spec.resume_session.as_deref() {
@@ -521,18 +532,34 @@ fn run_interactive(
     } else {
         None
     };
-    let system_prompt = (!plan.system_prompt_args.is_empty()
-        && spec.role == crate::agents::ExecRole::Master)
-        .then(|| omt_harness::harness::master_context_prompt(&cwd, home_id));
-    let args = omt_harness::harness::compose_interactive_args(
-        plan,
-        spec.model.as_deref(),
-        spec.resume_session.as_deref(),
-        prealloc.as_deref(),
-        mcp.spawn_args(),
-        system_prompt.as_deref(),
-    );
-    let env_additions = plan.sanitized_env();
+    let (program, args) = if spec.harness == "codex" {
+        // Configuration is resolved and validated only by the authenticated
+        // supervisor; no user configuration values cross this PTY boundary.
+        let args = vec![
+            "--runtime-dir".into(),
+            runtime_dir.display().to_string(),
+            "codex-master".into(),
+            home_id.into(),
+            agent_id.into(),
+            exec_id.into(),
+        ];
+        (spec.omt_path.clone(), args)
+    } else {
+        let plan = plan.expect("other interactive harnesses resolve their plan in the shim");
+        let system_prompt = (!plan.system_prompt_args.is_empty()
+            && spec.role == crate::agents::ExecRole::Master)
+            .then(|| omt_harness::harness::master_context_prompt(&cwd, home_id));
+        let args = omt_harness::harness::compose_interactive_args(
+            plan,
+            spec.model.as_deref(),
+            spec.resume_session.as_deref(),
+            prealloc.as_deref(),
+            mcp.spawn_args(),
+            system_prompt.as_deref(),
+        );
+        (plan.program.clone(), args)
+    };
+    let env_additions = plan.map(|p| p.sanitized_env()).unwrap_or_default();
 
     // jsonl 事件日志（与管道路径同构；argv 脱敏）
     let events_log = layout::exec_file(
@@ -573,7 +600,9 @@ fn run_interactive(
     if !env.contains_key("LANG") {
         env.insert("LANG".into(), "en_US.UTF-8".into());
     }
-    env.extend(plan.interactive_env.clone());
+    if let Some(plan) = plan {
+        env.extend(plan.interactive_env.clone());
+    }
     env.insert("OMT_RUNTIME_DIR".into(), runtime_dir.display().to_string());
     // KTD6：master 用独立身份 OMT_MASTER_EXEC=<homeId>/<agentId>/<execId>
     // （不设 OMT_EXEC_ID——其 omt mcp 桥凭校验过的 master 身份暴露本地工具
@@ -597,12 +626,13 @@ fn run_interactive(
     );
     let spawn_spec = crate::pty_host::PtySpawnSpec {
         shell: login_shell(),
-        program: plan.program.clone(),
+        program: program.clone(),
         args,
         env,
         cwd,
         cols,
         rows,
+        cleanup_process_group: spec.harness == "codex",
     };
     let started = Instant::now();
     let events_log_clone = events_log.clone();
@@ -628,6 +658,7 @@ fn run_interactive(
         // 预分配会话/MCP 注入，反而带无人值守参数。spawn 后用 shim 组装
         // 的 argv（已脱敏）覆盖。
         let _ = agents::update_exec(runtime_dir, &home_cb, &agent_cb, &exec_cb, |e| {
+            e.binary_path = Some(program.display().to_string());
             e.binary_args = sanitized_args_cb.clone();
         });
         append_interactive_event(
@@ -637,7 +668,7 @@ fn run_interactive(
             serde_json::json!({
                 "kind": "session_start",
                 "harness": spec.harness,
-                "program": plan.program.display().to_string(),
+                "program": program.display().to_string(),
                 "args": sanitized_args,
                 "cwd": spec.home_path.display().to_string(),
                 "pid": pid,
@@ -677,6 +708,11 @@ fn run_interactive(
         crate::executor::Terminal::Killed(reason)
     } else if let Some(detail) = outcome.failed_detail {
         crate::executor::Terminal::Failed(detail)
+    } else if spec.harness == "codex" && outcome.code != Some(0) {
+        crate::executor::Terminal::Failed(format!(
+            "Codex supervisor/TUI 退出失败（code {}）；请查看终端诊断",
+            outcome.code.unwrap_or(-1)
+        ))
     } else {
         crate::executor::Terminal::Exited(outcome.code.unwrap_or(-1))
     };

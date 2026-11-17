@@ -1942,7 +1942,11 @@ pub(crate) fn dispatch_daemon_side(
         binary_path: Some(plan.program.display().to_string()),
         // 注册快照（不含 MCP spawn_args）——spawn 后由 F-TERM-196(1) 覆写
         // 为实际 argv；此值只在 spawn 失败的补偿路径上留下
-        binary_args: sanitize_args(&args),
+        binary_args: if provider_id == "codex" {
+            omt_harness::sanitize::sanitize_codex_args(&args)
+        } else {
+            sanitize_args(&args)
+        },
         // F-VIEW3：续跑列表展示本次模型
         model: model.map(str::to_string),
         launched_by: Some(origin),
@@ -4866,6 +4870,49 @@ mod tests {
 
     fn read_agents_file(runtime: &Path) -> crate::agents::AgentsFile {
         crate::agents::snapshot(runtime, "h_test")
+    }
+
+    #[test]
+    fn codex_registration_never_persists_configuration_values_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_script(dir.path(), "never-runs-codex", "exit 0");
+        let (runtime, _) = setup_dispatch_env(dir.path(), "codex", &program);
+        let mut config = harness::load_configs(&runtime).remove("codex").unwrap();
+        config.extra_args = [
+            "-c",
+            "model_providers.x.http_headers={Authorization=\"OPAQUE_VALUE_731\"}",
+            "--config",
+            "plain=\"OPAQUE_VALUE_731\"",
+            "--config=plain=\"OPAQUE_VALUE_731\"",
+            "-cplain=\"OPAQUE_VALUE_731\"",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        harness::upsert_config(&runtime, "codex", config).unwrap();
+        let plan = dispatch_daemon_side(
+            &|_, _| panic!("Workspace must not call daemon"),
+            &runtime,
+            "h_test",
+            LaunchTarget::Workspace,
+            LaunchOrigin::Desktop,
+            "codex",
+            false,
+            None,
+            None,
+            None,
+            None,
+            crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
+            crate::agents::ExecRole::Master,
+        )
+        .unwrap();
+        // The record already exists even when a later spec/shim/MCP spawn fails.
+        let persisted = agents::get_agent(&runtime, "h_test", &plan.agent.id)
+            .unwrap()
+            .unwrap();
+        assert!(!serde_json::to_string(&persisted)
+            .unwrap()
+            .contains("OPAQUE_VALUE_731"));
     }
 
     #[test]

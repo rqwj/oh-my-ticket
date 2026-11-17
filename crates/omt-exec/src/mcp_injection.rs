@@ -253,7 +253,7 @@ fn prepare_claude(
 /// POSIX 单引号转义：`'` → `'"'"'`。hook 命令经 `sh -c` 执行，打包版
 /// sidecar 路径含空格（`/Applications/Oh My Ticket.app/...`）时未转义会让
 /// hook 永远报 `No such file or directory`（F-TERM-34）。
-fn posix_single_quote(value: &str) -> String {
+pub(crate) fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -733,6 +733,24 @@ pub fn prepare_with_role(
         ));
     }
     match provider_id {
+        "codex" if master => {
+            // One complete table replaces a conflicting user OMT entry (including
+            // URL/env fields). Values are TOML literals, never shell fragments.
+            let command = serde_json::to_string(&omt_path.display().to_string()).unwrap();
+            let args = serde_json::json!([
+                "--runtime-dir",
+                runtime_dir.display().to_string(),
+                "--actor",
+                format!("master:{exec_id}"),
+                "mcp"
+            ]);
+            Ok(McpInjection::ConfigArgs {
+                spawn_args: vec!["-c".into(), format!(
+                    "mcp_servers.omt-exec={{command = {command}, args = {args}, required = true, env_vars = [\"OMT_MASTER_EXEC\", \"OMT_RUNTIME_DIR\"]}}"
+                )],
+            })
+        }
+        "codex" => Err("Codex MCP 注入仅支持交互主控".into()),
         "claude" => prepare_claude(omt_path, runtime_dir, exec_id, master),
         "opencode" => {
             let value = serde_json::json!({
@@ -929,6 +947,41 @@ fn sweep_spec_crash_residue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_master_injection_is_required_explicit_and_master_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let omt = tmp.path().join("omt 'quoted\\ binary");
+        std::fs::write(&omt, "fake").unwrap();
+        let injection =
+            prepare_with_role(&omt, tmp.path(), tmp.path(), "codex", "exec-c", false, true)
+                .expect("Codex master must receive OMT MCP configuration");
+        let McpInjection::ConfigArgs { spawn_args } = injection else {
+            panic!("parameter-only injection expected")
+        };
+        assert_eq!(spawn_args[0], "-c");
+        assert!(spawn_args[1].starts_with("mcp_servers.omt-exec="));
+        for expected in [
+            "required = true",
+            "--runtime-dir",
+            "master:exec-c",
+            "OMT_MASTER_EXEC",
+            "OMT_RUNTIME_DIR",
+        ] {
+            assert!(spawn_args[1].contains(expected), "missing {expected}");
+        }
+        assert!(!spawn_args[1].contains("REMOTE_TOKEN"));
+        assert!(prepare_with_role(
+            &omt,
+            tmp.path(),
+            tmp.path(),
+            "codex",
+            "exec-c",
+            false,
+            false
+        )
+        .is_err());
+    }
 
     /// U14A C1：ConfigArgs——无文件的参数注入（codex 的 `-c` 形态，C4
     /// 接入）。spawn_args 原样给出；release 与启动 sweep 都是空操作

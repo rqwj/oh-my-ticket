@@ -14,6 +14,9 @@ mod local_impl;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = codex_master_entry(&args) {
+        std::process::exit(code);
+    }
     if let Some(code) = exec_hook_entry(&args) {
         std::process::exit(code);
     }
@@ -24,6 +27,33 @@ fn main() {
         omt_runtime::paths::resolve(omt_runtime::cli::runtime_dir_arg(&args).as_deref());
     let local = local_impl::LocalImpl::new(runtime_dir);
     std::process::exit(omt_runtime::cli::real_run_code_with(Some(&local)));
+}
+
+/// Only the canonical hidden invocation is accepted. Reuse the shim's strict
+/// ID/runtime parser, without changing domain CLI dispatch or daemon linkage.
+fn codex_master_entry(args: &[String]) -> Option<i32> {
+    let index = if args.first().map(String::as_str) == Some("--runtime-dir") {
+        2
+    } else {
+        0
+    };
+    if args.get(index).map(String::as_str) != Some("codex-master") {
+        return None;
+    }
+    let mut rewritten = args.to_vec();
+    rewritten[index] = "exec-shim".into();
+    Some(match omt_runtime::cli::parse_exec_shim(&rewritten) {
+        omt_runtime::cli::ExecShimParse::Target(target) => omt_exec::codex_master::run(
+            &target.runtime_dir,
+            &target.home_id,
+            &target.agent_id,
+            &target.exec_id,
+        ),
+        _ => {
+            eprintln!("invalid codex-master invocation");
+            omt_runtime::cli::EXIT_USAGE
+        }
+    })
 }
 
 /// `omt [--runtime-dir <d>] exec-shim <homeId> <agentId> <execId>`：每 exec
@@ -40,6 +70,20 @@ fn exec_hook_entry(args: &[String]) -> Option<i32> {
             Some(EXIT_USAGE)
         }
         ExecHookParse::Target(target) => {
+            if target.hook == "codex-context" {
+                return Some(
+                    match omt_exec::codex_master::hook_context(&target.runtime_dir) {
+                        Ok(value) => {
+                            println!("{value}");
+                            0
+                        }
+                        Err(reason) => {
+                            eprintln!("{reason}");
+                            omt_runtime::cli::EXIT_PROBLEM
+                        }
+                    },
+                );
+            }
             if target.hook != "session-start" {
                 eprintln!("unknown exec hook: {}", target.hook);
                 return Some(EXIT_USAGE);

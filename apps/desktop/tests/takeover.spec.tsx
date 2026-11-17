@@ -279,6 +279,27 @@ describe('U13 AgentsPanel：进入会话', () => {
     await waitFor(() => expect(onResumeAgent).toHaveBeenCalledWith(idle))
   })
 
+  it('U17: master availability does not enable worker continuation or takeover', async () => {
+    invokeMock.mockImplementation((cmd: string) => Promise.resolve(cmd === 'harness_list' ? {
+      harnesses: [{
+        id: 'codex', label: 'Codex', installed: true, detectedPath: '/fake/codex', detectedVersion: 'test',
+        enabled: true, binarySource: 'detected', manualPath: null, state: 'ready', unattendedFlag: [],
+        masterUnsupported: null, workerUnsupported: 'Codex worker 尚未验收', takeoverUnsupported: 'Codex 接管尚未验收',
+      }],
+    } : {}))
+    const agent = makeAgent('a-u17', 'exec-u17', { harness: 'codex' })
+    const onTakeoverAgent = vi.fn()
+    const onResumeAgent = vi.fn()
+    await renderPanel({ agents: [agent], selectedAgentId: agent.id, onTakeoverAgent, onResumeAgent })
+    await waitFor(() => expect(entryOf(agent).title).toContain('Codex 接管尚未验收'))
+    expect(entryOf(agent)).toBeDisabled()
+    fireEvent.click(entryOf(agent))
+    expect(screen.queryByRole('button', { name: '继续执行' })).toBeNull()
+    expect(screen.getByText('Codex worker 尚未验收')).toBeTruthy()
+    expect(onTakeoverAgent).not.toHaveBeenCalled()
+    expect(onResumeAgent).not.toHaveBeenCalled()
+  })
+
   it('接管中——行显示「接管中」标注，不给进入会话；面板按 interactive 切为终端', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const takeoverAgent = makeAgent('a-tk', 'exec-tk', {

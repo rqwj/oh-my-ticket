@@ -319,7 +319,7 @@ describe('执行弹窗 Agent 定向派发 (U11)', () => {
     title: null,
     harness: 'omp',
     status: 'exited',
-    attachment: 'none',
+    attachment: 'detached',
     lastExecId: 'exec-1',
     lastSessionId: 'ses_prev',
     execs: [{ execId: 'exec-1', model: 'kimi-coding/k3' }],
@@ -570,6 +570,55 @@ describe('U6 同节点运行中三选项', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看运行中 Agent' }))
     expect(props.onSelectExistingAgent).toHaveBeenCalledWith('a1')
     expect(props.onClose).toHaveBeenCalled()
+  })
+
+  it.each(['view', 'append'])('Codex-only 设置仍可操作已有 Pending run：%s', async action => {
+    const props = await renderDialog(
+      {
+        nodes: [{ id: 'T-1', type: 'ticket', title: '登录修复', status: 'open', priority: 0 }],
+        agents: [makeAgent('a1', { execs: [makeExec('exec-a1', 'RUN-1')] })],
+      },
+      invokeRoutesOf(conflictRoutes('pending', [{ nodeId: 'T-9' }]), [codexMasterOnly()]),
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看运行中 Agent' })).toBeTruthy())
+    expect(screen.queryByRole('button', { name: '配置 Harness' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '派发' })).toBeNull()
+    const append = screen.getByRole('button', { name: '追加到该 Agent 当前 run' }) as HTMLButtonElement
+    expect(append.disabled).toBe(false)
+    fireEvent.click(action === 'append' ? append : screen.getByRole('button', { name: '查看运行中 Agent' }))
+    await waitFor(() => expect(props.onSelectExistingAgent).toHaveBeenCalledWith('a1'))
+    expect(props.onClose).toHaveBeenCalled()
+    expect(props.startDispatch).not.toHaveBeenCalled()
+    const appendCalls = invokeMock.mock.calls.filter(c => c[0] === 'omt_call' && c[1].method === 'run/add-members')
+    if (action === 'append') {
+      expect(appendCalls).toHaveLength(1)
+      expect(appendCalls[0][1].params).toMatchObject({ homeId: 'h1', runId: 'RUN-1', nodeIds: ['T-1'] })
+    } else {
+      expect(appendCalls).toHaveLength(0)
+    }
+  })
+
+  it('切换节点后丢弃旧节点尚未返回的 run detail', async () => {
+    const { ExecutionDialog } = await import('../src/ExecutionDialog')
+    let resolveRun!: (value: unknown) => void
+    const routes = conflictRoutes('pending')
+    routes['node/get'] = (_method, params) => ({ runs: params.nodeId === 'T-1' ? [{ runId: 'RUN-1' }] : [] })
+    routes['run/get'] = () => new Promise(resolve => { resolveRun = resolve })
+    invokeMock.mockImplementation(invokeRoutesOf(routes))
+    const props: DialogProps = {
+      home: homeOf(), nodeId: 'T-1', nodeTitle: '旧节点', nodes: [],
+      agents: [makeAgent('a1', { execs: [makeExec('exec-a1', 'RUN-1')] })],
+      startDispatch: vi.fn(), onClose: vi.fn(), onDispatched: vi.fn(),
+      onSelectExistingAgent: vi.fn(), onOpenHarnessSettings: vi.fn(),
+    }
+    const { rerender } = render(<ExecutionDialog {...props} />)
+    await waitFor(() => expect(resolveRun).toBeTypeOf('function'))
+    rerender(<ExecutionDialog {...props} nodeId="T-2" nodeTitle="新节点" />)
+    await act(async () => {
+      resolveRun({ run: { status: 'pending' }, items: [] })
+    })
+    expect(screen.queryByRole('button', { name: '查看运行中 Agent' })).toBeNull()
+    expect(screen.getByRole('button', { name: '派发' })).toBeTruthy()
   })
 })
 
@@ -1123,7 +1172,7 @@ function makeAgentRecord(
     title: null,
     harness,
     status: 'exited',
-    attachment: 'none',
+    attachment: 'detached',
     lastExecId: `exec-${id}-0`,
     lastSessionId: execs.some(e => e.mode === 'interactive') ? `ses-${id}` : null,
     parent: null,
@@ -1144,3 +1193,48 @@ function makeAgentRecord(
     })),
   }
 }
+
+const codexMasterOnly = () => harnessWire({
+  id: 'codex', label: 'Codex', masterUnsupported: null,
+  workerUnsupported: 'Codex worker 尚未验收', takeoverUnsupported: 'Codex 接管尚未验收',
+})
+
+describe('U17 worker capability', () => {
+  it.each([undefined, 'codex'])('skips master-only first/default harness (%s)', async defaultHarness => {
+    await renderDialog({}, invokeRoutesOf(baseDialogRoutes({ defaultHarness }), [codexMasterOnly(), harnessWire()]))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    expect((screen.getByRole('option', { name: /Codex/ }) as HTMLOptionElement).disabled).toBe(true)
+  })
+
+  it('shows reason and no dispatch when only master harness is enabled', async () => {
+    await renderDialog({}, invokeRoutesOf(baseDialogRoutes(), [codexMasterOnly()]))
+    await waitFor(() => expect(screen.getByText(/Codex worker 尚未验收/)).toBeTruthy())
+    expect(screen.queryByRole('button', { name: '派发' })).toBeNull()
+  })
+
+  it('skips an unsupported bound agent and explains the fallback', async () => {
+    const agent = makeAgent('codex-bound', { harness: 'codex', status: 'exited', attachment: 'detached' })
+    const routes = invokeRoutesOf(baseDialogRoutes(), [codexMasterOnly(), harnessWire()])
+    await renderDialog({ agents: [agent], nodes: [{ id: 'T-1', type: 'ticket', title: 'test', status: 'open', priority: 0 }] }, async (cmd, args) => cmd === 'bindings_get'
+      ? { bindings: { 'T-1': agent.id }, parseFailed: false }
+      : routes(cmd, args))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    expect(screen.getByText(/绑定 Agent 的 harness 不可用于 worker/).textContent).toContain('Codex worker 尚未验收')
+    expect(screen.queryByText(/将派发至/)).toBeNull()
+  })
+
+  it('rejects manual and directed agent selection even when a disabled option is forced', async () => {
+    const agent = makeAgent('codex-idle', { harness: 'codex', status: 'exited', attachment: 'detached' })
+    const props = await renderDialog({ agents: [agent] }, invokeRoutesOf(baseDialogRoutes({ approvalAck: { codex: true, omp: true } }), [codexMasterOnly(), harnessWire()]))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    const agentOption = screen.getByRole('option', { name: /codex.*新开/ })
+    expect((agentOption as HTMLOptionElement).disabled).toBe(true)
+    for (const value of ['codex', `agent:${agent.id}`]) {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value } })
+      const submit = screen.getByRole('button', { name: '派发' })
+      expect((submit as HTMLButtonElement).disabled).toBe(true)
+      fireEvent.click(submit)
+    }
+    expect(props.startDispatch).not.toHaveBeenCalled()
+  })
+})
