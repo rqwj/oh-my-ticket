@@ -148,10 +148,13 @@ pub struct ExecRecord {
     #[serde(default)]
     pub role: ExecRole,
     /// KTD4/R13：harness 当前的会话引用（claude `--resume` 等续接句柄；TUI 内
-    /// `/clear`、`/resume` 切换会话时由 U7 的 hook 更新）。与
+    /// `/clear`、`/resume` 切换时由可信 hook 或 U18 专属协议更新）。与
     /// harness_session_id（终态归档的上次会话）分开：恢复用最新观察值。
     #[serde(default)]
     pub harness_session_ref: Option<String>,
+    /// U18：Codex 协议选择与独立存储校验分别记录。
+    #[serde(default)]
+    pub codex_session: Option<crate::codex_session::SessionState>,
     /// KTD18/R23：接管 exec 结束后待用户裁决 ticket 状态（裁决完成或节点已
     /// 删除后清除；桌面端下次打开/刷新 agents 时弹裁决对话框）。
     #[serde(default)]
@@ -313,6 +316,9 @@ pub fn set_harness_session_ref(
 ) -> Result<bool, String> {
     if session_ref.trim().is_empty() {
         return Err("session ref 不能为空".into());
+    }
+    if get_agent(runtime_dir, home_id, agent_id)?.is_some_and(|agent| agent.harness == "codex") {
+        return Err("Codex 会话引用只能由已认证协议更新".into());
     }
     // F-TERM-57 / F-TERM-137：`update_exec` 把「值未变化」和「exec 未找到」
     // 都返回 false，而 hook 上报的 session_id 常常就是预分配的 `--session-id`

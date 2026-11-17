@@ -30,6 +30,7 @@ import {
   ConfirmStopAllButton,
   ConfirmStopButton,
   describeFailure,
+  codexResumeIssue,
 } from './agentUi'
 import { TranscriptView } from './TranscriptView'
 import { TerminalPane, type TerminalConn } from './TerminalPane'
@@ -92,6 +93,8 @@ export function derivedTerminalConn(
   // 再选中时按 attached attach 得到 stale，又把正常退出误报成「无法恢复」。
   const terminal = agent.status === 'exited' || agent.status === 'killed' || agent.status === 'failed'
   if (terminal) {
+    // U18：不可恢复时不投影 exit，避免迟到的 stale 回应把状态改回正常退出。
+    if (codexResumeIssue(agent)) return { conn: 'unrecoverable', exit: undefined }
     // F-TERM-90：killReason 只把 user（用户主动停止）算正常退出，其余
     //（maxduration / external-N / orphan 的 SIGKILL 等）都是异常终止；
     // agent 记录的 failed（含 exitCode null、failureDetail 形态）同理。
@@ -1323,6 +1326,7 @@ export function AgentsPanel({
       </div>
       <div className="agents-transcript">
         {resumeError && <p className="error-banner">{resumeError}</p>}
+        {selected && codexResumeIssue(selected) && <p className="error-banner">{codexResumeIssue(selected)}</p>}
         {stopError && <p className="error-banner">{stopError}</p>}
         {/* A8：终端分支的发起方（transcript 分支在 t-header 的文字槽里） */}
         {selected && selectedExec && selectedExec.mode === 'interactive'

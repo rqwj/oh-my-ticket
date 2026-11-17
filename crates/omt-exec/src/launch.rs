@@ -112,18 +112,16 @@ pub(crate) fn ensure_execution_supported(
     Ok(())
 }
 
-fn ensure_resume_supported(harness: &str) -> Result<(), String> {
-    if harness == "codex" {
-        return Err("Codex 会话恢复尚未支持；请新建主控终端".into());
-    }
-    Ok(())
+pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
+    start_inner(rpc, req, false)
 }
 
-pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
+fn start_inner(
+    rpc: DaemonRpc<'_>,
+    req: &LaunchRequest<'_>,
+    resume_prevalidated: bool,
+) -> Result<ExecStartOutcome, String> {
     ensure_execution_supported(&req.mode, req.role, req.harness)?;
-    if req.resume_session.is_some() {
-        ensure_resume_supported(req.harness)?;
-    }
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }
@@ -158,6 +156,11 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         // 调用方已读好放进来
         None => req.max_duration,
     };
+    if req.harness == "codex" && !resume_prevalidated {
+        if let Some(reference) = req.resume_session {
+            crate::codex_session::probe(runtime_dir, req.home_path, reference)?;
+        }
+    }
     // Q-6：跨进程派发锁——并发计数与登记、spawn_shim、身份记录同在锁内；
     // wait_ready 之前释放（§39：锁不再覆盖 30s 就绪等待）
     let launch_lock = omt_harness::atomic_json::lock_exclusive(
@@ -356,11 +359,43 @@ pub fn resume_terminal(
         role,
         &agent.harness,
     )?;
-    ensure_resume_supported(&agent.harness)?;
-    let session_ref = exec
-        .harness_session_ref
-        .clone()
-        .or_else(|| agent.last_session_id.clone());
+    let session_ref = if agent.harness == "codex" {
+        if agent.last_exec_id.as_deref() != Some(exec_id)
+            || exec.mode != agents::ExecMode::Interactive
+        {
+            return Err("Codex 只能恢复当前交互主控 exec".into());
+        }
+        Some(crate::codex_session::reference(exec)?.to_string())
+    } else {
+        exec.harness_session_ref
+            .clone()
+            .or_else(|| agent.last_session_id.clone())
+    };
+    let _reservation = if agent.harness == "codex" {
+        let reference = session_ref.as_deref().ok_or("Codex 当前会话引用缺失")?;
+        if let Err(error) = crate::codex_session::probe(runtime_dir, home_path, reference) {
+            // U18：不改变选择/版本，也不覆盖并发写入的新结果。
+            agents::update_exec(runtime_dir, home_id, agent_id, exec_id, |current| {
+                if current.codex_session == exec.codex_session
+                    && current.harness_session_ref == exec.harness_session_ref
+                {
+                    if let Some(state) = current.codex_session.as_mut() {
+                        state.persistence = crate::codex_session::Persistence::Unavailable;
+                        state.diagnostic = Some("preflightFailed".into());
+                    }
+                }
+            })?;
+            return Err(error);
+        }
+        Some(crate::codex_session::ResumeGuard::acquire(
+            runtime_dir,
+            home_id,
+            agent_id,
+            exec,
+        )?)
+    } else {
+        None
+    };
     // shim 仍存活 → 先停止并等 finalize（快路径：已终态直接跳过）
     if crate::control::shim_alive(exec) {
         let _ = crate::control::stop_exec_signaled(runtime_dir, exec_id)?;
@@ -377,7 +412,12 @@ pub fn resume_terminal(
                     | agents::AgentRecordStatus::Failed
                     | agents::AgentRecordStatus::Killed
             );
-            if settled {
+            let dead = agent
+                .execs
+                .iter()
+                .find(|e| e.exec_id == exec_id)
+                .is_some_and(|e| !crate::control::shim_alive(e));
+            if settled && (agent.harness != "codex" || dead) {
                 break;
             }
             if Instant::now() >= deadline {
@@ -386,7 +426,7 @@ pub fn resume_terminal(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    start(
+    start_inner(
         rpc,
         &LaunchRequest {
             runtime_dir,
@@ -412,6 +452,7 @@ pub fn resume_terminal(
             role,
             master_dispatch: false,
         },
+        true,
     )
 }
 
@@ -628,7 +669,7 @@ fn wait_ready(
 /// `CLAUDE_CODE_OAUTH_TOKEN` 等）一并吞掉，从终端启动桌面端时它们对该
 /// harness 是有效配置。OMT 经 interactive_env 的注入（如
 /// `CLAUDE_CODE_NO_FLICKER`）同样不在清单内。
-fn is_host_session_env(key: &str) -> bool {
+pub(crate) fn is_host_session_env(key: &str) -> bool {
     matches!(
         key,
         "CLAUDECODE"
@@ -1024,10 +1065,7 @@ mod policy_gate_tests {
         request.role = crate::agents::ExecRole::Master;
         request.resume_session = Some("thread-ref");
         let err = start(&rpc, &request).unwrap_err();
-        assert!(
-            err.contains("会话恢复尚未支持") && err.contains("请新建主控终端"),
-            "{err}"
-        );
+        assert!(err.contains("Codex") && err.contains("预检"), "{err}");
     }
 
     #[test]

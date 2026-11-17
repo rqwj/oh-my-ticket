@@ -51,6 +51,7 @@ impl TestEnvironment {
             "OMT_HOME",
             "SHELL",
             "CODEX_THREAD_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
             "OMT_CODEX_REMOTE_TOKEN",
         ];
         let previous = keys
@@ -100,7 +101,11 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         ctx.runtime_dir = ctx.dir.path().join("runtime ' with\\ spaces");
-        ctx.home = ctx.dir.path().join("home");
+        ctx.home = ctx.dir.path().join(if mode == "u18_worker" {
+            "workspace/.omt"
+        } else {
+            "home"
+        });
         ctx.global_home = ctx.dir.path().join("global");
         std::fs::create_dir_all(&ctx.home).unwrap();
         std::fs::create_dir_all(&ctx.global_home).unwrap();
@@ -190,6 +195,73 @@ impl Fixture {
         }
         let daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
         assert!(common::wait_for_descriptor(&ctx.runtime_dir, Duration::from_secs(10)).is_some());
+        if mode == "u18_worker" {
+            let worker = ctx.dir.path().join("fake-pi");
+            std::fs::write(&worker, "#!/bin/sh\nexec sleep 120\n").unwrap();
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+            omt_harness::harness::upsert_config(
+                &ctx.runtime_dir,
+                "pi",
+                HarnessUserConfig {
+                    enabled: true,
+                    binary: BinarySource::Manual {
+                        path: worker.display().to_string(),
+                    },
+                    extra_args: vec![],
+                    env: Default::default(),
+                },
+            )
+            .unwrap();
+            std::fs::create_dir_all(ctx.runtime_dir.join("exec")).unwrap();
+            std::fs::write(
+                ctx.runtime_dir.join("exec/desktop.json"),
+                r#"{"terminalMasterDispatch":true}"#,
+            )
+            .unwrap();
+            omt_exec::rail::save(&ctx.runtime_dir, std::slice::from_ref(&ctx.home)).unwrap();
+            let mut parent = String::new();
+            for kind in ["epic", "story", "ticket"] {
+                let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_omt"));
+                command.args([
+                    "--runtime-dir",
+                    ctx.runtime_dir_str(),
+                    "--home",
+                    ctx.home_str(),
+                    "create",
+                    "--type",
+                    kind,
+                    "--title",
+                    "U18 worker lifecycle",
+                ]);
+                if !parent.is_empty() {
+                    command.args(["--parent", &parent]);
+                }
+                let result = command.output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                parent = serde_json::from_slice::<Value>(&result.stdout).unwrap()["node"]["nodeId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            }
+            let descriptor = common::Descriptor::read(&ctx.runtime_dir).unwrap();
+            let mut client = common::TestClient::connect(&descriptor.endpoint).unwrap();
+            let response = client
+                .call(
+                    "handshake/request",
+                    json!({"protocolVersion":"1.0","client":{"kind":"cli","name":"u18-test"}}),
+                )
+                .unwrap();
+            std::fs::write(
+                evidence.join("worker-task.json"),
+                json!({"homeId":response["homes"][0]["homeId"],"nodeId":parent,"harness":"pi"})
+                    .to_string(),
+            )
+            .unwrap();
+        }
         let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
         let outcome = omt_exec::launch::start(
             &|_: &str, _: Value| Ok(json!({})),
@@ -311,7 +383,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = omt_exec::control::stop_exec(&self.ctx.runtime_dir, &self.outcome.exec_id);
+        let current = self
+            .agent()
+            .last_exec_id
+            .unwrap_or_else(|| self.outcome.exec_id.clone());
+        let _ = omt_exec::control::stop_exec(&self.ctx.runtime_dir, &current);
         let deadline = Instant::now() + Duration::from_secs(15);
         while self
             .agent()
@@ -340,8 +416,298 @@ impl Drop for Fixture {
                 }
             }
         }
+        if let Ok(text) = std::fs::read_to_string(self.evidence.join("worker-result.json")) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(id) = value["execId"].as_str() {
+                    let _ = omt_exec::control::stop_exec(&self.ctx.runtime_dir, id);
+                }
+            }
+        }
         self.daemon.take();
     }
+}
+
+#[test]
+fn codex_current_reference_is_observed_before_any_turn() {
+    let fixture = Fixture::start("normal", None);
+    fixture.evidence("ready.json");
+    let agent = fixture.terminal();
+    assert_eq!(
+        agent.execs.last().unwrap().harness_session_ref.as_deref(),
+        Some("do-not-persist-u17")
+    );
+    let state = serde_json::to_value(agent.execs.last().unwrap()).unwrap();
+    assert_eq!(state["codexSession"]["selection"], "selected");
+    assert_eq!(state["codexSession"]["persistence"], "unverified");
+    // The generic hook route must never be able to forge Codex protocol state.
+    assert!(omt_exec::agents::set_harness_session_ref(
+        &fixture.ctx.runtime_dir,
+        "h_test",
+        &agent.id,
+        &fixture.outcome.exec_id,
+        "forged-hook-reference"
+    )
+    .is_err());
+}
+
+fn resume(fixture: &Fixture) -> Result<omt_exec::executor::ExecStartOutcome, String> {
+    let agent = fixture.agent();
+    omt_exec::launch::resume_terminal(
+        &|_, _| Ok(json!({})),
+        &fixture.ctx.runtime_dir,
+        Path::new(env!("CARGO_BIN_EXE_omt")),
+        "h_test",
+        &fixture.ctx.home,
+        &agent.id,
+        agent.last_exec_id.as_deref().unwrap(),
+        80,
+        24,
+        None,
+    )
+}
+
+#[test]
+fn codex_exact_current_thread_resumes_twice_and_old_shim_is_dead() {
+    let fixture = Fixture::start("u18_saved", None);
+    let first_ref = fixture.evidence("ready.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(fixture.evidence.join("switch"), "").unwrap();
+    let reference = fixture.evidence("switched.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first_ref, reference);
+    let mut children = Vec::new();
+    for (id, parent) in [
+        ("own-child", Some(fixture.outcome.agent_id.clone())),
+        ("other-child", None),
+    ] {
+        let child = omt_exec::agents::register_agent(
+            &fixture.ctx.runtime_dir,
+            "h_test",
+            "pi",
+            omt_exec::agents::NewExec {
+                exec_id: id.into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: parent.map(|agent_id| omt_exec::agents::AgentParent {
+                    home_id: "h_test".into(),
+                    agent_id,
+                }),
+                mode: omt_exec::agents::ExecMode::Headless,
+                role: ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        omt_exec::agents::update_agent_status(
+            &fixture.ctx.runtime_dir,
+            "h_test",
+            &child.id,
+            AgentRecordStatus::Exited,
+            omt_exec::agents::AgentAttachment::None,
+        )
+        .unwrap();
+        children.push(child);
+    }
+    std::fs::write(
+        fixture.evidence.join("children.json"),
+        json!({"own":"own-child","other":"other-child"}).to_string(),
+    )
+    .unwrap();
+    for iteration in 1..=2 {
+        let before = fixture.agent();
+        let old = before.execs.last().unwrap().clone();
+        std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+        let outcome = resume(&fixture).unwrap();
+        assert_eq!(outcome.agent_id, before.id);
+        assert_ne!(outcome.exec_id, old.exec_id);
+        assert!(!omt_exec::control::shim_alive(&old));
+        assert_eq!(fixture.evidence("ready.json")["reference"], reference);
+        let current = fixture.agent();
+        assert_eq!(current.execs.len(), iteration + 1);
+        assert_eq!(current.execs.last().unwrap().role, ExecRole::Master);
+        assert_eq!(
+            current.execs.last().unwrap().harness_session_ref.as_deref(),
+            Some(reference.as_str())
+        );
+        assert_eq!(
+            fixture.evidence("probe.json")["calls"],
+            json!(["initialize", "initialized", "thread/read"])
+        );
+        let checks = fixture.evidence(&format!("children-{}.json", outcome.exec_id));
+        assert_ne!(checks["3"]["result"]["isError"], true, "{checks}");
+        assert_ne!(checks["4"]["result"]["isError"], true, "{checks}");
+        assert_eq!(checks["5"]["result"]["isError"], true, "{checks}");
+        assert!(
+            checks["5"].to_string().contains("POLICY_DENIED")
+                && checks["5"]
+                    .to_string()
+                    .contains("只能停止自己派出的子 agent"),
+            "{checks}"
+        );
+        assert_ne!(checks["6"]["result"]["isError"], true, "{checks}");
+        assert_eq!(
+            omt_exec::agents::get_agent(&fixture.ctx.runtime_dir, "h_test", &children[0].id)
+                .unwrap()
+                .unwrap()
+                .parent,
+            children[0].parent
+        );
+    }
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+}
+
+#[test]
+fn codex_auxiliary_contradiction_fails_before_exact_resume_or_turn_side_effects() {
+    let fixture = Fixture::start("u18_saved", None);
+    fixture.evidence("ready.json");
+    std::fs::write(fixture.evidence.join("aux-contradiction"), "").unwrap();
+    let outcome = resume(&fixture).unwrap();
+    assert_ne!(outcome.exec_id, fixture.outcome.exec_id);
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Failed);
+    assert_eq!(
+        fixture.evidence("aux-contradiction-sent.json")["ephemeral"],
+        false
+    );
+    assert!(!fixture
+        .evidence
+        .join("aux-contradiction-accepted.json")
+        .exists());
+    assert!(!fixture.evidence.join("aux-primary-turn.json").exists());
+}
+
+#[test]
+fn codex_auxiliary_capacity_reuses_closed_slots_and_preserves_primary_bridge() {
+    let fixture = Fixture::start("u18_aux_lifecycle", None);
+    let evidence = fixture.evidence("aux-lifecycle.json");
+    assert_eq!(
+        evidence,
+        json!({"reused":70,"active":64,"locallyRejected":true})
+    );
+    assert!(!fixture
+        .evidence
+        .join("aux-overflow-forwarded.json")
+        .exists());
+    assert_eq!(fixture.evidence("aux-primary-turn.json")["forwarded"], true);
+    let reference = fixture.evidence("ready.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        fixture
+            .agent()
+            .execs
+            .last()
+            .unwrap()
+            .harness_session_ref
+            .as_deref(),
+        Some(reference.as_str())
+    );
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+}
+
+#[test]
+fn codex_probe_strips_configured_only_host_identity_and_preserves_provider_auth() {
+    let fixture = Fixture::start("u18_saved", None);
+    fixture.evidence("ready.json");
+    // U18/评审#6：两个宿主标记仅来自配置，证据只保留布尔值。
+    for key in ["CODEX_THREAD_ID", "CLAUDE_CODE_MESSAGING_TOKEN"] {
+        std::env::remove_var(key);
+        assert!(std::env::var_os(key).is_none());
+    }
+    let mut config = omt_harness::harness::load_configs(&fixture.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    for (key, value) in [
+        ("CODEX_THREAD_ID", "fake-configured-thread"),
+        (
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "fake-configured-message-token",
+        ),
+        ("OPENAI_API_KEY", "fake-provider-auth"),
+    ] {
+        config.env.insert(key.into(), value.into());
+    }
+    omt_harness::harness::upsert_config(&fixture.ctx.runtime_dir, "codex", config).unwrap();
+    std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+    resume(&fixture).unwrap();
+    fixture.evidence("ready.json");
+    let probe = fixture.evidence("probe.json");
+    assert_eq!(probe["hostThread"], false);
+    assert_eq!(probe["hostMessaging"], false);
+    assert_eq!(probe["providerAuth"], true);
+    assert_eq!(probe["worker"], false);
+    assert_eq!(probe["master"], false);
+    assert_eq!(probe["token"], false);
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+}
+
+#[test]
+fn codex_empty_or_unavailable_thread_preserves_live_exec_and_can_retry() {
+    let fixture = Fixture::start("u18_empty", None);
+    let reference = fixture.evidence("ready.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = fixture.agent();
+    let error = resume(&fixture).unwrap_err();
+    assert!(error.contains("尚未保存"), "{error}");
+    let after = fixture.agent();
+    assert_eq!(before.execs.len(), after.execs.len());
+    assert!(omt_exec::control::shim_alive(after.execs.last().unwrap()));
+    assert_eq!(
+        after.execs.last().unwrap().harness_session_ref,
+        before.execs.last().unwrap().harness_session_ref
+    );
+    assert!(!error.contains("SECRET_PROVIDER_ERROR"));
+    let probe = fixture.evidence("probe.json");
+    assert_eq!(probe["worker"], false);
+    assert_eq!(probe["master"], false);
+    assert_eq!(probe["token"], false);
+    assert!(!pid_alive(probe["pid"].as_i64().unwrap()));
+    // Persistence can change later; a failed probe must not permanently disable retry.
+    std::fs::write(
+        fixture.evidence.join("saved.json"),
+        json!([reference]).to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+    resume(&fixture).unwrap();
+    fixture.evidence("ready.json");
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+}
+
+#[test]
+fn codex_resume_error_is_failed_even_when_native_tui_exits_zero() {
+    let fixture = Fixture::start("u18_saved", None);
+    fixture.evidence("ready.json");
+    std::fs::write(fixture.evidence.join("resume-fail"), "").unwrap();
+    let outcome = resume(&fixture).unwrap();
+    assert_ne!(outcome.exec_id, fixture.outcome.exec_id);
+    let agent = fixture.terminal();
+    assert_eq!(agent.status, AgentRecordStatus::Failed, "{agent:?}");
+    assert_eq!(
+        agent
+            .execs
+            .last()
+            .unwrap()
+            .codex_session
+            .as_ref()
+            .unwrap()
+            .diagnostic
+            .as_deref(),
+        Some("selectionFailed")
+    );
 }
 
 #[test]
@@ -408,7 +774,10 @@ fn codex_native_pty_mcp_context_and_auth_roundtrip() {
     let agent = fixture.terminal();
     assert_eq!(agent.status, AgentRecordStatus::Exited, "{agent:?}");
     assert!(agent.last_session_id.is_none());
-    assert!(agent.execs.last().unwrap().harness_session_ref.is_none());
+    assert_eq!(
+        agent.execs.last().unwrap().harness_session_ref.as_deref(),
+        Some("do-not-persist-u17")
+    );
     let dir = omt_exec::layout::agent_dir(
         &fixture.ctx.runtime_dir,
         "h_test",
@@ -423,10 +792,7 @@ fn codex_native_pty_mcp_context_and_auth_roundtrip() {
                 !text.contains("ENV_VALUE_MUST_NOT_LEAK_731"),
                 "environment value leaked"
             );
-            assert!(
-                !text.contains("do-not-persist-u17"),
-                "unverified session ref persisted"
-            );
+
             use sha2::{Digest, Sha256};
             for candidate in text
                 .as_bytes()
@@ -721,4 +1087,305 @@ fn codex_review_shim_death_during_supervisor_shutdown_reaps_group() {
         "grandchild survived shim death during supervisor shutdown"
     );
     fixture.assert_children_gone();
+}
+
+#[test]
+fn codex_two_masters_in_one_workspace_keep_independent_references() {
+    let fixture = Fixture::start("u18_saved", None);
+    let first = fixture.evidence("ready.json")["reference"].clone();
+    let second_evidence = fixture.ctx.dir.path().join("second-evidence");
+    std::fs::create_dir_all(&second_evidence).unwrap();
+    let mut config = omt_harness::harness::load_configs(&fixture.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    config.env.insert(
+        "OMT_U17_EVIDENCE".into(),
+        second_evidence.display().to_string(),
+    );
+    omt_harness::harness::upsert_config(&fixture.ctx.runtime_dir, "codex", config).unwrap();
+    let second = omt_exec::launch::start(
+        &|_, _| Ok(json!({})),
+        &omt_exec::launch::LaunchRequest {
+            runtime_dir: &fixture.ctx.runtime_dir,
+            omt_bin: Path::new(env!("CARGO_BIN_EXE_omt")),
+            home_id: "h_test",
+            home_path: &fixture.ctx.home,
+            target: omt_exec::executor::LaunchTarget::Workspace,
+            origin: omt_exec::policy::LaunchOrigin::Desktop,
+            harness: "codex",
+            unattended: false,
+            model: None,
+            resume_session: None,
+            target_agent_id: None,
+            parent: None,
+            max_duration: None,
+            mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
+            role: ExecRole::Master,
+            master_dispatch: false,
+        },
+    )
+    .unwrap();
+    struct Stop<'a>(&'a Path, String);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = omt_exec::control::stop_exec(self.0, &self.1);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline
+                && omt_exec::control::find_exec(self.0, &self.1)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| omt_exec::control::shim_alive(&e.exec))
+            {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+    let _stop = Stop(&fixture.ctx.runtime_dir, second.exec_id.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !second_evidence.join("ready.json").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let a = fixture.agent();
+    let b = omt_exec::agents::get_agent(&fixture.ctx.runtime_dir, "h_test", &second.agent_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(a.id, b.id);
+    assert_ne!(a.last_exec_id, b.last_exec_id);
+    assert_ne!(
+        a.execs.last().unwrap().harness_session_ref,
+        b.execs.last().unwrap().harness_session_ref
+    );
+    assert_eq!(
+        serde_json::to_value(&a.execs.last().unwrap().harness_session_ref).unwrap(),
+        first
+    );
+    assert!(omt_exec::control::shim_alive(a.execs.last().unwrap()));
+    assert!(omt_exec::control::shim_alive(b.execs.last().unwrap()));
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+}
+
+#[test]
+fn codex_dispatched_real_fake_worker_survives_two_resumes_and_owned_stop() {
+    let fixture = Fixture::start("u18_worker", None);
+    fixture.evidence("ready.json");
+    let worker = fixture.evidence("worker-result.json");
+    let exec_id = worker["execId"].as_str().unwrap();
+    let initial = omt_exec::control::find_exec(&fixture.ctx.runtime_dir, exec_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        initial.agent.parent,
+        Some(omt_exec::agents::AgentParent {
+            home_id: "h_test".into(),
+            agent_id: fixture.outcome.agent_id.clone()
+        })
+    );
+    assert!(omt_exec::control::shim_alive(&initial.exec));
+    for iteration in 1..=2 {
+        if iteration == 2 {
+            std::fs::write(fixture.evidence.join("stop-worker"), "").unwrap();
+        }
+        std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+        let resumed = resume(&fixture).unwrap();
+        fixture.evidence("ready.json");
+        let checks = fixture.evidence(&format!("worker-check-{}.json", resumed.exec_id));
+        assert_ne!(checks["8"]["result"]["isError"], true, "{checks}");
+        assert_ne!(checks["9"]["result"]["isError"], true, "{checks}");
+        let current = omt_exec::control::find_exec(&fixture.ctx.runtime_dir, exec_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.agent.id, initial.agent.id);
+        assert_eq!(current.agent.parent, initial.agent.parent);
+        if iteration == 1 {
+            assert!(omt_exec::control::shim_alive(&current.exec));
+        } else {
+            assert_ne!(checks["10"]["result"]["isError"], true, "{checks}");
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let current = omt_exec::control::find_exec(&fixture.ctx.runtime_dir, exec_id)
+            .unwrap()
+            .unwrap();
+        if !omt_exec::control::shim_alive(&current.exec) {
+            assert_eq!(current.agent.status, AgentRecordStatus::Killed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not stop");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+}
+
+#[test]
+fn codex_missing_mismatched_ephemeral_and_timed_out_preflight_preserve_live_exec() {
+    let fixture = Fixture::start("u18_saved", None);
+    fixture.evidence("ready.json");
+    let initial = fixture.agent();
+    let original = initial.execs.last().unwrap();
+    omt_exec::agents::update_exec(
+        &fixture.ctx.runtime_dir,
+        "h_test",
+        &initial.id,
+        &original.exec_id,
+        |e| e.harness_session_ref = None,
+    )
+    .unwrap();
+    assert!(resume(&fixture).unwrap_err().contains("引用缺失"));
+    assert!(!fixture.evidence.join("probe.json").exists());
+    omt_exec::agents::update_exec(
+        &fixture.ctx.runtime_dir,
+        "h_test",
+        &initial.id,
+        &original.exec_id,
+        |e| e.harness_session_ref = original.harness_session_ref.clone(),
+    )
+    .unwrap();
+    for mode in [
+        "probe-fail",
+        "probe-mismatch",
+        "probe-ephemeral",
+        "probe-timeout",
+    ] {
+        std::fs::write(fixture.evidence.join(mode), "").unwrap();
+        let started = Instant::now();
+        let error = resume(&fixture).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(12), "{error}");
+        if mode == "probe-timeout" {
+            assert!(error.contains("超时"), "{error}");
+        }
+        let current = fixture.agent();
+        assert_eq!(current.execs.len(), 1);
+        assert_eq!(
+            current.execs.last().unwrap().harness_session_ref,
+            original.harness_session_ref
+        );
+        assert!(omt_exec::control::shim_alive(current.execs.last().unwrap()));
+        assert!(!pid_alive(
+            fixture.evidence("probe.json")["pid"].as_i64().unwrap()
+        ));
+        std::fs::remove_file(fixture.evidence.join(mode)).unwrap();
+    }
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+}
+
+#[test]
+fn codex_new_empty_selection_never_resumes_previous_saved_thread() {
+    let fixture = Fixture::start("u18_saved", None);
+    let previous = fixture.evidence("ready.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    omt_exec::agents::update_agent(
+        &fixture.ctx.runtime_dir,
+        "h_test",
+        &fixture.outcome.agent_id,
+        |a| {
+            a.last_session_id = Some(previous.clone());
+            true
+        },
+    )
+    .unwrap();
+    std::fs::write(fixture.evidence.join("empty-switch"), "").unwrap();
+    std::fs::write(fixture.evidence.join("switch"), "").unwrap();
+    let current = fixture.evidence("switched.json")["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(previous, current);
+    let error = resume(&fixture).unwrap_err();
+    assert!(error.contains("尚未保存"), "{error}");
+    let agent = fixture.agent();
+    assert_eq!(agent.execs.len(), 1);
+    assert_eq!(
+        agent.execs.last().unwrap().harness_session_ref.as_deref(),
+        Some(current.as_str())
+    );
+    assert!(omt_exec::control::shim_alive(agent.execs.last().unwrap()));
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+}
+
+#[test]
+fn codex_ambiguous_selection_cannot_be_successful_zero_exit() {
+    let fixture = Fixture::start("u18_ambiguous", None);
+    let agent = fixture.terminal();
+    assert_eq!(agent.status, AgentRecordStatus::Failed, "{agent:?}");
+    let exec = agent.execs.last().unwrap();
+    assert!(exec.harness_session_ref.is_none());
+    assert_eq!(
+        exec.codex_session.as_ref().unwrap().selection,
+        omt_exec::codex_session::Selection::Ambiguous
+    );
+}
+
+// U18/评审#1：必须由真实 CLI/shim 收口失败，不能用 TUI 的零退出码掩盖当前引用未确认。
+fn unresolved_selection_zero_exit(mode: &str) {
+    let fixture = Fixture::start(mode, None);
+    let quit = fixture.evidence("selection-quit.json");
+    assert_eq!(quit["closeFrame"], mode.ends_with("_close"));
+    assert_eq!(quit["exitCode"], 0);
+    if mode.starts_with("u18_pending_") {
+        assert_eq!(fixture.evidence("selection-pending.json")["requestId"], 3);
+    }
+    let agent = fixture.terminal();
+    assert_eq!(agent.status, AgentRecordStatus::Failed, "{mode}: {agent:?}");
+    let exec = agent.execs.last().unwrap();
+    let state = exec.codex_session.as_ref().unwrap();
+    assert_eq!(state.diagnostic.as_deref(), Some("incompleteSelection"));
+    assert_eq!(
+        state.persistence,
+        omt_exec::codex_session::Persistence::Unavailable
+    );
+    assert_ne!(
+        state.selection,
+        omt_exec::codex_session::Selection::Selected
+    );
+    assert!(!fixture.screen().contains("SECRET_PROVIDER_ERROR"));
+    fixture.assert_children_gone();
+}
+
+#[test]
+fn codex_unresolved_selection_pending_close_fails() {
+    unresolved_selection_zero_exit("u18_pending_close");
+}
+
+#[test]
+fn codex_unresolved_selection_pending_eof_fails() {
+    unresolved_selection_zero_exit("u18_pending_eof");
+}
+
+#[test]
+fn codex_unresolved_selection_first_error_close_fails() {
+    unresolved_selection_zero_exit("u18_first_error_close");
+}
+
+#[test]
+fn codex_unresolved_selection_first_error_eof_fails() {
+    unresolved_selection_zero_exit("u18_first_error_eof");
+}
+
+#[test]
+fn codex_rejected_switch_retains_confirmed_selection_at_zero_exit() {
+    for mode in ["u18_rejected_switch_close", "u18_rejected_switch_eof"] {
+        let fixture = Fixture::start(mode, None);
+        let previous = fixture.evidence("ready.json")["reference"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        fixture.evidence("selection-quit.json");
+        let agent = fixture.terminal();
+        assert_eq!(agent.status, AgentRecordStatus::Exited, "{mode}: {agent:?}");
+        let exec = agent.execs.last().unwrap();
+        assert_eq!(exec.harness_session_ref.as_deref(), Some(previous.as_str()));
+        assert_eq!(
+            exec.codex_session.as_ref().unwrap().selection,
+            omt_exec::codex_session::Selection::Selected
+        );
+        fixture.assert_children_gone();
+    }
 }

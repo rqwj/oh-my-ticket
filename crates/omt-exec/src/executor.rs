@@ -6443,6 +6443,7 @@ mod tests {
             mode: crate::agents::ExecMode::Headless,
             role: crate::agents::ExecRole::Worker,
             harness_session_ref: None,
+            codex_session: None,
             pending_status_decision: false,
         };
         let execs = vec![

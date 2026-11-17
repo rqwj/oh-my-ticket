@@ -41,10 +41,30 @@ def mcp_call(server, variant="valid"):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     ]
+    if variant == "valid" and (root / "children.json").exists():
+        children = json.loads((root / "children.json").read_text())
+        for ident, tool, arguments in [(3, "exec__status", {"execId": children["own"]}), (4, "exec__stop", {"execId": children["own"]}), (5, "exec__stop", {"execId": children["other"]}), (6, "exec__list", {})]:
+            messages.append({"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    if variant == "valid" and (root / "worker-task.json").exists():
+        if not (root / "worker-result.json").exists():
+            messages.append({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"exec__start","arguments":json.loads((root / "worker-task.json").read_text())}})
+        else:
+            worker = json.loads((root / "worker-result.json").read_text())
+            messages.extend([{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"exec__status","arguments":{"execId":worker["execId"]}}}, {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"exec__list","arguments":{}}}])
+            if (root / "stop-worker").exists():
+                messages.append({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"exec__stop","arguments":{"execId":worker["execId"]}}})
     record("stage.json", {"stage": "mcp", "variant": variant})
     result = subprocess.run([server["command"]] + args, input="".join(json.dumps(m)+"\n" for m in messages), text=True, capture_output=True, env=env, timeout=20)
     record("mcp-"+variant+".json", {"returncode": result.returncode})
     responses = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    if variant == "valid" and (root / "children.json").exists():
+        record("children-" + os.environ["OMT_MASTER_EXEC"].split("/")[-1] + ".json", {str(r["id"]): r for r in responses if isinstance(r.get("id"), int) and r["id"] >= 3})
+    if variant == "valid" and (root / "worker-task.json").exists():
+        record("worker-check-" + os.environ["OMT_MASTER_EXEC"].split("/")[-1] + ".json", {str(r["id"]):r for r in responses if isinstance(r.get("id"),int) and r["id"] >= 7})
+        started = next((r for r in responses if r.get("id") == 7), None)
+        if started:
+            assert started["result"].get("isError") is not True, started
+            record("worker-result.json", json.loads(started["result"]["content"][0]["text"]))
     listing = next((r for r in responses if r.get("id") == 2), {})
     return [t["name"] for t in listing.get("result", {}).get("tools", [])]
 
@@ -67,6 +87,24 @@ def configuration():
     return config
 
 config = configuration()
+if "app-server" in sys.argv and "OMT_MASTER_EXEC" not in os.environ:
+    calls = []
+    for line in sys.stdin:
+        request = json.loads(line)
+        calls.append(request.get("method"))
+        record("probe.json", {"calls": calls, "pid": os.getpid(), "worker": "OMT_EXEC_ID" in os.environ, "master": "OMT_MASTER_EXEC" in os.environ, "token": "OMT_CODEX_REMOTE_TOKEN" in os.environ, "hostThread": "CODEX_THREAD_ID" in os.environ, "hostMessaging": "CLAUDE_CODE_MESSAGING_TOKEN" in os.environ, "providerAuth": os.environ.get("OPENAI_API_KEY") == "fake-provider-auth"})
+        if request.get("method") == "initialize":
+            print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+        elif request.get("method") == "thread/read":
+            reference = request["params"]["threadId"]
+            saved = json.loads((root / "saved.json").read_text()) if (root / "saved.json").exists() else []
+            if (root / "probe-timeout").exists(): time.sleep(120)
+            if reference in saved and not (root / "probe-fail").exists():
+                print(json.dumps({"id": request["id"], "result": {"thread": {"id": "wrong-thread" if (root / "probe-mismatch").exists() else reference, "ephemeral": (root / "probe-ephemeral").exists()}}}), flush=True)
+            else:
+                print(json.dumps({"id": request["id"], "error": {"code": -32600, "message": "SECRET_PROVIDER_ERROR"}}), flush=True)
+    sys.exit(0)
+
 if "app-server" in sys.argv:
     record("server.json", {"pid": os.getpid(), "pgid": os.getpgrp(), "argv": sys.argv[1:], "config": config,
         "snapshot": os.environ.get("OMT_U17_SNAPSHOT"), "binary": os.environ.get("OMT_U17_BINARY"),
@@ -108,13 +146,44 @@ if "app-server" in sys.argv:
             completed = subprocess.run(hook, shell=True, input="{}", text=True, capture_output=True, timeout=10)
             record("tools.json", {"tools": tools, "hookCode": completed.returncode, "hook": json.loads(completed.stdout) if completed.returncode == 0 else None})
             print(json.dumps({"id": request["id"], "result": {"userAgent": "fake-codex"}}), flush=True)
+        elif request.get("method") == "thread/resume":
+            reference = request["params"]["threadId"]
+            if (root / "resume-fail").exists():
+                print(json.dumps({"id": request["id"], "error": {"code": -32600, "message": "SECRET_PROVIDER_ERROR"}}), flush=True)
+            else:
+                print(json.dumps({"id": request["id"], "result": {"thread": {"id": reference, "ephemeral": False}}}), flush=True)
+        elif request.get("method") == "thread/unsubscribe":
+            print(json.dumps({"id": request["id"], "result": {"status": "unsubscribed"}}), flush=True)
+        elif request.get("method") == "turn/start":
+            record("aux-primary-turn.json", {"forwarded": True})
+            print(json.dumps({"id": request["id"], "result": {}}), flush=True)
         elif request.get("method") == "thread/start":
+            # U18/评审#4/#5：假服务显式回传辅助身份；仅记录是否错误转发超额请求。
+            if request.get("params", {}).get("ephemeral") is True:
+                if request["id"] == 900:
+                    record("aux-overflow-forwarded.json", {"forwarded": True})
+                if (root / "aux-contradiction").exists():
+                    record("aux-contradiction-sent.json", {"ephemeral": False})
+                print(json.dumps({"id": request["id"], "result": {"thread": {"id": "aux-" + str(request["id"]), "ephemeral": not (root / "aux-contradiction").exists()}}}), flush=True)
+                continue
+            # U18/评审#1：后端证据证明请求已穿过真实 bridge，再由 TUI 关闭连接。
+            if mode.startswith("u18_pending_") and request["id"] == 3:
+                record("selection-pending.json", {"requestId": 3})
+                continue
+            if mode.startswith("u18_first_error_") or (mode.startswith("u18_rejected_switch_") and request["id"] == 3):
+                print(json.dumps({"id": request["id"], "error": {"code": -32600, "message": "SECRET_PROVIDER_ERROR"}}), flush=True)
+                continue
             print(json.dumps({"id": "approval-1", "method": "item/commandExecution/requestApproval", "params": {"command": "test-command"}}), flush=True)
             pending_thread = request["id"]
         elif request.get("id") == "approval-1":
             assert request["result"]["decision"] == "decline"
             record("approval.json", {"decision": "decline"})
-            print(json.dumps({"id": pending_thread, "result": {"thread": {"id": "do-not-persist-u17"}}}), flush=True)
+            reference = "do-not-persist-u17"
+            if mode.startswith("u18"):
+                reference = "thread-" + os.environ["OMT_MASTER_EXEC"].split("/")[1]
+                if (root / "switch").exists(): reference += "-new"
+                if mode != "u18_empty" and not (root / "empty-switch").exists(): record("saved.json", [reference])
+            print(json.dumps({"id": pending_thread, "result": {"thread": {"id": reference, "ephemeral": mode == "u18_ambiguous"}}}), flush=True)
     if mode == "shutdown_stubborn":
         record("backend-shutdown.json", {"stdinClosed": True})
         time.sleep(120)
@@ -185,6 +254,13 @@ def receive():
     if length == 127: length = struct.unpack("!Q", exact(8))[0]
     return json.loads(exact(length))
 
+def selection_quit():
+    record("selection-quit.json", {"mode": mode, "closeFrame": mode.endswith("_close"), "exitCode": 0})
+    if mode.endswith("_close"):
+        send(None, 8)
+    stream.close()
+    sys.exit(0)
+
 if mode == "oversize":
     stream.sendall(bytes([0x81, 0xff]) + struct.pack("!Q", 8*1024*1024+1) + b"u17!")
     record("fault.json", {"mode": mode, "phase": "authenticated", "declaredBytes": 8*1024*1024+1})
@@ -209,12 +285,77 @@ if "error" in reply:
         time.sleep(120)
     sys.exit(23)
 send({"method": "initialized", "params": {}})
-send({"id": 2, "method": "thread/start", "params": {"ephemeral": False}})
-approval = receive()
-assert approval["method"] == "item/commandExecution/requestApproval"
-send({"id": approval["id"], "result": {"decision": "decline"}})
-assert receive()["result"]["thread"]["id"] == "do-not-persist-u17"
-record("ready.json", {"ready": True})
+if "resume" in sys.argv:
+    reference = sys.argv[sys.argv.index("resume") + 1]
+    if (root / "aux-contradiction").exists():
+        # U18/评审#4：首次确切恢复前，矛盾辅助响应必须断开且不能转发后续 turn。
+        send({"id": 950, "method": "thread/start", "params": {"ephemeral": True}})
+        try:
+            receive()
+            record("aux-contradiction-accepted.json", {"accepted": True})
+        except (EOFError, json.JSONDecodeError, OSError):
+            pass
+        try:
+            send({"id": 951, "method": "turn/start", "params": {"threadId": "aux-950"}})
+        except OSError:
+            pass
+        record("aux-turn-attempted.json", {"attempted": True})
+        sys.exit(0)
+    send({"id": 2, "method": "thread/resume", "params": {"threadId": reference}})
+    try:
+        reply = receive()
+        assert reply.get("result", {}).get("thread", {}).get("id") == reference
+    except (EOFError, AssertionError):
+        record("resume-rejected.json", {"rejected": True})
+        sys.exit(0)  # supervisor must not misclassify this as successful resume
+else:
+    send({"id": 2, "method": "thread/start", "params": {"ephemeral": False}})
+    approval = receive()
+    if mode.startswith("u18_first_error_"):
+        assert "error" in approval
+        selection_quit()
+    assert approval["method"] == "item/commandExecution/requestApproval"
+    send({"id": approval["id"], "result": {"decision": "decline"}})
+    try:
+        reference = receive()["result"]["thread"]["id"]
+    except EOFError:
+        if mode == "u18_ambiguous": sys.exit(0)
+        raise
+record("ready.json", {"ready": True, "reference": reference})
+if mode.startswith(("u18_pending_", "u18_rejected_switch_")):
+    send({"id": 3, "method": "thread/start", "params": {"ephemeral": False}})
+    if mode.startswith("u18_pending_"):
+        deadline = time.monotonic() + 20
+        while not (root / "selection-pending.json").exists():
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+    else:
+        assert "error" in receive()
+    selection_quit()
+if mode == "u18_aux_lifecycle":
+    # U18/评审#5：真实认证桥上复用超过 64 次，再验证满额拒绝不终止主会话。
+    for n in range(70):
+        send({"id": 10 + n, "method": "thread/start", "params": {"ephemeral": True}})
+        aux = receive()["result"]["thread"]["id"]
+        send({"id": 200 + n, "method": "thread/unsubscribe", "params": {"threadId": aux}})
+        assert receive()["result"]["status"] == "unsubscribed"
+    for n in range(64):
+        send({"id": 400 + n, "method": "thread/start", "params": {"ephemeral": True}})
+        assert receive()["result"]["thread"]["ephemeral"] is True
+    send({"id": 900, "method": "thread/start", "params": {"ephemeral": True}})
+    assert "error" in receive()
+    send({"id": 901, "method": "turn/start", "params": {"threadId": reference}})
+    assert "result" in receive()
+    record("aux-lifecycle.json", {"reused": 70, "active": 64, "locallyRejected": True})
+if mode.startswith("u18"):
+    while not (root / "quit").exists():
+        if (root / "switch").exists() and not (root / "switched.json").exists():
+            send({"id": 3, "method": "thread/start", "params": {"ephemeral": False}})
+            approval = receive()
+            send({"id": approval["id"], "result": {"decision": "decline"}})
+            reference = receive()["result"]["thread"]["id"]
+            record("switched.json", {"reference": reference})
+        time.sleep(.02)
 if mode == "abrupt_quit":
     stream.close()
     time.sleep(.1)

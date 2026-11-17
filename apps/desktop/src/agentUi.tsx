@@ -8,6 +8,24 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentRecord, LeaseNotice } from './types'
 
+/** U18：已选引用允许重试，持久化或认证状态可能已改变。 */
+export function codexResumeIssue(agent: AgentRecord): string | null {
+  if (agent.harness !== 'codex') return null
+  const exec = agent.execs.find(exec => exec.execId === agent.lastExecId)
+  if (exec?.mode !== 'interactive' || exec.role !== 'master') return null
+  const active = agent.status === 'starting' || agent.status === 'running'
+  const selection = exec.codexSession?.selection
+  if (active && (!selection || selection === 'unknown' || selection === 'pending')
+    && !exec.codexSession?.diagnostic) return null
+  if (exec.codexSession?.selection !== 'selected' || !exec.harnessSessionRef) {
+    return '当前 Codex 会话引用尚未确认，无法恢复；不会使用其他会话。'
+  }
+  if (exec.codexSession.persistence === 'unavailable') {
+    return '当前会话尚未保存或预检失败；保存会话或修复配置后可再次恢复。'
+  }
+  return null
+}
+
 /** 两段式确认的自动还原窗口（ConfirmStopButton / ConfirmStopAllButton 与
  * F-EXEC-14(4) 删除的「放弃租约并删除」第二步共用）。 */
 export const CONFIRM_RESET_MS = 3000

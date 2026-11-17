@@ -152,8 +152,15 @@ export interface ExecRecord {
    *  接管子 agent 的交互会话。 */
   role?: 'worker' | 'master' | 'takeover'
   /** KTD4/R13：harness 当前的会话引用（恢复句柄；`/clear`、`/resume` 切换时
-   *  由 hook 更新）。与终态归档的 harnessSessionId 分开。 */
+   *  由可信 hook 或专属协议更新）。与终态归档的 harnessSessionId 分开。 */
   harnessSessionRef?: string | null
+  /** U18：Codex 协议选择与独立存储校验分别记录。 */
+  codexSession?: {
+    selection: 'unknown' | 'pending' | 'selected' | 'ambiguous'
+    persistence: 'unverified' | 'verified' | 'unavailable'
+    revision?: number
+    diagnostic?: string | null
+  } | null
   /** KTD18/R23：接管结束后待用户裁决 ticket 状态。 */
   pendingStatusDecision?: boolean
 }

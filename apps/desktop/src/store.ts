@@ -1008,6 +1008,7 @@ export function useTreeStore() {
         scheduleAgentsRepull()
         return true
       } catch (error) {
+        scheduleAgentsRepull()
         applyError(error)
         return false
       }

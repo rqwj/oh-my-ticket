@@ -21,3 +21,5 @@ pub mod pty_proto;
 pub mod rail;
 pub mod shim;
 pub mod spec;
+
+pub mod codex_session;

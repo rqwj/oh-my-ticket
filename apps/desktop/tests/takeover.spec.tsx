@@ -140,6 +140,7 @@ interface PanelProps {
   nodesLoaded?: boolean
   selectedAgentId?: string | null
   onResumeAgent?: (agent: AgentRecord) => Promise<void>
+  onResumeTerminalSession?: (execId: string) => Promise<boolean>
   loadHistoryTail?: (execId: string, homeId: string) => Promise<unknown[]>
   onTakeoverAgent?: (agent: AgentRecord) => Promise<boolean>
   onUpdateNodeStatus?: (nodeId: string, status: string, revision?: number) => Promise<string | null>
@@ -153,6 +154,7 @@ async function renderPanel(over: PanelProps = {}) {
     parseFailed: false,
     selectedAgentId: over.selectedAgentId ?? null,
     onResumeAgent: over.onResumeAgent,
+    onResumeTerminalSession: over.onResumeTerminalSession,
     loadHistoryTail: over.loadHistoryTail ?? vi.fn().mockResolvedValue([]),
     nodes: over.nodes ?? [],
     fetchRun: vi.fn().mockResolvedValue({ run: { id: 'RUN-1', status: 'running' }, items: [] }),
@@ -721,5 +723,47 @@ describe('U13 §91 F-TERM-124：nodesLoaded 管线（App 级）', () => {
       onTakeoverAgent: vi.fn().mockResolvedValue(true),
     })
     expect(screen.queryByRole('button', { name: '进入会话' })).toBeNull()
+  })
+})
+
+describe('U18 Codex 会话恢复状态', () => {
+  it('已结束的不可用会话显示无法恢复，同时保留重新检查入口', async () => {
+    const { derivedTerminalConn } = await import('../src/AgentsPanel')
+    const agent = makeAgent('codex-master', 'codex-exec', {
+      harness: 'codex',
+      execs: [makeExec('codex-exec', {
+        mode: 'interactive', role: 'master', harnessSessionRef: 'current-thread',
+        codexSession: { selection: 'selected', persistence: 'unavailable', diagnostic: 'preflightFailed' },
+      } as Partial<ExecRecord>)],
+    })
+    expect(derivedTerminalConn(agent, {}).conn).toBe('unrecoverable')
+    // U18：模拟已结束 shim 的真实 stale 回应；保持 agents 引用稳定，检查原因和重试目标。
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'terminal_attach') return Promise.resolve({ status: 'stale' })
+      if (cmd === 'desktop_settings_get') return Promise.resolve({ settings: { terminalMasterDispatch: true } })
+      if (cmd === 'harness_list') return Promise.resolve({ harnesses: [] })
+      return Promise.resolve({})
+    })
+    const onResumeTerminalSession = vi.fn().mockResolvedValue(false)
+    const agents = [agent]
+    await renderPanel({ agents, selectedAgentId: agent.id, onResumeTerminalSession })
+    expect(screen.getByText(/当前会话尚未保存或预检失败.*再次恢复/)).toBeInTheDocument()
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('terminal_attach', expect.anything()))
+    await waitFor(() => expect(screen.getByText(/无法恢复（/)).toBeInTheDocument())
+    expect(screen.queryByText('正常退出')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '恢复会话' }))
+    await waitFor(() => expect(onResumeTerminalSession).toHaveBeenCalledExactlyOnceWith('codex-exec'))
+  })
+  it('未确认的新会话不借用旧引用；运行中的预检失败不改变连接状态', async () => {
+    const { derivedTerminalConn } = await import('../src/AgentsPanel')
+    const agent = makeAgent('codex-master', 'codex-exec', {
+      harness: 'codex', lastSessionId: 'old-thread',
+      execs: [makeExec('codex-exec', { mode: 'interactive', role: 'master', harnessSessionRef: null })],
+    })
+    expect(derivedTerminalConn(agent, {}).conn).toBe('unrecoverable')
+    agent.status = 'running'
+    expect(derivedTerminalConn(agent, { 'codex-exec': { execId: 'codex-exec', agentId: agent.id, conn: 'attached' } }).conn).toBe('attached')
+    await renderPanel({ agents: [agent], selectedAgentId: agent.id })
+    expect(screen.queryByText(/当前 Codex 会话引用尚未确认/)).not.toBeInTheDocument()
   })
 })

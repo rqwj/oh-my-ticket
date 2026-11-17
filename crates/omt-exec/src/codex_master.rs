@@ -51,9 +51,31 @@ fn configuration_args(
     if spec.harness != "codex" || spec.role != ExecRole::Master || !spec.mode.is_interactive() {
         return Err("Codex supervisor 仅支持交互主控".into());
     }
-    if spec.resume_session.is_some() {
-        return Err("Codex 会话恢复尚未支持；请新建主控终端".into());
+    let mut args = config_overrides(plan)?;
+    if let Some(model) = &spec.model {
+        omt_harness::harness::validate_model_id(model)?;
+        args.extend(["-c".into(), format!("model={}", literal(model))]);
     }
+    args.extend([
+        "-c".into(),
+        format!("developer_instructions={}", literal(&context(spec))),
+    ]);
+    let hook = format!(
+        "{} --runtime-dir {} exec-hook codex-context",
+        posix_single_quote(&spec.omt_path.display().to_string()),
+        posix_single_quote(&runtime.display().to_string())
+    );
+    args.extend([
+        "-c".into(),
+        format!("hooks.SessionStart=[{{matcher = \"startup|resume|clear|fork|compact\", hooks = [{{type = \"command\", command = {}}}]}}]", literal(&hook)),
+    ]);
+    args.extend_from_slice(mcp_args);
+    Ok(args)
+}
+
+pub(crate) fn config_overrides(
+    plan: &omt_harness::harness::LaunchPlan,
+) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut extras = plan.extra_args.iter();
     while let Some(arg) = extras.next() {
@@ -76,24 +98,6 @@ fn configuration_args(
         }
     }
     args.push("--strict-config".into());
-    if let Some(model) = &spec.model {
-        omt_harness::harness::validate_model_id(model)?;
-        args.extend(["-c".into(), format!("model={}", literal(model))]);
-    }
-    args.extend([
-        "-c".into(),
-        format!("developer_instructions={}", literal(&context(spec))),
-    ]);
-    let hook = format!(
-        "{} --runtime-dir {} exec-hook codex-context",
-        posix_single_quote(&spec.omt_path.display().to_string()),
-        posix_single_quote(&runtime.display().to_string())
-    );
-    args.extend([
-        "-c".into(),
-        format!("hooks.SessionStart=[{{matcher = \"startup|resume|clear|fork|compact\", hooks = [{{type = \"command\", command = {}}}]}}]", literal(&hook)),
-    ]);
-    args.extend_from_slice(mcp_args);
     Ok(args)
 }
 
@@ -323,6 +327,23 @@ fn connection_ended(error: &tungstenite::Error) -> bool {
     ))
 }
 
+struct BridgeSession {
+    owner: crate::codex_session::Owner,
+    expected: Option<String>,
+}
+
+fn finish_selection(
+    owner: &crate::codex_session::Owner,
+    tracker: &mut crate::codex_session::Tracker,
+) -> Result<(), &'static str> {
+    // U18/评审#1：所有正常断连入口统一收口并持久化诊断；显式停止不走此检查。
+    let result = tracker.finish();
+    if result.is_err() {
+        owner.store(&tracker.state, &tracker.reference)?;
+    }
+    result
+}
+
 /// No logs: JSON messages may contain prompts, tool results and secrets.
 fn bridge(
     listener: TcpListener,
@@ -331,7 +352,9 @@ fn bridge(
     output: impl Read + Send + 'static,
     stop: Arc<AtomicBool>,
     authenticated: Arc<AtomicBool>,
+    session: BridgeSession,
 ) -> Result<(), &'static str> {
+    let BridgeSession { owner, expected } = session;
     listener
         .set_nonblocking(true)
         .map_err(|_| "Codex bridge 无法监听")?;
@@ -356,7 +379,7 @@ fn bridge(
                         serde_json::from_str::<Value>(&text)
                             .ok()
                             .filter(Value::is_object)
-                            .map(|_| text)
+                            .map(|value| (text, value))
                             .ok_or("Codex app-server 消息格式无效")
                     }),
             };
@@ -387,6 +410,7 @@ fn bridge(
     };
     // Keep listener bound for the whole connection lifetime. A failed connection
     // never gets replaced by another client or an unowned endpoint at this port.
+    let mut tracker = crate::codex_session::Tracker::new(expected);
     let mut pending = Vec::new();
     let mut offset = 0;
     let mut input_progress = Instant::now();
@@ -397,11 +421,16 @@ fn bridge(
         let mut progressed = false;
         match socket.flush() {
             Ok(()) => match receive.try_recv() {
-                Ok(Ok(text)) => {
+                Ok(Ok((text, value))) => {
+                    let observed = tracker.response(&value);
+                    if observed.as_ref().is_ok_and(|changed| *changed) || observed.is_err() {
+                        owner.store(&tracker.state, &tracker.reference)?;
+                    }
+                    observed?;
                     progressed = true;
                     if let Err(error) = socket.write(Message::Text(text.into())) {
                         if connection_ended(&error) {
-                            return Ok(());
+                            return finish_selection(&owner, &mut tracker);
                         }
                         if !would_block(&error) {
                             return Err("Codex bridge 写入失败");
@@ -413,7 +442,9 @@ fn bridge(
                 Err(mpsc::TryRecvError::Empty) => (),
             },
             Err(error) if would_block(&error) => (),
-            Err(error) if connection_ended(&error) => return Ok(()),
+            Err(error) if connection_ended(&error) => {
+                return finish_selection(&owner, &mut tracker)
+            }
             Err(_) => return Err("Codex bridge 连接已关闭"),
         }
         if offset < pending.len() {
@@ -441,16 +472,49 @@ fn bridge(
                     if !value.is_object() {
                         return Err("Codex TUI 消息必须为对象");
                     }
+                    let before = tracker.clone();
+                    let observation = tracker.request(&value, || owner.frozen());
+                    let rejection = match observation {
+                        Err(reason) => Some(reason),
+                        Ok(true) => match owner.store(&tracker.state, &tracker.reference) {
+                            Ok(()) => None,
+                            Err(_) if owner.frozen() => {
+                                tracker = before;
+                                Some("OMT 正在恢复此会话；暂不能切换")
+                            }
+                            Err(reason) => return Err(reason),
+                        },
+                        Ok(false) => None,
+                    };
+                    if let Some(reason) = rejection {
+                        socket
+                            .write(Message::Text(
+                                crate::codex_session::Tracker::rejection(&value, reason)
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .or_else(|error| {
+                                if would_block(&error) {
+                                    Ok(())
+                                } else {
+                                    Err(error)
+                                }
+                            })
+                            .map_err(|_| "Codex bridge 拒绝响应失败")?;
+                        continue;
+                    }
                     pending = serde_json::to_vec(&value).map_err(|_| "Codex TUI 消息编码失败")?;
                     pending.push(b'\n');
                     input_progress = Instant::now();
                     progressed = true;
                 }
-                Ok(Message::Close(_)) => return Ok(()),
+                Ok(Message::Close(_)) => return finish_selection(&owner, &mut tracker),
                 Ok(Message::Ping(_) | Message::Pong(_)) => progressed = true,
                 Ok(_) => return Err("Codex bridge 只接受 JSON 文本消息"),
                 Err(error) if would_block(&error) => (),
-                Err(error) if connection_ended(&error) => return Ok(()),
+                Err(error) if connection_ended(&error) => {
+                    return finish_selection(&owner, &mut tracker)
+                }
                 Err(_) => return Err("Codex bridge 读取失败"),
             }
         }
@@ -532,6 +596,15 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
     let bridge_authenticated = authenticated.clone();
     let bridge_stop = stopping.clone();
     let bridge_token = token.clone();
+    let owner = crate::codex_session::Owner {
+        runtime: runtime.into(),
+        home: home.into(),
+        agent: agent.into(),
+        exec: exec.into(),
+        pid: std::process::id(),
+        start_id: crate::executor::process_start_identity(std::process::id())?,
+    };
+    let expected = spec.resume_session.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = send.send(bridge(
@@ -541,6 +614,7 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
             output,
             bridge_stop,
             bridge_authenticated,
+            BridgeSession { owner, expected },
         ));
     });
     // Bridge gets its own copy, the TUI credential never enters the backend env.
@@ -550,6 +624,9 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
     // requested approval policy, model or OMT developer instructions.
     tui_command.args(&config_args);
     tui_command.args(["--remote", &endpoint, "--remote-auth-token-env", TOKEN_ENV]);
+    if let Some(reference) = &spec.resume_session {
+        tui_command.args(["resume", reference]);
+    }
     let mut tui = ManagedChild(
         tui_command
             .envs(&configured_env)
@@ -592,6 +669,14 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
             break Err("Codex app-server 异常退出".into());
         }
         if let Some(status) = tui.0.try_wait().map_err(|_| "Codex TUI 状态读取失败")? {
+            // U18：原生 TUI 零退出不能抢在协议错误前结算；进程关 socket 后仍等桥完成收口。
+            if status.success() && !bridge_finished && authenticated.load(Ordering::SeqCst) {
+                match receive.recv_timeout(Duration::from_millis(500)) {
+                    Ok(Ok(())) => clean_disconnect = true,
+                    Ok(Err(reason)) => break Err(reason.into()),
+                    Err(_) => break Err("Codex TUI 退出后协议状态未收口".into()),
+                }
+            }
             if status.success() && !authenticated.load(Ordering::SeqCst) {
                 break Err("Codex TUI 未建立已认证连接即退出".into());
             }
@@ -677,7 +762,7 @@ mod tests {
         }
         plan.extra_args.clear();
         spec.resume_session = Some("thread-old".into());
-        assert!(configuration_args(tmp.path(), &spec, &plan, &[]).is_err());
+        assert!(configuration_args(tmp.path(), &spec, &plan, &[]).is_ok());
         spec.resume_session = None;
         spec.role = ExecRole::Takeover;
         assert!(configuration_args(tmp.path(), &spec, &plan, &[]).is_err());
