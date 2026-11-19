@@ -1048,6 +1048,8 @@ CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` �
 
 **Verification**：自动化门禁全过，真实版本与主控/子执行验收证据记录完整。U19 完成后才将 Codex 主控标为可用；不代表 Codex 子 agent 或接管已完成。
 
+**2026-11-19 进度**：真实 OMT 组件配合假 harness 已验证四种 worker 的派发和状态、权限限制、断线重连与连续恢复。xterm 的 Codex Shift+Enter 已修正。真实模型派发及 CM1–CM6 桌面验收待执行，U19 保持进行中。见[工作进度](2026-11-19-u19-work-progress.md)、[真机操作单](2026-11-19-u19-live-acceptance.md)和 findings log §151。
+
 ### U14A. codex 子 agent 接入与 spike
 
 **Goal**：支持 Codex headless 子 agent 和只读 transcript。主 agent 已拆至优先的 U16–U19；本单元不再决定主控是否开工，Codex 子 agent 的接管仍在其 worker 验收后单独验证。

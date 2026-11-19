@@ -73,9 +73,9 @@ exec policy
   `--auto`、omp `--approval-mode=yolo` 等），与桌面端派发等效但**没有**
   桌面端那一步人工确认弹窗。`approvalMode: "inherit"` 指「派发方不能改
   审批模式」，不是读取某个 harness 级开关（harness 配置里没有该开关）。
-- **只关 MCP 拦不住主控**：「允许经 CLI 派发」同样覆盖任何能执行 shell 的
-  agent（如 Claude Code 的 Bash）——只关 `allowFromMcp` 不能阻止这类主控
-  派发；要收紧必须同时关 `allowFromCli`。
+- **派发开关按调用方生效**。普通 MCP 客户端使用 `allowFromMcp`，普通 shell
+  调用 `omt exec start` 使用 `allowFromCli`。要停用已验证主控的派发，
+  在桌面设置中关闭「允许内嵌终端主 agent 派发」。
 - **workspace 限制**：CLI / MCP 派发只允许目标为 workspace 内 `.omt` 的
   home；全局 home（handshake `kind: "global"`）或 workspace 根等于用户主
   目录时拒绝（`POLICY_DENIED`，field `workspaces`）。
@@ -86,6 +86,14 @@ exec policy
   agent，属**纵深防御而非安全边界**——同一用户的进程（包括手握 shell 的
   无人值守 harness 或主控）仍可清除环境变量、直接改写 runtime dir 下的
   `policy.json` / `admin-grants.json`。
+
+## Codex 主控验收
+
+桌面端在 Harnesses 设置中启用 Codex 和要派发的 worker，在工作区打开 Codex 终端。经执行面验证的主控由派发策略中的 `terminalMasterDispatch` 授权。该开关即时生效，普通 CLI/MCP 的 `allowFromCli`、`allowFromMcp` 适用于其他调用方。worker 白名单、并发、时长和目标工作区限制继续生效。
+
+主控通过 MCP 工具 `exec__status` 查看状态，用 `exec__tail` 读取输出。判断工单是否完成时核对 run item 的认领、报告和最终状态。关闭桌面后可重新连接仍在运行的终端。需要重启主控会话时使用「恢复会话」，执行面会先校验当前 thread 已保存，再停止旧执行。刚执行 `/new` 的空会话可能尚未保存，界面会给出原因并允许重试。恢复后仍可管理原来的子 agent。
+
+真实 Codex 和桌面交互的验收状态见 [U19 工作进度](../plans/2026-11-19-u19-work-progress.md)。
 
 ## 已知约束
 

@@ -66,6 +66,10 @@ run 机制支持把一批 ticket 交给模型批量执行，全程有状态机�
 - **祖先激活**：ticket 开工（置 in_progress 或 claim 成功）自动点亮仍为 open 的
   祖先链；done/blocked/skipped 祖先永不重开，归档祖先静默跳过
 
+### 桌面端 Codex 主控（验收中）
+
+在桌面端启用 Codex 后，可从工作区打开交互主控终端。主控能用 OMT 工具派发子 agent、读取执行输出并停止自己派发的任务。会话恢复会沿用同一 agent 的子任务归属。当前进度见 [U19 验收记录](docs/plans/2026-11-19-u19-work-progress.md)，配置和故障处理见[运行手册](docs/runtime/operations.md#codex-主控验收)。
+
 ## 🤖 模型工具
 
 | 工具 | 用途 |

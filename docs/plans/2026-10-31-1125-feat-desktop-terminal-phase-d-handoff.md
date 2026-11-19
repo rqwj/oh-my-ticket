@@ -10,7 +10,7 @@
 |---|---|---|
 | 1 | 验收遗留的 11 项 | 停下，等 review |
 | 2 | U14 | 停下，等 review |
-| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 已提交，U18 实现已提交为 `a636f7b`，自动化评审完成；接下来 U19，后续每单元 review |
+| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 已提交，U18 实现已提交为 `a636f7b`，自动化评审完成；U19 已完成针对性自动化，待真实 Codex、Claude、第二种 worker 与 GUI 验收 |
 | 3（顺延） | U14A：Codex 子 agent，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 保留 C2 未收口问题；U19 后继续剩余单元 |
 | 4 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
 
@@ -99,7 +99,9 @@ cd apps/desktop && pnpm test && pnpm build
 
 **U17 已完成（2026-11-17，实现提交 `1ecd262`）**：能力闸门、执行面 supervisor、认证 WS→stdio 桥、MCP/context 与假 Codex 的真 CLI/shim 集成已落地。正式评审 8 项全部修复，并修复复验发现的清理期间 shim 死亡竞态。最终 Rust workspace 732 passed / 0 failed / 5 ignored，根 TS 447/447，桌面 460/460；build/typecheck/clippy/fmt 与 daemon 链接隔离检查通过。设计、逐批证据和边界见 [U17 工作进度](2026-11-17-u17-work-progress.md)及台账 §149。U18 的后续完成状态见下文；U19 真机验收尚未进行。
 
-**U18 已完成（2026-11-17，实现提交 `a636f7b`）**：当前引用与持久能力分开记录；按认证连接关联选择响应，精确预检通过后预约目标并等待旧 shim 死亡/finalize，再创建同 agent 的新 Master exec。连续两次恢复、原有子 agent 查询/停止、空会话和歧义拒绝均有真 CLI/shim + 假 harness 覆盖。正式评审四项全部修复，额外 UI stale 投影回归也已修复。最终 Rust workspace 760 passed / 0 failed / 5 ignored，Codex 集成 28/28，桌面 462/462，build/typecheck/clippy/fmt 和链接隔离通过。逐批证据见 [U18 工作进度](2026-11-17-u18-work-progress.md)及台账 §150。下一步是 U19；真实账号和 GUI 仍按上述明确授权边界执行。
+**U18 已完成（2026-11-17，实现提交 `a636f7b`）**：当前引用与持久能力分开记录；按认证连接关联选择响应，精确预检通过后预约目标并等待旧 shim 死亡/finalize，再创建同 agent 的新 Master exec。连续两次恢复、原有子 agent 查询/停止、空会话和歧义拒绝均有真 CLI/shim + 假 harness 覆盖。正式评审四项全部修复，额外 UI stale 投影回归也已修复。最终 Rust workspace 760 passed / 0 failed / 5 ignored，Codex 集成 28/28，桌面 462/462，build/typecheck/clippy/fmt 和链接隔离通过。逐批证据见 [U18 工作进度](2026-11-17-u18-work-progress.md)及台账 §150。
+
+**U19 进展（2026-11-19）**：真 CLI/daemon/shim 已覆盖四种假 worker、派发策略、断线重连、连续恢复和 shim 突然退出后的精确恢复。桌面已修正 Codex 的 Shift+Enter 编码。下次从[工作进度](2026-11-19-u19-work-progress.md)和[真机操作单](2026-11-19-u19-live-acceptance.md)继续真实 Codex、Claude、Pi 及中文输入法验证。
 
 **同日后续更新**：§148 与 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)已验证专属 app-server 协议可以在首次提交前识别新建、`/new`、`/resume`；空会话在 server 退出后仍不可恢复，须失败可见。推荐每 exec 专属 server + 原生 TUI，由执行面监督，按连接关联响应、排除 ephemeral 与预读；最终接入须使用实测生效的 loopback WebSocket 鉴权组合，不能将未鉴权 Unix socket 当作主控隔离。
 
