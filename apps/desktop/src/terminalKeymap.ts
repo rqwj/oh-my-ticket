@@ -1,6 +1,6 @@
 /**
  * U8 / KTD15：内嵌终端的按键映射——按 harness 区分 Shift+Enter 的发送序列：
- * claude / opencode 发 `ESC CR`（`\x1b\r`），pi / omp 发 kitty keyboard
+ * claude / opencode 发 `ESC CR`（`\x1b\r`），codex / pi / omp 发 kitty keyboard
  * protocol 的 `CSI 13;2u`（`\x1b[13;2u`）。只在 keydown 发送；keypress 和
  * keyup 一律吞掉（同一按键事件链不得重复发送）。
  */
@@ -11,6 +11,7 @@ export function shiftEnterSequence(harness: string): string | null {
     case 'claude':
     case 'opencode':
       return '\x1b\r'
+    case 'codex':
     case 'pi':
     case 'omp':
       return '\x1b[13;2u'

@@ -75,6 +75,14 @@ describe('terminal keymap × real xterm', () => {
     expect(sent).toEqual(['\x1b[13;2u'])
   })
 
+  it('encodes Codex Shift+Enter separately from plain Enter', () => {
+    const { sent, press } = mount('codex')
+    press({ key: 'Enter', keyCode: 13, shiftKey: true })
+    expect(sent).toEqual(['\x1b[13;2u'])
+    press({ key: 'Enter', keyCode: 13 })
+    expect(sent).toEqual(['\x1b[13;2u', '\r'])
+  })
+
   it('unknown harness: shift+enter falls through to xterm', () => {
     const { sent, press } = mount('nope')
     press({ key: 'Enter', keyCode: 13, shiftKey: true })

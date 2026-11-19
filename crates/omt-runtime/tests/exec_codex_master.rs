@@ -1,4 +1,4 @@
-//! U17: real CLI/shim/supervisor, fake Codex only. No account or model access.
+//! Real CLI/shim/supervisor with fake Codex and worker harnesses.
 
 #[test]
 fn codex_hidden_supervisor_refuses_unbacked_entry() {
@@ -101,7 +101,12 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         ctx.runtime_dir = ctx.dir.path().join("runtime ' with\\ spaces");
-        ctx.home = ctx.dir.path().join(if mode == "u18_worker" {
+        let worker_harness = if mode == "u18_worker" {
+            Some("pi")
+        } else {
+            mode.strip_prefix("u19_")
+        };
+        ctx.home = ctx.dir.path().join(if worker_harness.is_some() {
             "workspace/.omt"
         } else {
             "home"
@@ -195,13 +200,23 @@ impl Fixture {
         }
         let daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
         assert!(common::wait_for_descriptor(&ctx.runtime_dir, Duration::from_secs(10)).is_some());
-        if mode == "u18_worker" {
-            let worker = ctx.dir.path().join("fake-pi");
-            std::fs::write(&worker, "#!/bin/sh\nexec sleep 120\n").unwrap();
+        if let Some(harness) = worker_harness {
+            let worker = ctx.dir.path().join(format!("fake-{harness}"));
+            let body = if mode == "u18_worker" {
+                "#!/bin/sh\nexec sleep 120\n".into()
+            } else {
+                format!(
+                    "#!/bin/sh\nexec {} {} worker {} \"$@\"\n",
+                    quote(&python),
+                    quote(script.to_str().unwrap()),
+                    quote(harness)
+                )
+            };
+            std::fs::write(&worker, body).unwrap();
             std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
             omt_harness::harness::upsert_config(
                 &ctx.runtime_dir,
-                "pi",
+                harness,
                 HarnessUserConfig {
                     enabled: true,
                     binary: BinarySource::Manual {
@@ -231,7 +246,7 @@ impl Fixture {
                     "--type",
                     kind,
                     "--title",
-                    "U18 worker lifecycle",
+                    "Codex worker lifecycle",
                 ]);
                 if !parent.is_empty() {
                     command.args(["--parent", &parent]);
@@ -256,8 +271,12 @@ impl Fixture {
                 )
                 .unwrap();
             std::fs::write(
-                evidence.join("worker-task.json"),
-                json!({"homeId":response["homes"][0]["homeId"],"nodeId":parent,"harness":"pi"})
+                evidence.join(if mode == "u18_worker" {
+                    "worker-task.json"
+                } else {
+                    "matrix-task.json"
+                }),
+                json!({"homeId":response["homes"][0]["homeId"],"nodeId":parent,"harness":harness})
                     .to_string(),
             )
             .unwrap();
@@ -305,6 +324,9 @@ impl Fixture {
     fn evidence(&self, name: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
+            if let Ok(error) = std::fs::read_to_string(self.evidence.join("matrix-error.json")) {
+                panic!("{}: {error}", self.mode);
+            }
             if let Ok(text) = std::fs::read_to_string(self.evidence.join(name)) {
                 return serde_json::from_str(&text).unwrap();
             }
@@ -925,6 +947,78 @@ fn codex_shim_death_and_max_duration_end_the_entire_execution() {
 }
 
 #[test]
+fn codex_reconciled_shim_loss_resumes_saved_thread_and_accepts_new_selection() {
+    let fixture = Fixture::start("u18_saved", None);
+    let ready = fixture.evidence("ready.json");
+    let reference = ready["reference"].as_str().unwrap();
+    let old = fixture.agent().execs.pop().unwrap();
+    assert!(omt_exec::control::shim_alive(&old));
+    assert_eq!(
+        unsafe { libc::kill(old.shim_pid.unwrap() as i32, libc::SIGKILL) },
+        0
+    );
+    fixture.assert_children_gone();
+    // Simulate reopening after the supervisor's parent-death cleanup. Reconcile
+    // distinguishes this case from a surviving orphan that needs explicit handling.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while omt_exec::control::shim_alive(&old)
+        || omt_exec::control::identity_alive(old.pid, old.process_start_id.as_deref())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "old execution survived shim loss"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        omt_exec::control::reconcile_on_startup(&fixture.ctx.runtime_dir),
+        1
+    );
+    let reconciled = fixture.agent();
+    assert_eq!(reconciled.status, AgentRecordStatus::Failed);
+    assert_eq!(
+        reconciled.attachment,
+        omt_exec::agents::AgentAttachment::None
+    );
+    assert_eq!(
+        reconciled
+            .execs
+            .last()
+            .unwrap()
+            .harness_session_ref
+            .as_deref(),
+        Some(reference)
+    );
+
+    std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+    let recovered = resume(&fixture).unwrap();
+    assert_eq!(recovered.agent_id, reconciled.id);
+    assert_ne!(recovered.exec_id, old.exec_id);
+    assert_eq!(fixture.evidence("ready.json")["reference"], reference);
+    let current = fixture.agent();
+    assert_eq!(current.execs.len(), 2);
+    let live = current.execs.last().unwrap();
+    assert_eq!(live.exec_id, recovered.exec_id);
+    assert_eq!(live.harness_session_ref.as_deref(), Some(reference));
+    assert!(omt_exec::control::shim_alive(live));
+    std::fs::write(fixture.evidence.join("switch"), "").unwrap();
+    let switched = fixture.evidence("switched.json");
+    assert_ne!(switched["reference"], reference);
+    assert_eq!(
+        fixture
+            .agent()
+            .execs
+            .last()
+            .unwrap()
+            .harness_session_ref
+            .as_deref(),
+        switched["reference"].as_str()
+    );
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+}
+
+#[test]
 fn codex_successful_tui_exit_can_close_tcp_without_a_ws_close_frame() {
     let fixture = Fixture::start("abrupt_quit", None);
     fixture.evidence("ready.json");
@@ -1167,6 +1261,84 @@ fn codex_two_masters_in_one_workspace_keep_independent_references() {
 }
 
 #[test]
+fn codex_master_mcp_dispatches_supported_worker_matrix() {
+    for (harness, expected_status) in [
+        ("claude", "exited"),
+        ("pi", "failed"),
+        ("omp", "failed"),
+        ("opencode", "killed"),
+    ] {
+        let fixture = Fixture::start(&format!("u19_{harness}"), None);
+        let result = fixture.evidence("matrix-result.json");
+        let worker = fixture.evidence("worker-result.json");
+        let task = fixture.evidence("matrix-task.json");
+        let status = &result["status"];
+        let exec = &status["exec"];
+        assert_eq!(result["discovered"]["state"], "ready", "{harness}");
+        assert_eq!(result["discovered"]["enabled"], true);
+        let models = &result["models"];
+        match harness {
+            "claude" => assert_eq!(models, &json!([])),
+            "omp" => assert_eq!(models[0]["id"], "test-model"),
+            _ => assert_eq!(models[0]["id"], "fixture/test-model"),
+        }
+        assert_eq!(result["policy"]["allowFromMcp"], false);
+        assert_eq!(status["homeId"], task["homeId"]);
+        assert_eq!(status["agent"]["id"], worker["agentId"]);
+        assert_eq!(status["agent"]["harness"], harness);
+        assert_eq!(
+            status["agent"]["parent"],
+            json!({"homeId":"h_test","agentId":fixture.outcome.agent_id})
+        );
+        assert_eq!(exec["role"], "worker");
+        assert_eq!(exec["mode"], "headless");
+        assert_eq!(exec["nodeId"], task["nodeId"]);
+        assert_eq!(exec["runId"], worker["runId"]);
+        assert_eq!(exec["execId"], worker["execId"]);
+        assert_eq!(result["listed"]["agentId"], worker["agentId"]);
+        assert_eq!(result["listed"]["launchedBy"], "mcp");
+        assert_eq!(
+            status["agent"]["status"], expected_status,
+            "{harness}: {status}"
+        );
+        let run = &result["run"];
+        assert_eq!(run["items"][0]["nodeId"], task["nodeId"]);
+        if harness == "claude" {
+            assert_eq!(run["run"]["status"], "completed");
+            assert_eq!(run["items"][0]["state"], "done");
+            assert!(result["tail"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "assistant_text"
+                    && event["text"] == "U19 completed ticket"));
+        } else {
+            assert_eq!(run["run"]["status"], "running");
+            assert_eq!(run["items"][0]["state"], "pending");
+            match harness {
+                "pi" => assert!(exec["failureDetail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("U19 simulated provider failure")),
+                "omp" => assert!(exec["failureDetail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("未认领任何项即退出")),
+                _ => {
+                    assert_eq!(
+                        result["stop"],
+                        json!({"execId":worker["execId"],"stopped":true})
+                    );
+                    assert_eq!(exec["killReason"], "user");
+                    assert_eq!(result["afterCancel"], "canceled");
+                }
+            }
+        }
+        assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+    }
+}
+
+#[test]
 fn codex_dispatched_real_fake_worker_survives_two_resumes_and_owned_stop() {
     let fixture = Fixture::start("u18_worker", None);
     fixture.evidence("ready.json");
@@ -1183,6 +1355,43 @@ fn codex_dispatched_real_fake_worker_survives_two_resumes_and_owned_stop() {
         })
     );
     assert!(omt_exec::control::shim_alive(&initial.exec));
+    // Drop the UI-side socket and reconnect to the same running master while
+    // its detached worker is alive, before any resume creates a new exec.
+    let attach = || {
+        use omt_exec::pty_proto::{self, FrameType, HelloClient};
+        use std::os::unix::net::UnixStream;
+        let path =
+            omt_exec::pty_host::socket_path(&fixture.ctx.runtime_dir, &fixture.outcome.exec_id);
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello = HelloClient {
+            proto: pty_proto::PROTO_VERSION,
+            last_offset: 0,
+            cols: 80,
+            rows: 24,
+        };
+        pty_proto::write_frame(
+            &mut stream,
+            FrameType::Hello,
+            &pty_proto::encode_hello_client(&hello),
+        )
+        .unwrap();
+        let (kind, reply) = pty_proto::read_frame(&mut stream).unwrap().unwrap();
+        assert_eq!(kind, FrameType::Hello);
+        assert_eq!(
+            pty_proto::decode_hello_server(&reply).unwrap().exec_id,
+            fixture.outcome.exec_id
+        );
+        stream
+    };
+    drop(attach());
+    assert!(omt_exec::control::shim_alive(
+        fixture.agent().execs.last().unwrap()
+    ));
+    assert!(omt_exec::control::shim_alive(&initial.exec));
+    drop(attach());
     for iteration in 1..=2 {
         if iteration == 2 {
             std::fs::write(fixture.evidence.join("stop-worker"), "").unwrap();

@@ -2674,54 +2674,36 @@ describe('U12 AgentsPanel：父子嵌套与停止询问', () => {
     expect(kidRow.closest('.agent-nest')).not.toBeNull()
   })
 
-  it('R30：停止带运行中子 agent 的主 agent——询问「一并停止」；选否只停主 agent', async () => {
+  it.each([
+    { harness: 'claude', stopChildren: false },
+    { harness: 'claude', stopChildren: true },
+    { harness: 'codex', stopChildren: false },
+    { harness: 'codex', stopChildren: true },
+  ])('R30/U19：停止 $harness 主控，按选择处理本地和跨工作区子 agent（stopChildren=$stopChildren）', async ({ harness, stopChildren }) => {
+    askMock.mockResolvedValue(stopChildren)
     const onStopAgent = vi.fn()
-    const master = makeAgent('a-master2', 'exec-m2', { harness: 'claude' })
+    const master = makeAgent('a-master', 'exec-master', { harness })
     master.execs[0].mode = 'interactive'
-    const kid1 = makeAgent('a-k1', 'exec-k1', {
-      harness: 'pi',
-      parent: { homeId: 'h_here', agentId: 'a-master2' },
-    })
-    const kid2 = makeAgent('a-k2', 'exec-k2', {
-      harness: 'pi',
-      parent: { homeId: 'h_here', agentId: 'a-master2' },
-    })
+    master.execs[0].role = 'master'
+    const parent = { homeId: 'h_here', agentId: master.id }
+    const local = makeAgent('a-local', 'exec-local', { harness: 'pi', parent })
+    const remote = makeAgent('a-remote', 'exec-remote', { harness: 'claude', parent })
+    const done = makeAgent('a-done', 'exec-done', { status: 'exited', parent })
+    const unrelated = makeAgent('a-other', 'exec-other')
     await renderPanel({
       homeId: 'h_here',
-      agents: [master, kid1, kid2],
+      agents: [master, local, done, unrelated],
+      crossHomeChildren: [{ homeId: 'h_elsewhere', agent: remote }],
       onStopAgent,
-      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
     })
-    // 两段式停止按钮：首击进入确认态，二击确认（master 在列表首位）
-    fireEvent.click(screen.getAllByRole('button', { name: '终止' })[0])
-    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
+
+    const row = within(screen.getByText(master.displayName).closest<HTMLElement>('.agent-row')!)
+    fireEvent.click(row.getByRole('button', { name: '终止' }))
+    fireEvent.click(row.getByRole('button', { name: '确认终止' }))
     await waitFor(() => expect(askMock).toHaveBeenCalledTimes(1))
     expect(askMock.mock.calls[0][0]).toContain('2 个运行中的子 agent')
-    // 选否（askMock 默认 false）：只停主 agent
-    await waitFor(() => expect(onStopAgent).toHaveBeenCalledTimes(1))
-    expect(onStopAgent).toHaveBeenCalledWith('exec-m2')
-  })
-
-  it('R30：选是——主 agent 与运行中子 agent 一并停止', async () => {
-    askMock.mockResolvedValue(true)
-    const onStopAgent = vi.fn()
-    const master = makeAgent('a-master3', 'exec-m3', { harness: 'claude' })
-    master.execs[0].mode = 'interactive'
-    const kid = makeAgent('a-k3', 'exec-k3', {
-      harness: 'pi',
-      parent: { homeId: 'h_here', agentId: 'a-master3' },
-    })
-    await renderPanel({
-      homeId: 'h_here',
-      agents: [master, kid],
-      onStopAgent,
-      fetchRun: vi.fn().mockResolvedValue(runDetail([])),
-    })
-    fireEvent.click(screen.getAllByRole('button', { name: '终止' })[0])
-    fireEvent.click(screen.getByRole('button', { name: '确认终止' }))
-    await waitFor(() => expect(onStopAgent).toHaveBeenCalledTimes(2))
-    expect(onStopAgent).toHaveBeenCalledWith('exec-m3')
-    expect(onStopAgent).toHaveBeenCalledWith('exec-k3')
+    const expected = stopChildren ? ['exec-local', 'exec-master', 'exec-remote'] : ['exec-master']
+    await waitFor(() => expect(onStopAgent.mock.calls.map(([id]) => id).sort()).toEqual(expected))
   })
 
   it('F-TERM-152：询问框打不开时不停任何 agent，错误上屏', async () => {

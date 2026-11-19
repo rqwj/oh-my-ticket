@@ -1,8 +1,10 @@
-"""U17 fake harness. Test-only WS framing; production uses tungstenite."""
+"""Fake Codex server/TUI and U19 workers. Production uses tungstenite."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -12,6 +14,93 @@ import time
 import tomllib
 from pathlib import Path
 
+def record(name, value):
+    path = root / name
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value))
+    tmp.replace(path)
+
+def master_mcp_env(server):
+    env = os.environ.copy()
+    for key in ("OMT_MASTER_EXEC", "OMT_RUNTIME_DIR"):
+        env.pop(key, None)
+        if key in server.get("env_vars", []) and key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+@contextmanager
+def mcp_tools(server, env):
+    """Keep the injected MCP bridge alive for dependent claim/report or start/stop calls."""
+    with subprocess.Popen([server["command"], *server["args"]], env=env, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as bridge:
+        next_id = 0
+        def request(method, params):
+            nonlocal next_id
+            next_id += 1
+            print(json.dumps({"jsonrpc": "2.0", "id": next_id, "method": method,
+                              "params": params}), file=bridge.stdin, flush=True)
+            for line in bridge.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == next_id:
+                    return reply["result"]
+            raise EOFError(f"MCP closed during {method}")
+
+        def call(name, **args):
+            result = request("tools/call", {"name": name, "arguments": args})
+            assert result["isError"] is False, (name, result["content"])
+            return json.loads(result["content"][0]["text"])
+
+        try:
+            request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                   "clientInfo": {"name": "u19-fixture", "version": "1"}})
+            print('{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                  file=bridge.stdin, flush=True)
+            yield call
+        finally:
+            bridge.stdin.close()
+            try:
+                bridge.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                bridge.kill()
+
+def fake_worker(harness):
+    if "--version" in sys.argv:
+        print(f"{harness} fake-u19")
+        return
+    if "models" in sys.argv or "--list-models" in sys.argv:
+        print({"omp": "fixture (1)\n│ test-model │ 1K │",
+               "pi": "provider model context\nfixture test-model 1K",
+               "opencode": "fixture/test-model"}[harness])
+        return
+    assert os.environ["OMT_EXEC_ID"] and "OMT_MASTER_EXEC" not in os.environ
+    if harness == "claude":
+        # Use the actual launch prompt and the worker's own injected MCP actor.
+        prompt = next(arg for arg in sys.argv if "run__claim with homeId" in arg)
+        home_id, run_id = re.search(r'run__claim with homeId "([^"]+)" and runId "([^"]+)"', prompt).groups()
+        config = json.loads(Path(sys.argv[sys.argv.index("--mcp-config") + 1]).read_text())
+        with mcp_tools(config["mcpServers"]["omt-exec"], os.environ) as call:
+            target = {"homeId": home_id, "runId": run_id}
+            claim = call("run__claim", **target)
+            call("run__report", **target, nodeId=claim["item"]["nodeId"],
+                 leaseToken=claim["lease"]["token"], outcome="done", note="U19 completed ticket")
+        event = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "U19 completed ticket"}]}}
+    elif harness == "pi":
+        event = {"type": "agent_end", "messages": [{"role": "assistant", "stopReason": "error",
+                  "errorMessage": "U19 simulated provider failure"}], "willRetry": False}
+    elif harness == "omp":
+        event = {"type": "message_update", "assistantMessageEvent": {
+            "type": "text_end", "content": "U19 exiting without claim"}}
+    else:
+        assert harness == "opencode"
+        event = {"type": "text", "part": {"type": "text", "text": "U19 waiting for stop"}}
+    print(json.dumps(event), flush=True)
+    if harness == "opencode":
+        time.sleep(120)
+
+if sys.argv[1:2] == ["worker"]:
+    fake_worker(sys.argv[2])
+    sys.exit(0)
 if "--version" in sys.argv:
     print("codex fake-u17")
     sys.exit(0)
@@ -19,18 +108,46 @@ if "--version" in sys.argv:
 root = Path(os.environ["OMT_U17_EVIDENCE"])
 mode = os.environ.get("OMT_U17_MODE", "normal")
 
-def record(name, value):
-    path = root / name
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value))
-    tmp.replace(path)
+def dispatch_worker(server):
+    task = json.loads((root / "matrix-task.json").read_text())
+    harness = task["harness"]
+    with mcp_tools(server, master_mcp_env(server)) as call:
+        listing = call("harness__list")
+        discovered = next(entry for entry in listing["harnesses"] if entry["id"] == harness)
+        models = call("harness__models", harness=harness)
+        policy = call("exec__policy")
+        worker = call("exec__start", **task)
+        record("worker-result.json", worker)  # Panic-safe Rust fixture cleanup.
+        target = {"execId": worker["execId"]}
+        stopped = None
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            status = call("exec__status", **target)
+            tail = call("exec__tail", **target)
+            if not stopped and harness == "opencode" and any(
+                event.get("text") == "U19 waiting for stop" for event in tail["events"]
+            ):
+                stopped = call("exec__stop", **target)
+            if status["agent"]["status"] in ("exited", "failed", "killed") and tail["done"]:
+                break
+            time.sleep(.05)
+        else:
+            raise TimeoutError(f"{harness} did not settle")
+        rows = call("exec__list", homeId=task["homeId"])["execs"]
+        run_target = {"homeId": task["homeId"], "runId": worker["runId"]}
+        run = call("run__get", **run_target)
+        canceled = None
+        if stopped:
+            # Stopping a process preserves its pending run until explicitly canceled.
+            call("run__control", **run_target, action="cancel")
+            canceled = call("run__get", **run_target)["run"]["status"]
+        record("matrix-result.json", {"discovered": discovered, "models": models["models"],
+               "policy": policy["policy"], "status": status, "tail": tail, "stop": stopped,
+               "listed": next(row for row in rows if row["execId"] == worker["execId"]),
+               "run": run, "afterCancel": canceled})
 
 def mcp_call(server, variant="valid"):
-    env = os.environ.copy()
-    for key in ("OMT_MASTER_EXEC", "OMT_RUNTIME_DIR"):
-        env.pop(key, None)
-        if key in server.get("env_vars", []) and key in os.environ:
-            env[key] = os.environ[key]
+    env = master_mcp_env(server)
     if variant == "missing":
         env.pop("OMT_MASTER_EXEC", None)
     args = list(server["args"])
@@ -155,7 +272,14 @@ if "app-server" in sys.argv:
         elif request.get("method") == "thread/unsubscribe":
             print(json.dumps({"id": request["id"], "result": {"status": "unsubscribed"}}), flush=True)
         elif request.get("method") == "turn/start":
-            record("aux-primary-turn.json", {"forwarded": True})
+            if mode.startswith("u19_"):
+                try:
+                    dispatch_worker(config["mcp_servers"]["omt-exec"])
+                except Exception as error:
+                    record("matrix-error.json", {"failure": str(error)})
+                    raise
+            else:
+                record("aux-primary-turn.json", {"forwarded": True})
             print(json.dumps({"id": request["id"], "result": {}}), flush=True)
         elif request.get("method") == "thread/start":
             # U18/评审#4/#5：假服务显式回传辅助身份；仅记录是否错误转发超额请求。
@@ -324,6 +448,9 @@ else:
         if mode == "u18_ambiguous": sys.exit(0)
         raise
 record("ready.json", {"ready": True, "reference": reference})
+if mode.startswith("u19_"):
+    send({"id": 3, "method": "turn/start", "params": {"threadId": reference}})
+    assert "result" in receive()
 if mode.startswith(("u18_pending_", "u18_rejected_switch_")):
     send({"id": 3, "method": "thread/start", "params": {"ephemeral": False}})
     if mode.startswith("u18_pending_"):
