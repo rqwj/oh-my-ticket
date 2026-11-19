@@ -1894,6 +1894,31 @@ export function useTreeStore() {
     [initializeWorkspaces],
   )
 
+  // 旧版迁移可能把同一个 home 的原始路径和规范路径一并落盘。
+  // 历史 homeId 可重复，只有文件系统确认指向同一目录才移除别名。
+  useEffect(() => {
+    const list = state.workspaces
+    const seenIds = new Set<string>()
+    const repeatedIds = new Set<string>()
+    for (const { homeId } of list) {
+      if (!homeId) continue
+      if (seenIds.has(homeId)) repeatedIds.add(homeId)
+      seenIds.add(homeId)
+    }
+    if (repeatedIds.size === 0) return
+    const paths = [...new Set(list.filter(w => repeatedIds.has(w.homeId)).map(w => w.path))]
+    if (paths.length < 2) return
+    let canceled = false
+    void invoke<string[]>('workspace_path_aliases', { paths }).then(aliases => {
+      if (canceled || !aliases.length) return
+      const redundantPaths = new Set(aliases)
+      updateWorkspaces(current => current === list
+        ? current.filter(w => !redundantPaths.has(w.path))
+        : current)
+    }).catch(() => {})
+    return () => { canceled = true }
+  }, [state.workspaces, updateWorkspaces])
+
   /**
    * U1：图标栏点击切换（KTD14 懒声明）。已开（homeId/路径命中 daemon 的
    * home）→ 直接 selectHome；未开且路径已失效（known-homes 探测）→ 图标

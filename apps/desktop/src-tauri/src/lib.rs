@@ -397,6 +397,7 @@ pub fn run() {
             workspace::workspace_reveal,
             workspace::workspace_session_counts,
             workspace::rail_sync,
+            workspace::workspace_path_aliases,
             terminal::terminal_open,
             terminal::terminal_attach,
             terminal::terminal_write,

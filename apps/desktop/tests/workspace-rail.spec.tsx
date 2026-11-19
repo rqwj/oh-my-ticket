@@ -63,8 +63,8 @@ describe('U1 首次迁移（KTD14）', () => {
     mockDaemon(
       [homeA, homeB],
       [
-        // 与 daemon 重复的 open 条目（去重）+ 一个额外的 open 条目
-        { path: '/tmp/ws1/.omt', name: '.omt', kind: 'workspace', open: true, missing: false, lastHomeId: 'h_a' },
+        // 同一个 home 的规范路径 + 一个额外的 open 条目
+        { path: '/private/tmp/ws1/.omt', name: '.omt', kind: 'workspace', open: true, missing: false, lastHomeId: 'h_a' },
         { path: '/tmp/ws3/.omt', name: '.omt', kind: 'workspace', open: true, missing: false, lastHomeId: 'h_c' },
       ],
     )
@@ -84,6 +84,33 @@ describe('U1 首次迁移（KTD14）', () => {
       { path: '/tmp/ws2/.omt', homeId: 'h_b', name: 'ws2' },
       { path: '/tmp/ws3/.omt', homeId: 'h_c', name: 'ws3' },
     ])
+  })
+
+  it('清理已保存的路径别名并同步侧栏，同时保留共享历史 id 的其他目录', async () => {
+    const global = { path: '/tmp/u19/global', homeId: 'h_global', name: 'global' }
+    const alias = { ...global, path: '/private/tmp/u19/global' }
+    const other = { path: '/tmp/other/global', homeId: 'h_global', name: 'other' }
+    const expected = [global, other]
+    window.localStorage.setItem(STORED_KEY, JSON.stringify([global, alias, other]))
+    mockDaemon([{ ...global, kind: 'global' }])
+    const invokeDefault = invokeMock.getMockImplementation()!
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === 'workspace_path_aliases') {
+        return Promise.resolve(args.paths.includes(alias.path) ? [alias.path] : [])
+      }
+      return invokeDefault(cmd, args)
+    })
+
+    const { App } = await import('../src/App')
+    render(<App />)
+    await waitFor(() => expect(railIcons()).toHaveLength(2))
+    expect(invokeMock).toHaveBeenCalledWith('workspace_path_aliases', {
+      paths: [global.path, alias.path, other.path],
+    })
+    expect(JSON.parse(window.localStorage.getItem(STORED_KEY)!)).toEqual(expected)
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('rail_sync', { paths: expected.map(w => w.path) }),
+    )
   })
 })
 

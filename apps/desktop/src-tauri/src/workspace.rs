@@ -17,6 +17,7 @@
 //! `spawn_blocking` 跑在阻塞线程池；会话锁只经阻塞令牌取得（模块外无同步
 //! 锁入口）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use tauri::State;
@@ -288,9 +289,44 @@ pub fn rail_sync(paths: Vec<String>) -> Result<(), String> {
     omt_exec::rail::save(&daemon::runtime_dir(), &owned)
 }
 
+/// 返回列表中指向同一目录的后续路径。解析失败的路径保留在侧栏。
+#[tauri::command(async)]
+pub fn workspace_path_aliases(paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| std::fs::canonicalize(path).is_ok_and(|canonical| !seen.insert(canonical)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_path_aliases_removes_only_resolved_duplicate_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global");
+        let alias = tmp.path().join("alias");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&global).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&global, &alias).unwrap();
+
+        for (first, second) in [(&global, &alias), (&alias, &global)] {
+            let paths = [
+                first.clone(),
+                other.clone(),
+                tmp.path().join("missing"),
+                second.clone(),
+            ];
+            assert_eq!(
+                workspace_path_aliases(paths.map(|p| p.display().to_string()).into()),
+                [second.display().to_string()]
+            );
+        }
+    }
 
     /// 记录型 spawn：不真正执行，记下 (program, args)。
     struct Recorder {
