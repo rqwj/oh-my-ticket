@@ -77,6 +77,20 @@ CM4 的恢复预检与辅助会话字段见[后续取证](#cm4-恢复预检与�
 - 两个测试主控均正常退出（退出码 0），探针和对应 app-server 均已结束。隔离桌面的 harness 配置已按字节恢复，Agent 2 仍在运行。脱敏摘要在 `/tmp/u19-cm4-tui.eSbELi/evidence/verified-summary.json`。
 - **待处理**：默认 MCP 注入下，Codex 0.169.0 的自动标题辅助会话创建仍会失败。保留现有主会话跟踪逻辑，后续用移除此临时配置的环境重验上游修复或 OMT 的配置兼容方案。
 
+## CM5 配置与失败真机验收（2026-11-19）
+
+沿用 macOS 26.6 的 U19 隔离桌面、`4d14e75` 执行 sidecar 和原生 Codex CLI 0.169.0。各场景均从 Project A 的桌面终端入口进入。
+
+| 场景 | 实测结果 |
+|---|---|
+| 未登录的 Codex home | 全新文件型认证配置下，CLI 返回 `Not logged in`，原生 TUI 显示登录方式。停在引导时，OMT 已连接到 PTY，协议侧尚未发起 `thread/start`。取消引导后，该执行记为失败，无已选 thread。 |
+| 同名 URL 型 `omt-exec` | 手写测试配置中的 URL 与 OMT 注入的 stdio 配置冲突。终端回放显示 `url is not supported for stdio` 并标出 `mcp_servers.omt-exec`。OMT 将执行记为 `failed`，无已选 thread。 |
+| 必需 MCP 无法启动 | 测试包装器仅将 `omt-exec` 的命令改为不存在的路径，保留 `required=true`。真实 app-server 的 `thread/start` 返回 `-32603`，终端显示必需 MCP `omt-exec` 初始化失败及 `os error 2`。执行为 `failed`，无已选 thread。 |
+| 失效会话引用 | 将已保存样本的恢复入口临时指向缺少该会话的 Codex home。`thread/read` 返回 `-32600`，桌面提示无法恢复。状态记为 `unavailable`，原引用和 exec 数保持，协议只走到预检。 |
+| 带空格的工作区与恢复 | 首次启动在 `Project A` 成功创建主 thread，提交本机对照消息后写入会话。切回保存该会话的 Codex home，再次点击恢复成功，同一 agent 的第二条 exec 选中完全相同的 thread。对照消息使用本机故障模型端点。 |
+
+MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通用退出失败。首个 URL 样本因测试 TOML 层级写错而提前失败，表中结论来自修正后的重跑。所有本轮执行已结束，探针观察到的 app-server 和 shim 已退出，隔离 harness 配置已按字节恢复，Agent 2 仍在线。脱敏摘要在 `/tmp/u19-cm5.GuCqbL/verified-summary.json`。
+
 ## 验证环境和剩余工作
 
 - 真机启动：隔离桌面 Project A → Agents → Codex CLI。首次启动读取旧版 sidecar，提示 `unsupported harness type: codex`；重新构建并替换为同源 CLI/daemon 后，Agent 2 显示 running、终端已连接，原生 TUI 显示 `Hooks need review`。已关闭重复开发窗口，保留验收窗口。此步确认启动和连接，模型对话、工具调用及恢复待验。
@@ -84,4 +98,4 @@ CM4 的恢复预检与辅助会话字段见[后续取证](#cm4-恢复预检与�
 - U19 隔离 Codex home 的 `codex login status` 返回 `Logged in using ChatGPT`，退出码 0。本次仅核验登录状态，真实模型调用与跨 harness 派发待验。
 
 - 编译使用仓库现有的 mbx `target` 软链，同源构建 omt、omt-daemon 和 Tauri 桌面程序。Rust 集成测试使用隔离 runtime、假 harness 和本地 socket。
-- 独立 Codex home 已用于上文真实模型、原生审批、父进程链、重连及桌面输入验收。真实 worker 准备选 Claude 与 Pi，派发仍暂缓。CM5 最终组合复核、跨 harness 派发与活跃子任务的生命周期仍待验。结果填入 findings log §151。
+- 独立 Codex home 已用于上文真实模型、原生审批、父进程链、重连及桌面输入验收。CM5 的配置和失败场景已完成真机复核。真实跨 harness 派发和活跃子任务的生命周期仍待验，Claude 与 Pi 的派发暂缓。结果填入 findings log §151。
