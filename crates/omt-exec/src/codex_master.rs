@@ -22,6 +22,7 @@ use crate::spec::LaunchSpec;
 pub const TOKEN_ENV: &str = "OMT_CODEX_REMOTE_TOKEN";
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(10);
+const CLEAN_TUI_EXIT_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -686,8 +687,14 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
             break Ok(status.code().unwrap_or(1));
         }
         if let Some((at, reason)) = disconnected {
-            // Native /quit closes its socket just before the TUI process exits.
-            if at.elapsed() >= Duration::from_millis(500) {
+            // Native /exit closes the connection before its shutdown finishes.
+            // A clean bridge close can precede a zero TUI exit by more than 500 ms.
+            let grace = if clean_disconnect {
+                CLEAN_TUI_EXIT_GRACE
+            } else {
+                Duration::from_millis(500)
+            };
+            if at.elapsed() >= grace {
                 break Err(reason.into());
             }
         } else if server_status.is_some() {

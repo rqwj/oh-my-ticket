@@ -187,6 +187,8 @@ if "app-server" in sys.argv:
     if mode == "shutdown_stubborn":
         record("backend-shutdown.json", {"stdinClosed": True})
         time.sleep(120)
+    if (root / "delay-clean-quit").exists():
+        record("backend-shutdown.json", {"stdinClosed": True})
     sys.exit(0)
 
 endpoint = sys.argv[sys.argv.index("--remote") + 1]
@@ -372,4 +374,12 @@ else:
     time.sleep(.1)
 send(None, 8)
 stream.close()
+if (root / "delay-clean-quit").exists():
+    # Measure from the bridge dropping app-server stdin, so startup or
+    # scheduling delays cannot shorten the TUI's simulated shutdown.
+    deadline = time.monotonic() + 10
+    while not (root / "backend-shutdown.json").exists():
+        assert time.monotonic() < deadline, "bridge did not close app-server stdin"
+        time.sleep(.01)
+    time.sleep(.75)
 sys.exit(0)

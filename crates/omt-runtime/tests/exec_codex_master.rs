@@ -1306,8 +1306,21 @@ fn codex_new_empty_selection_never_resumes_previous_saved_thread() {
         Some(current.as_str())
     );
     assert!(omt_exec::control::shim_alive(agent.execs.last().unwrap()));
+    std::fs::write(fixture.evidence.join("delay-clean-quit"), "").unwrap();
     std::fs::write(fixture.evidence.join("quit"), "").unwrap();
-    fixture.terminal();
+    let agent = fixture.terminal();
+    assert_eq!(
+        fixture.evidence("backend-shutdown.json")["stdinClosed"],
+        true
+    );
+    assert_eq!(
+        agent.status,
+        AgentRecordStatus::Exited,
+        "{}",
+        fixture.screen()
+    );
+    assert_eq!(agent.execs.last().unwrap().exit_code, Some(0));
+    fixture.assert_children_gone();
 }
 
 #[test]
