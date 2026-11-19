@@ -8,6 +8,7 @@
 //!   `.output()` 直等，挂起的 binary 会永久阻塞）。
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -36,35 +37,121 @@ pub fn augmented_path() -> String {
 
 /// 在给定 PATH 串上查找可执行文件（探测与测试共用；`which_binary` 用增广 PATH）。
 pub fn which_binary_in(path_var: &str, name: &str) -> Option<PathBuf> {
-    for dir in path_var.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = PathBuf::from(dir).join(name);
-        if candidate.is_file()
-            && std::fs::metadata(&candidate)
-                .map(|m| {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        m.permissions().mode() & 0o111 != 0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        true
-                    }
-                })
-                .unwrap_or(false)
-        {
-            return Some(candidate);
-        }
-    }
-    None
+    path_var
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| is_executable(candidate))
 }
 
-/// 在增广 PATH 上查找可执行文件。
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            metadata.is_file()
+        }
+    })
+}
+
+fn absolute_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn pi_in_nvm(nvm_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(nvm_dir.join("versions/node"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let mut parts = name.to_str()?.strip_prefix('v')?.splitn(3, '.');
+            let version: (u32, u32, u32) = (
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            );
+            let pi = entry.path().join("bin/pi");
+            is_executable(&pi).then_some((version, pi))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, pi)| pi)
+}
+
+fn find_pi() -> Option<PathBuf> {
+    let home = absolute_env_path("HOME");
+    let nvm_dirs = [
+        absolute_env_path("NVM_DIR"),
+        absolute_env_path("XDG_CONFIG_HOME").map(|dir| dir.join("nvm")),
+        home.as_ref().map(|dir| dir.join(".nvm")),
+    ];
+    nvm_dirs
+        .into_iter()
+        .flatten()
+        .find_map(|dir| pi_in_nvm(&dir))
+        .or_else(|| which_binary_in(&augmented_path(), "pi"))
+        .or_else(|| {
+            let package_manager_bins = [
+                absolute_env_path("NPM_CONFIG_PREFIX").map(|dir| dir.join("bin")),
+                absolute_env_path("npm_config_prefix").map(|dir| dir.join("bin")),
+                absolute_env_path("PNPM_HOME"),
+                absolute_env_path("BUN_INSTALL").map(|dir| dir.join("bin")),
+                absolute_env_path("XDG_DATA_HOME").map(|dir| dir.join("pnpm")),
+            ];
+            let user_bins = [
+                ".npm-global/bin",
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".bun/bin",
+                ".nix-profile/bin",
+            ];
+            package_manager_bins
+                .into_iter()
+                .flatten()
+                .chain(
+                    home.iter()
+                        .flat_map(|dir| user_bins.map(|bin| dir.join(bin))),
+                )
+                .map(|dir| dir.join("pi"))
+                .find(|pi| is_executable(pi))
+        })
+}
+
+/// Pi 优先扫描 nvm 的 Node 版本目录，再查找常见的全局安装位置。
 pub fn which_binary(name: &str) -> Option<PathBuf> {
-    which_binary_in(&augmented_path(), name)
+    if name == "pi" {
+        find_pi()
+    } else {
+        which_binary_in(&augmented_path(), name)
+    }
+}
+
+/// npm 安装的 Pi 用 `/usr/bin/env node` 启动，优先使用与它同目录的 Node。
+pub fn pi_node_bin_dir(program: &Path) -> Option<&Path> {
+    if program.file_name()? != "pi" {
+        return None;
+    }
+    program
+        .parent()
+        .filter(|dir| dir.is_absolute() && is_executable(&dir.join("node")))
+}
+
+/// 给直接启动的 harness 补全 PATH。登录 shell 应在初始化后挂上同目录 Node。
+pub fn path_for_program(program: &Path) -> OsString {
+    let path = augmented_path();
+    pi_node_bin_dir(program)
+        .and_then(|dir| {
+            std::env::join_paths(
+                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)),
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| path.into())
 }
 
 /// `<binary> <probe_args>` 首行输出，带超时（F1：原 `.output()` 会永久挂起）。
@@ -79,7 +166,7 @@ pub fn probe_version(binary: &Path, args: &[&str], timeout_secs: u64) -> Option<
         // F-U1-7：stderr 也读——有的 CLI 把版本号打到 stderr
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
-        .env("PATH", augmented_path())
+        .env("PATH", path_for_program(binary))
         .spawn()
         .ok()?;
     // 两路各起一个读线程（先于等待退出——F-BENCH-21：退出后才读会在大输出时卡死）
@@ -127,7 +214,7 @@ pub fn capture_with_timeout(binary: &Path, args: &[&str], timeout_secs: u64) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
-        .env("PATH", augmented_path())
+        .env("PATH", path_for_program(binary))
         .spawn()
         .ok()?;
     let mut pipe = child.stdout.take()?;
@@ -464,9 +551,8 @@ pub fn upsert_config(
 /// `Manual` 校验文件存在且可执行；错误信息带解析后的完整路径（§3.1）。
 pub fn resolve_program(cfg: &HarnessUserConfig, binary_name: &str) -> Result<PathBuf, String> {
     match &cfg.binary {
-        BinarySource::Detected => which_binary(binary_name).ok_or_else(|| {
-            format!("未在 PATH 检测到 {binary_name}（含常见前缀），可在设置中手动指定")
-        }),
+        BinarySource::Detected => which_binary(binary_name)
+            .ok_or_else(|| format!("未自动检测到 {binary_name}，可在设置中手动指定")),
         BinarySource::Manual { path } => {
             let candidate = PathBuf::from(path);
             if !candidate.is_file() {
@@ -1021,7 +1107,7 @@ pub fn probe_all<T: Send>(
 
 /// 登录/列模型用的 binary 解析（原桌面端 `resolve_login_program`，A4 下沉）：
 /// 与派发不同，**不要求 enabled**（用户通常先登录再启用；列模型是启用前的
-/// 探查动作）。Manual 路径须存在；Detected 走增广 PATH 现场重探。
+/// 探查动作）。Manual 路径须存在；Detected 现场重探。
 pub fn resolve_listing_program(runtime_dir: &Path, provider_id: &str) -> Result<PathBuf, String> {
     let descriptor = descriptor_of(provider_id)
         .ok_or_else(|| format!("unsupported harness type: {provider_id}"))?;
@@ -1036,7 +1122,7 @@ pub fn resolve_listing_program(runtime_dir: &Path, provider_id: &str) -> Result<
     }
     which_binary(descriptor.binary_name).ok_or_else(|| {
         format!(
-            "PATH 上未找到 {}，请先安装或在设置中手动指定",
+            "未自动检测到 {}，请先安装或在设置中手动指定",
             descriptor.binary_name
         )
     })

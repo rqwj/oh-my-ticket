@@ -41,6 +41,68 @@ fn harness_list_and_policy_work_without_a_daemon() {
 }
 
 #[test]
+fn pi_detection_finds_nvm_and_falls_back_to_user_bin() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let ctx = TestCtx::spawn_named("local-cli-pi-detect");
+    let home = ctx.dir.path();
+    let versions = home.join(".nvm/versions/node");
+    let install_pi = |bin: &Path, version: &str| {
+        install_fake_node_pi(
+            bin,
+            &format!(
+                "case \"$1\" in\n  --version) echo {version};;\n  --list-models) echo 'provider model context'; echo 'test example 1000';;\nesac"
+            ),
+        );
+    };
+    let expected = versions.join("v22.23.1/bin");
+    install_pi(&expected, "1.3.0");
+    install_pi(&versions.join("v22.9.0/bin"), "1.2.0");
+    let broken = versions.join("v24.0.0/bin");
+    fs::create_dir_all(&broken).unwrap();
+    symlink("missing", broken.join("pi")).unwrap();
+    let local_bin = home.join(".local/bin");
+    install_pi(&local_bin, "1.1.0");
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(omt_path())
+            .arg("--runtime-dir")
+            .arg(&ctx.runtime_dir)
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+            .env_remove("NVM_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let assert_pi = |bin: &Path, version: &str| {
+        let list = run(&["harness", "list", "--json"]);
+        let pi = list["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == "pi")
+            .unwrap();
+        assert_eq!(pi["detectedPath"], bin.join("pi").to_str().unwrap());
+        assert_eq!(pi["detectedVersion"], version);
+        let models = run(&["harness", "models", "pi", "--json"]);
+        assert_eq!(models["models"][0]["id"], "test/example");
+    };
+    assert_pi(&expected, "1.3.0");
+    fs::remove_dir_all(versions).unwrap();
+    assert_pi(&local_bin, "1.1.0");
+}
+
+#[test]
 fn exec_start_denied_by_policy_exits_3_with_structured_problem() {
     let ctx = TestCtx::spawn_named("local-cli-deny");
     std::fs::create_dir_all(ctx.runtime_dir.join("exec")).unwrap();
@@ -105,25 +167,15 @@ fn nested_dispatch_marker_denies_start_and_stop() {
 
 // ── A9：CLI 派发全链路（真 daemon + 假 harness）─────────────────────────
 
-/// 复制 exec_shim.rs `rig_at` 的必要部分：可执行脚本 + Manual harness 配置。
-fn install_fake_pi(ctx: &TestCtx, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = ctx.dir.path().join("fake-pi");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    omt_harness::harness::upsert_config(
-        &ctx.runtime_dir,
-        "pi",
-        omt_harness::harness::HarnessUserConfig {
-            enabled: true,
-            binary: omt_harness::harness::BinarySource::Manual {
-                path: path.display().to_string(),
-            },
-            extra_args: vec![],
-            env: Default::default(),
-        },
-    )
-    .unwrap();
+fn install_fake_node_pi(bin: &std::path::Path, body: &str) {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fs::create_dir_all(bin).unwrap();
+    let pi = bin.join("pi");
+    fs::write(&pi, format!("#!/usr/bin/env node\n{body}\n")).unwrap();
+    fs::set_permissions(pi, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("/bin/sh", bin.join("node")).unwrap();
 }
 
 /// epic → story → ticket 三连建（`omt create`），返回 ticket 的 nodeId。
@@ -159,15 +211,27 @@ fn cli_exec_start_launches_tails_and_records_origin() {
     let _daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
     common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
         .expect("daemon");
-    install_fake_pi(
-        &ctx,
+    let nvm_dir = ctx.dir.path().join("custom nvm");
+    let bin = nvm_dir.join("versions/node/v22.23.1/bin");
+    install_fake_node_pi(
+        &bin,
         r#"echo '{"type":"session","id":"s-1"}'; sleep 1; exit 0"#,
     );
+    omt_harness::harness::upsert_config(
+        &ctx.runtime_dir,
+        "pi",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     // 建一张 ticket（epic → story → ticket）
     let ticket = create_ticket_chain(&ctx);
-    let out = run_cli(
-        &ctx,
-        &[
+    let out = std::process::Command::new(omt_path())
+        .arg("--runtime-dir")
+        .arg(&ctx.runtime_dir)
+        .args([
             "--home",
             ctx.home_str(),
             "exec",
@@ -177,8 +241,11 @@ fn cli_exec_start_launches_tails_and_records_origin() {
             "--node",
             &ticket,
             "--json",
-        ],
-    );
+        ])
+        .env("NVM_DIR", nvm_dir)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -218,6 +285,7 @@ fn cli_exec_start_launches_tails_and_records_origin() {
         serde_json::from_slice(&run_cli(&ctx, &["exec", "status", &exec_id, "--json"]).stdout)
             .unwrap();
     assert_eq!(status["exec"]["launchedBy"], "cli");
+    assert_eq!(status["exec"]["harnessSessionId"], "s-1", "{status}");
     // Q-2：node 状态没有被 node/execute 改成 in_progress（假 harness 不 claim，节点保持 open）
     let shown = run_cli(&ctx, &["--home", ctx.home_str(), "show", &ticket]);
     let node: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();

@@ -621,14 +621,20 @@ pub fn run_host(
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
     }
 
-    // KTD10：登录 shell 承载。参数不经 shell 拼接（exec "$0" "$@" 形式），
-    // 无需转义；env 现场取值（spec/记录/日志都不含 env 值）。
+    // KTD10：登录 shell 承载，参数按位置传递。Pi 的 Node 路径在 shell
+    // 初始化后加入 PATH，避免被 shell 配置覆盖。
     let mut command = CommandBuilder::new(&spec.shell);
     command.arg("-l");
     command.arg("-i");
     command.arg("-c");
-    command.arg(r#"exec "$0" "$@""#);
+    let node_bin = omt_harness::harness::pi_node_bin_dir(&spec.program);
+    command.arg(if node_bin.is_some() {
+        r#"node_bin=$1; shift; PATH="$node_bin:$PATH" exec "$0" "$@""#
+    } else {
+        r#"exec "$0" "$@""#
+    });
     command.arg(&spec.program);
+    command.args(node_bin);
     command.args(&spec.args);
     command.cwd(&spec.cwd);
     for (key, value) in &spec.env {
@@ -939,6 +945,45 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_runs_pi_with_sibling_node() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let bin = tmp.path().join("node bin");
+        std::fs::create_dir(&bin).unwrap();
+        symlink("/bin/sh", bin.join("node")).unwrap();
+        let pi = bin.join("pi");
+        std::fs::write(
+            &pi,
+            "#!/usr/bin/env node\n[ \"$#\" -eq 1 ] && [ \"$1\" = 'argument with spaces' ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = PtySpawnSpec {
+            shell: "/bin/sh".into(),
+            program: pi,
+            args: vec!["argument with spaces".into()],
+            env: [("PATH".into(), "/usr/bin:/bin".into())].into(),
+            cwd: tmp.path().into(),
+            cols: 80,
+            rows: 24,
+            cleanup_process_group: false,
+        };
+        let outcome = run_host(
+            &spec,
+            tmp.path(),
+            "exec-pi-node",
+            &tmp.path().join("screen"),
+            &AtomicBool::new(false),
+            Some(Duration::from_secs(10)),
+            None,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    }
 
     fn exit_then_stop_during_group_cleanup(code: i32) -> PtyHostOutcome {
         let tmp = tempfile::Builder::new()

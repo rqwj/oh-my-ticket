@@ -301,7 +301,7 @@ export function HarnessManagerTab({ homes }: Props) {
                     <dt>版本</dt>
                     <dd>{entry.detectedVersion ? <span className="mono">{entry.detectedVersion}</span> : '—'}</dd>
                   </dl>
-                  <p className="settings-hint">每次派发现场重探 PATH，不落死路径（brew 升级换位置不失效）。</p>
+                  <p className="settings-hint">每次派发时重新查找可执行文件。</p>
                 </>
               ) : (
                 <>
@@ -317,7 +317,7 @@ export function HarnessManagerTab({ homes }: Props) {
                   </div>
                   {entry.state === 'notDetected' && (
                     <p className="settings-hint hm-warn">
-                      未在 PATH 检测到 {entry.label}，必须手动指定可执行文件路径。
+                      未检测到 {entry.label}，必须手动指定可执行文件路径。
                     </p>
                   )}
                   {entry.detectedVersion && (

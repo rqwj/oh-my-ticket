@@ -485,7 +485,7 @@ impl ExecutionManager {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .stdin(std::process::Stdio::null())
-            .env("PATH", harness::augmented_path())
+            .env("PATH", harness::path_for_program(&req.program))
             .env("OMT_RUNTIME_DIR", runtime_dir)
             // Q-12：被派发的 harness 及其子进程（含注入的 omt mcp 桥）凭它识别自己
             .env("OMT_EXEC_ID", &req.exec_id)
