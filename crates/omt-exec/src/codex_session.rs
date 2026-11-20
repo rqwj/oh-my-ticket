@@ -12,6 +12,10 @@ pub struct SessionState {
     pub revision: u64,
     pub diagnostic: Option<String>,
     pub reservation: Option<Reservation>,
+    /// An attempt with no observed selection retains its explicit, previously confirmed target.
+    /// This is independent of the current connection's observed selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_target: Option<String>,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,11 +390,19 @@ pub(crate) fn reference(exec: &crate::agents::ExecRecord) -> Result<&str, String
         .codex_session
         .as_ref()
         .ok_or("Codex 当前会话引用尚未确认，无法恢复")?;
-    if state.selection != Selection::Selected {
-        return Err("Codex 当前会话未确认或正在切换，无法恢复".into());
-    }
     if state.reservation.as_ref().is_some_and(Reservation::alive) {
         return Err("Codex 会话正在恢复".into());
+    }
+    if state.selection == Selection::Unknown
+        && state.revision == 0
+        && exec.harness_session_ref.is_none()
+    {
+        if let Some(target) = state.resume_target.as_deref().filter(|id| valid_ref(id)) {
+            return Ok(target);
+        }
+    }
+    if state.selection != Selection::Selected {
+        return Err("Codex 当前会话未确认或正在切换，无法恢复".into());
     }
     exec.harness_session_ref
         .as_deref()
@@ -421,6 +433,7 @@ impl ResumeGuard {
             if a.last_exec_id.as_deref() != Some(&expected.exec_id) {
                 return false;
             }
+            recover_startup_target(runtime, home, a);
             let Some(exec) = a.execs.last_mut() else {
                 return false;
             };
@@ -461,6 +474,79 @@ impl Drop for ResumeGuard {
                 }
             });
     }
+}
+
+/// Recover only a failed attempt with no observed selection, using its own explicit target.
+/// The bridge stores each selection request before forwarding it to the app-server.
+/// Older confirmed executions prove that target's provenance, never select a fallback.
+pub(crate) fn recover_startup_target(
+    runtime: &Path,
+    home: &str,
+    agent: &mut crate::agents::AgentRecord,
+) {
+    use crate::agents::{AgentRecordStatus, ExecMode, ExecRole};
+    if agent.harness != "codex" || agent.status != AgentRecordStatus::Failed {
+        return;
+    }
+    let Some((exec, previous_execs)) = agent.execs.split_last_mut() else {
+        return;
+    };
+    if agent.last_exec_id.as_deref() != Some(&exec.exec_id)
+        || exec.mode != ExecMode::Interactive
+        || exec.role != ExecRole::Master
+        || exec.codex_session.is_some()
+        || exec.harness_session_ref.is_some()
+    {
+        return;
+    }
+    let confirmed_refs = || {
+        previous_execs
+            .iter()
+            .filter(|previous| {
+                previous.exec_id != exec.exec_id
+                    && previous.mode == ExecMode::Interactive
+                    && previous.role == ExecRole::Master
+                    && previous
+                        .codex_session
+                        .as_ref()
+                        .is_some_and(|state| state.selection == Selection::Selected)
+            })
+            .filter_map(|previous| previous.harness_session_ref.as_deref())
+            .filter(|id| valid_ref(id))
+    };
+    if confirmed_refs().next().is_none() {
+        return;
+    }
+    let Ok(dir) = crate::layout::agent_dir(runtime, home, &agent.id) else {
+        return;
+    };
+    if crate::layout::validate_segment("exec id", &exec.exec_id).is_err() {
+        return;
+    }
+    let path = crate::layout::exec_file(&dir, &exec.exec_id, crate::layout::ExecFile::Spec);
+    let Ok(spec) = crate::spec::LaunchSpec::read(&path) else {
+        return;
+    };
+    if spec.home_id != home
+        || spec.agent_id != agent.id
+        || spec.exec_id != exec.exec_id
+        || spec.harness != "codex"
+        || spec.role != ExecRole::Master
+        || !spec.mode.is_interactive()
+    {
+        return;
+    }
+    let Some(target) = spec.resume_session.filter(|id| valid_ref(id)) else {
+        return;
+    };
+    if !confirmed_refs().any(|reference| reference == target) {
+        return;
+    }
+    exec.codex_session = Some(SessionState {
+        resume_target: Some(target),
+        diagnostic: Some("resumeNotSelected".into()),
+        ..SessionState::default()
+    });
 }
 
 /// U18：只读已存数据，不加载或恢复 thread；不注入 OMT MCP/hook 或执行身份。

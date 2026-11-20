@@ -160,6 +160,8 @@ export interface ExecRecord {
     persistence: 'unverified' | 'verified' | 'unavailable'
     revision?: number
     diagnostic?: string | null
+    /** Exact target retained when a resume attempt failed before session selection. */
+    resumeTarget?: string | null
   } | null
   /** KTD18/R23：接管结束后待用户裁决 ticket 状态。 */
   pendingStatusDecision?: boolean

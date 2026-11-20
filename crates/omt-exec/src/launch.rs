@@ -375,15 +375,24 @@ pub fn resume_terminal(
         let reference = session_ref.as_deref().ok_or("Codex 当前会话引用缺失")?;
         if let Err(error) = crate::codex_session::probe(runtime_dir, home_path, reference) {
             // U18：不改变选择/版本，也不覆盖并发写入的新结果。
-            agents::update_exec(runtime_dir, home_id, agent_id, exec_id, |current| {
+            agents::update_agent(runtime_dir, home_id, agent_id, |record| {
+                if record.last_exec_id.as_deref() != Some(exec_id) {
+                    return false;
+                }
+                crate::codex_session::recover_startup_target(runtime_dir, home_id, record);
+                let Some(current) = record.execs.last_mut() else {
+                    return false;
+                };
                 if current.codex_session == exec.codex_session
                     && current.harness_session_ref == exec.harness_session_ref
                 {
                     if let Some(state) = current.codex_session.as_mut() {
                         state.persistence = crate::codex_session::Persistence::Unavailable;
                         state.diagnostic = Some("preflightFailed".into());
+                        return true;
                     }
                 }
+                false
             })?;
             return Err(error);
         }

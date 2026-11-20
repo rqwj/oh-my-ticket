@@ -275,6 +275,7 @@ pub fn list_agents(runtime_dir: &Path, home_id: &str) -> Result<(Vec<AgentRecord
         parse_failed |= failed || has_unrecovered_corrupt(&path);
         if !record.id.is_empty() {
             migrate_parent_compat(&mut record, home_id);
+            crate::codex_session::recover_startup_target(runtime_dir, home_id, &mut record);
             agents.push(record);
         }
     }
@@ -612,6 +613,7 @@ pub fn get_agent(
     }
     if !record.id.is_empty() {
         migrate_parent_compat(&mut record, home_id);
+        crate::codex_session::recover_startup_target(runtime_dir, home_id, &mut record);
     }
     Ok((!record.id.is_empty()).then_some(record))
 }

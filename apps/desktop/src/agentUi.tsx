@@ -17,6 +17,8 @@ export function codexResumeIssue(agent: AgentRecord): string | null {
   const selection = exec.codexSession?.selection
   if (active && (!selection || selection === 'unknown' || selection === 'pending')
     && !exec.codexSession?.diagnostic) return null
+  if (selection === 'unknown' && exec.codexSession?.revision === 0
+    && exec.codexSession.resumeTarget && !exec.harnessSessionRef) return null
   if (exec.codexSession?.selection !== 'selected' || !exec.harnessSessionRef) {
     return '当前 Codex 会话引用尚未确认，无法恢复；不会使用其他会话。'
   }

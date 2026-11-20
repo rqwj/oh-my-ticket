@@ -60,6 +60,9 @@ fn configuration_args(
     args.extend([
         "-c".into(),
         format!("developer_instructions={}", literal(&context(spec))),
+        // The supervised client must connect before any interactive startup prompt.
+        "-c".into(),
+        "check_for_update_on_startup=false".into(),
     ]);
     let hook = format!(
         "{} --runtime-dir {} exec-hook codex-context",
@@ -391,15 +394,21 @@ fn bridge(
         }
     });
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut connection_received = false;
     let mut socket = loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("Codex TUI 未在 30 秒内连接专属服务");
+            return Err(if connection_received {
+                "Codex TUI 未在 30 秒内连接专属服务（本地连接认证未完成）"
+            } else {
+                "Codex TUI 未在 30 秒内连接专属服务（未收到本地连接）"
+            });
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                connection_received = true;
                 if let Some(socket) = authenticate(stream, &token) {
                     authenticated.store(true, Ordering::SeqCst);
                     break socket;
@@ -756,6 +765,9 @@ mod tests {
         assert!(args
             .iter()
             .any(|arg| arg.contains("exec-hook codex-context")));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "check_for_update_on_startup=false"));
         for rejected in [
             vec!["--remote", "SECRET"],
             vec!["exec"],

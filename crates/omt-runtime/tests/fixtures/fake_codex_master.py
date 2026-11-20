@@ -322,7 +322,7 @@ record("tui.json", {"pid": os.getpid(), "pgid": os.getpgrp(), "argv": sys.argv[1
     "snapshot": os.environ.get("OMT_U17_SNAPSHOT"), "binary": os.environ.get("OMT_U17_BINARY"),
     "term": os.environ.get("TERM"), "colorterm": os.environ.get("COLORTERM"),
     "tokenHash": hashlib.sha256(token.encode()).hexdigest(), "isTTY": os.isatty(0), "worker": "OMT_EXEC_ID" in os.environ})
-if mode == "unconnected_quit":
+if mode == "unconnected_quit" or (root / "resume-unconnected").exists():
     record("unconnected-quit.json", {"exitCode": 0, "connected": False})
     sys.exit(0)
 

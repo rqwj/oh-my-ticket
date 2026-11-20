@@ -710,6 +710,60 @@ fn codex_empty_or_unavailable_thread_preserves_live_exec_and_can_retry() {
 }
 
 #[test]
+fn codex_resume_can_retry_exact_target_after_tui_fails_before_connecting() {
+    let fixture = Fixture::start("u18_saved", None);
+    let reference = fixture.evidence("ready.json")["reference"].clone();
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+    std::fs::remove_file(fixture.evidence.join("quit")).unwrap();
+    std::fs::write(fixture.evidence.join("resume-unconnected"), "").unwrap();
+    resume(&fixture).unwrap();
+    let failed = fixture.terminal();
+    assert_eq!(failed.status, AgentRecordStatus::Failed);
+    assert!(failed.execs.last().unwrap().harness_session_ref.is_none());
+    let failed_exec = failed.execs.last().unwrap();
+    assert_eq!(
+        failed_exec.codex_session.as_ref().unwrap().selection,
+        omt_exec::codex_session::Selection::Unknown
+    );
+    let dir = omt_exec::layout::agent_dir(&fixture.ctx.runtime_dir, "h_test", &failed.id).unwrap();
+    let spec_path =
+        omt_exec::layout::exec_file(&dir, &failed_exec.exec_id, omt_exec::layout::ExecFile::Spec);
+    let mut spec = omt_exec::spec::LaunchSpec::read(&spec_path).unwrap();
+    let target = spec.resume_session.clone();
+    spec.resume_session = Some("unconfirmed-other-thread".into());
+    spec.write(&spec_path).unwrap();
+    assert!(
+        resume(&fixture).is_err(),
+        "must not fall back to older references for an unconfirmed target"
+    );
+    spec.resume_session = target;
+    spec.write(&spec_path).unwrap();
+    std::fs::write(fixture.evidence.join("probe-fail"), "").unwrap();
+    assert!(resume(&fixture).is_err());
+    let rejected = fixture.agent();
+    let session = rejected
+        .execs
+        .last()
+        .unwrap()
+        .codex_session
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        session.persistence,
+        omt_exec::codex_session::Persistence::Unavailable
+    );
+    assert_eq!(session.diagnostic.as_deref(), Some("preflightFailed"));
+    std::fs::remove_file(fixture.evidence.join("probe-fail")).unwrap();
+    std::fs::remove_file(fixture.evidence.join("resume-unconnected")).unwrap();
+    std::fs::remove_file(fixture.evidence.join("ready.json")).unwrap();
+    resume(&fixture).expect("a pre-connection failure must retain the exact resume target");
+    assert_eq!(fixture.evidence("ready.json")["reference"], reference);
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+}
+
+#[test]
 fn codex_resume_error_is_failed_even_when_native_tui_exits_zero() {
     let fixture = Fixture::start("u18_saved", None);
     fixture.evidence("ready.json");
@@ -746,6 +800,7 @@ fn codex_native_pty_mcp_context_and_auth_roundtrip() {
         server["config"], tui["config"],
         "native remote TUI must share the server config overrides"
     );
+    assert_eq!(tui["config"]["check_for_update_on_startup"], false);
     assert_eq!(server["worker"], false);
     assert_eq!(tui["worker"], false);
     assert_eq!(tui["isTTY"], true);
