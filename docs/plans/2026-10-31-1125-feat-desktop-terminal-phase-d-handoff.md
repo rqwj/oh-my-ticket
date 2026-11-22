@@ -2,6 +2,8 @@
 
 本文交给实现 agent。2026-11-16 用户将 Codex CLI 主 harness 提为当前优先级：在已完成的验收遗留修复与 U14 基础上，先做主计划 U16–U19（Codex 主控），再续做 U14A（Codex 子 agent），最后做 U15（pi / omp / opencode 主控）。保留原批次编号与 U-ID，新增优先批次，避免历史记录失去指向。
 
+**2026-11-22 范围更新（用户指定）**：真实 Claude 验收先从当前 U19 排除，以真实 Codex 主控与 Pi 完成闭环，不再要求第二种真实 worker。保留既有 Claude 能力和自动化回归，本轮不启动真实 Claude，也不把排除项写为通过。历史进度按原日期保留，当前剩余项以 [U19 工作进度](2026-11-19-u19-work-progress.md#当前范围与剩余工作2026-11-22)为准。
+
 - 分支：继续现有 `feat/desktop-terminal-phase-d`；该分支原从 phase-c 的 `a7ea84e` 建立。B、C 的 PR 由用户另行处理，不要动这两个分支。保留当前未提交的 §146 评审与 C2 补充，不重建或覆盖它们。
 - 需求与设计：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`，U14、U14A、U15 按单元标题查找。
 - 问题原文：`docs/plans/2026-09-06-1245-review-desktop-agents-dispatch-findings-log.md` 的台账。动手前先读对应行，本文只写取舍。
@@ -10,7 +12,7 @@
 |---|---|---|
 | 1 | 验收遗留的 11 项 | 停下，等 review |
 | 2 | U14 | 停下，等 review |
-| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U16 及 CM4 后续已有实测；U17 已提交，U18 实现已提交为 `a636f7b`，自动化评审完成；U19 已完成针对性自动化，待真实 Codex、Claude、第二种 worker 与 GUI 验收 |
+| 当前优先 | U16–U19：Codex 主控，见主计划同名单元 | U17/U18 实现已提交；U19 自动化与真实 Codex/Pi 生命周期已有证据，继续完成剩余四组收尾；真实 Claude 已从本轮范围排除 |
 | 3（顺延） | U14A：Codex 子 agent，见 `2026-11-01-2311-feat-codex-harness-plan.md` | 保留 C2 未收口问题；U19 后继续剩余单元 |
 | 4 | U15：先写 spike 清单，由用户跑完再实现 | 清单写完就停下 |
 
@@ -95,7 +97,7 @@ cd apps/desktop && pnpm test && pnpm build
 1. **U16：交互验证与契约定案。** 已由用户明确授权的验收 session 完成 2026-11-17 隔离实测（Codex CLI 0.169.0），见 [U16 记录](2026-11-17-codex-master-u16-validation.md)与台账 §147。CM1–CM3、CM5 的外部契约已定案；首轮 CM4 的并发和连续两次恢复通过，但 hook 不覆盖提交前引用；后续协议方案及新的集成门禁见下文更新。CM6 只有 PTY 字节输入证据。旧 headless C0 不替代本轮结果，本轮授权也不改变其他实现 session 的真实账号边界。
 2. **U17：主控启动与 MCP。** 复用 C1 的通用设施和既有 master 身份校验，先加 mode/role 能力闸门，再注册 Codex 主控。暂不开放 Codex worker 或接管；不能把默认白名单当成能力闸门。
 3. **U18：会话跟踪与恢复。** 精确保存会话引用，连续两次恢复保持同一 agent 和子 agent 关联；缺失/歧义时明确失败，不能猜最近会话。
-4. **U19：派发与生命周期验收。** 真 daemon/CLI/shim + 假 harness 自动化，随后授权环境下用真实 Codex 主控派发至少两个已有 harness（含 Claude），覆盖完成、失败、停止、桌面重连和主控恢复。
+4. **U19：派发与生命周期验收。** 真 daemon/CLI/shim + 假 harness 自动化，随后授权环境下用真实 Codex 主控派发 Pi，覆盖完成、失败、停止、桌面重连和主控恢复。按 2026-11-22 用户调整，真实 Claude 与第二种真实 worker 要求先从本轮门禁排除。
 
 **U17 已完成（2026-11-17，实现提交 `1ecd262`）**：能力闸门、执行面 supervisor、认证 WS→stdio 桥、MCP/context 与假 Codex 的真 CLI/shim 集成已落地。正式评审 8 项全部修复，并修复复验发现的清理期间 shim 死亡竞态。最终 Rust workspace 732 passed / 0 failed / 5 ignored，根 TS 447/447，桌面 460/460；build/typecheck/clippy/fmt 与 daemon 链接隔离检查通过。设计、逐批证据和边界见 [U17 工作进度](2026-11-17-u17-work-progress.md)及台账 §149。U18 的后续完成状态见下文；U19 真机验收尚未进行。
 

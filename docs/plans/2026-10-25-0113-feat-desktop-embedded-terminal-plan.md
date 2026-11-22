@@ -8,13 +8,14 @@ artifact_readiness: implementation-ready
 product_contract_source: ce-brainstorm
 execution: code
 deepened: 2026-10-25
-updated: 2026-11-17
+updated: 2026-11-22
 ---
 
 # Desktop Embedded Terminal and Workspace Rail - Plan
 
 ## Goal Capsule
 
+- **当前验收范围（2026-11-22，用户指定）**：真实 Claude 验收先从 U19 排除，不再作为完成门禁。本轮以真实 Codex 主控派发 Pi 验证闭环，不要求补齐第二种真实 worker。保留既有 Claude 能力及假 harness 自动化回归，不启动真实 Claude；此范围调整不代表 Claude 真机验收通过。
 - **当前优先级（2026-11-16）**：先交付 Codex CLI 主 harness，在 OMT 内派发、查看和停止已有 harness 的子 agent，并支持主控会话重连与恢复。追加 U16–U19，沿用既有 U-ID；U14A 的 Codex 子 agent 剩余工作及 U15 的其他主控排在其后。U16 按验证项设置准入条件：CM1–CM3、CM5 定案后进入 U17；U18 还需 CM4 定案；CM6 的验证及其要求的按键适配须在 U19 终端验收前完成。历史 headless spike 不替代这些交互证据。
 - **Objective**：桌面端内嵌终端，作为与主 agent 日常对话、派发 ticket 的入口；同时用左侧工作区图标栏替换右上角的工作区切换弹窗。
 - **Authority hierarchy**：
@@ -1039,14 +1040,14 @@ CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` �
 **Approach**：先用真实 daemon/CLI/shim 与假 Codex/worker 覆盖完整调用链，再在授权隔离环境用真实 Codex 主控派发现有 harness。只复用现有工具与权限，不新增编排协议；自动化测试不依赖真实账号或在线模型。
 
 **Test scenarios**：
-1. harness/list、models、exec/start、list、status、tail、policy 可用；对现有 claude/pi/omp/opencode 分别用假 worker 验证派发与 parent 服务端归属；真实验收至少两个已安装 harness，其中一个是 Claude。
+1. harness/list、models、exec/start、list、status、tail、policy 可用；对现有 claude/pi/omp/opencode 分别用假 worker 验证派发与 parent 服务端归属；本轮真实验收使用 Codex 主控与 Pi worker。按 2026-11-22 用户决定，排除真实 Claude，不再要求至少两种真实 worker。
 2. 一个任务完成并能读回结果，另一个长任务可由该主控停止；运行失败、未认领和取消分别正确落状态，不能凭进程 exit 0 认定 run 成功。
 3. terminalMasterDispatch 关闭/开启即时生效；目标白名单、并发/时长、图标栏跨工作区边界不放宽；普通 MCP 关闭时合法 master 仍按独立开关判断。对非自身子 agent 的停止请求被拒绝。
 4. 关闭/重开桌面端后主控与子执行继续并可 attach；主控停止时分别验证保留/停止子 agent；daemon 重启后可重连，响应阶段失败的写请求不自动重放。
 5. 真实 Codex MCP 进程通过最近 shim 祖先验证；重连、两次恢复、中文输入和快捷键符合 CM1–CM6；MCP 审批拒绝有可见反馈，不静默开启全局免审批。
-6. 未支持的 Codex worker 与接管继续拒绝，已有 Claude 主控与其他 workers 的行为保持；不把 U14A §146 的缺陷因“主控已可用”标为修复。
+6. 未支持的 Codex worker 与接管继续拒绝，已有 Claude 主控与其他 workers 的行为保持，并保留自动化回归；真实 Claude 启动与派发不在本轮验收范围。不把 U14A §146 的缺陷因“主控已可用”标为修复。
 
-**Verification**：自动化门禁全过，真实版本与主控/子执行验收证据记录完整。U19 完成后才将 Codex 主控标为可用；不代表 Codex 子 agent 或接管已完成。
+**Verification**：自动化门禁全过，当前范围内真实 Codex/Pi 的版本与主控/子执行验收证据记录完整；真实 Claude 排除项不计为未完成门禁，也不得写为已验证。U19 完成后才将 Codex 主控标为可用；不代表 Codex 子 agent 或接管已完成。
 
 **2026-11-19 进度**：真实 OMT 组件配合假 harness 已验证四种 worker 的派发和状态、权限限制、断线重连与连续恢复。xterm 的 Codex Shift+Enter 已修正。真实模型派发及 CM1–CM6 桌面验收待执行，U19 保持进行中。见[工作进度](2026-11-19-u19-work-progress.md)、[真机操作单](2026-11-19-u19-live-acceptance.md)和 findings log §151。
 
