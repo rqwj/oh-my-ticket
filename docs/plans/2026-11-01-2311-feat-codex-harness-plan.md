@@ -5,7 +5,7 @@
 ## Priority Update 2026-11-16
 
 - 当前主线见 `docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md` 的 U16–U19：Codex 在 OMT 交互终端中作为主控，派发、观察、停止已有 harness 子 agent，并支持重连和恢复。
-- 本文 C0/C1 的已有结论与基础设施可复用；C2 仍以 findings log §146 为准，F-TERM-217–223 未修复，原评审补充保留。C2–C5 不再整体阻塞主控；如共享路径被主控实际使用，只提前处理必要缺陷。
+- 本文 C0/C1 的已有结论与基础设施可复用；§146 的 C2 原评审保留。2026-11-22 已完成 F-TERM-217–223 修复（`40dfb8e`），独立复核及最终回归通过，C2 已收口，记录见 findings log §155。C3–C5 继续按增量边界推进，不覆盖已验收的主控能力。
 - 主控与 worker 的启动/审批/会话契约分别验证。C0 的 headless 样本不能证明交互主控可用。主控注册后，未验收的 worker 和接管必须仍被 UI 与后端拒绝。
 - C3 的描述符注册、C4 的注入基础可能由 U17 先交付；后续执行本计划时复用已落实现，不重复注册、不覆盖主控支持。下文涉及“主控尚不支持”的历史描述按本节及逐项补充解释。
 - **2026-11-17 更新（U17 实现提交 `1ecd262`）**：U17 已实现 Codex 共享描述符、仅 Interactive/Master 能力、专属 server/TUI 启动与主控 MCP/context，并完成评审修复与自动化验证，见 [U17 工作进度](2026-11-17-u17-work-progress.md)。本计划 C3/C4 后续必须复用它；worker/takeover 尚未开放，主控恢复归 U18，最终真实支持验收归 U19。
@@ -304,6 +304,10 @@ S13 分两部分，都放回隔离的 `$CODEX_HOME`，结束后恢复：
 测试：上表每行一个用例，fixture 用 C0 的脱敏真实样本，没有样本的行在注释里写明来源是 `exec_events.rs`。覆盖乱序结果按 ID 配对；同一份样本走 `parse_line` 和 `parse_line_auto` 结果相同；`turn.failed` 后 exit 1 时 `failureDetail` 是真实错误；`error` 后 `turn.completed` 判成功；`aggregated_output` 和未知事件含假 `auth.json`、`OPENAI_API_KEY=sk-...` 时，jsonl 和 `exec__tail` 没有明文。
 
 C2 复核补充（§146）：`assistant_text`、`assistant_thinking` 不脱敏也不截断，与其他三家一致。失败详情的 stderr 尾部只取 raw.log 里的 `[stderr]` 行并去掉前缀，不混入 stdout。`last_error_text` 只收顶层 `error`，不收 `item.completed` 的 error。codex 的 raw 回落行，包括非 JSON、坏 JSON 和 stderr，同样先脱敏再截断。
+
+**2026-11-22 修复记录（已通过，`40dfb8e`）**：回答／思考完整保留；Codex 非 JSON、坏 JSON 和未知诊断统一清洗；已登记 Codex 的顶层 error 回放复用实时解析，其他 provider 的自动嗅探保持原规则。失败详情只取最后顶层 error 或最后 10 条 stderr，已剥离 stream 前缀和固定 stdin 提示。审查另复现 raw logger 多段写导致双 reader 前缀交错，已用 Codex 专属共享写锁修复，其他 harness 写入行为保持。新增回归覆盖真实 reader→jsonl→MCP 分页／桌面 raw 回放、双流并发、两条顶层 error、成功与失败退出，以及隔离子进程下的文件权限；MX1/MX2 均被测试抓住。F-TERM-222 只纠正注释，不新增裸令牌过滤规则。
+
+既有 jsonl 不追溯改写；缺少 agent/provider 记录的 legacy raw 维持嗅探，无法可靠归属 Codex 时不全局改变其他 harness。Codex worker／接管仍关闭，当前修复不代替 C3–C5。
 
 ## C3. 描述符、模型列表、设置页
 
