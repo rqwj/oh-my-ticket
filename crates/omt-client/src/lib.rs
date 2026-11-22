@@ -199,6 +199,33 @@ impl Client {
 
     /// Fresh handshake/request enrollment; stores the issued token.
     pub fn enroll(&mut self, options: &EnrollOptions) -> Result<serde_json::Value, Problem> {
+        self.enroll_scopes(options, requested_scopes(options))
+    }
+
+    /// Refresh a credential without expanding its original home allowlist.
+    /// The server intersects this list with the homes currently open.
+    pub fn enroll_with_homes(
+        &mut self,
+        options: &EnrollOptions,
+        homes: &[String],
+    ) -> Result<serde_json::Value, Problem> {
+        // The wire contract treats an empty list as "all open homes".
+        if homes.is_empty() {
+            return Err(Problem::new(
+                "INVALID_INPUT",
+                "home allowlist must not be empty",
+            ));
+        }
+        let mut scopes = requested_scopes(options);
+        scopes["homes"] = serde_json::json!(homes);
+        self.enroll_scopes(options, scopes)
+    }
+
+    fn enroll_scopes(
+        &mut self,
+        options: &EnrollOptions,
+        scopes: serde_json::Value,
+    ) -> Result<serde_json::Value, Problem> {
         let params = serde_json::json!({
             "protocolVersion": "1.0",
             "client": {
@@ -206,7 +233,7 @@ impl Client {
                 "name": options.name.clone().unwrap_or_else(|| format!("omt-{}", options.kind)),
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "requestedScopes": requested_scopes(options),
+            "requestedScopes": scopes,
         });
         let handshake = self.request("handshake/request", params)?;
         self.token = handshake["credential"]["token"]

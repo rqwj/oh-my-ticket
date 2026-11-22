@@ -160,6 +160,50 @@ pub fn discover_or_spawn_and_enroll(dir: &Path) -> Result<(Enrollment, bool), St
     Ok((enrollment, spawned))
 }
 
+/// Reopen only workspace homes remembered by this live desktop connection.
+/// The daemon's known-home catalog deliberately includes closed homes; it is
+/// not a startup list. Never initialize a missing/replaced directory here.
+pub fn restore_enrollment_homes(
+    dir: &Path,
+    mut enrollment: Enrollment,
+    previous: &serde_json::Value,
+) -> Result<Enrollment, String> {
+    let mut declared = false;
+    for home in previous.as_array().into_iter().flatten() {
+        if home["kind"] != "workspace" {
+            continue;
+        }
+        let (Some(id), Some(path)) = (home["homeId"].as_str(), home["path"].as_str()) else {
+            continue;
+        };
+        if enrollment.handshake["homes"]
+            .as_array()
+            .is_some_and(|homes| homes.iter().any(|h| h["homeId"] == id))
+        {
+            continue;
+        }
+        if !Path::new(path).join("omt.db").is_file() {
+            return Err(format!(
+                "cannot restore home {id}: initialized directory is missing"
+            ));
+        }
+        let result = enrollment
+            .client
+            .call("home/declare", serde_json::json!({"path":path}))
+            .map_err(|p| format!("restore home {id}: {} ({})", p.message, p.code))?;
+        if result["homeId"] != id {
+            return Err(format!(
+                "cannot restore home {id}: directory identity changed"
+            ));
+        }
+        declared = true;
+    }
+    if declared {
+        enrollment = discover_or_spawn_and_enroll(dir)?.0;
+    }
+    Ok(enrollment)
+}
+
 /// §51 timeout-no-replay：30s 读超时（socket 的 WouldBlock / TimedOut 一族）
 /// **不是**「daemon 已断」——是慢但存活的 daemon。omt_client 把读错误包成
 /// `connection closed: <io err>`，超时形态的文案是
@@ -272,6 +316,66 @@ pub fn status(dir: &Path) -> DaemonStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_missing_workspace_never_initializes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("removed/.omt");
+        let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let enrollment = Enrollment {
+            client: Client::from_stream(client),
+            handshake: serde_json::json!({"homes":[]}),
+        };
+        let error = restore_enrollment_homes(
+            dir.path(),
+            enrollment,
+            &serde_json::json!([
+                {"homeId":"h_previous", "kind":"workspace", "path":missing}
+            ]),
+        )
+        .err()
+        .expect("missing directory must be refused");
+        assert!(error.contains("initialized directory is missing"));
+        assert!(!missing.exists());
+        use std::io::Read;
+        // No home/declare reached the server before refusal.
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn restoring_a_replaced_workspace_refuses_the_new_identity() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced/.omt");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("omt.db"), []).unwrap();
+        let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reply = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(peer.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "home/declare");
+            writeln!(peer,"{}",serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{"homeId":"h_replacement"}})).unwrap();
+        });
+        let enrollment = Enrollment {
+            client: Client::from_stream(client),
+            handshake: serde_json::json!({"homes":[]}),
+        };
+        let error = restore_enrollment_homes(
+            dir.path(),
+            enrollment,
+            &serde_json::json!([
+                {"homeId":"h_previous", "kind":"workspace", "path":path}
+            ]),
+        )
+        .err()
+        .expect("new identity must not replace the original home");
+        assert!(error.contains("directory identity changed"));
+        reply.join().unwrap();
+    }
 
     #[test]
     fn admin_grant_registration_replaces_desktop_entries() {

@@ -165,14 +165,10 @@ pub fn serve(
         kind: "mcp".into(),
         name: Some(name),
         actor_namespace: Some(actor),
-        operations: None,
+        operations: Some(vec!["node".into(), "run".into(), "events".into()]),
         credential_path: None,
     };
-    let enrollment = omt_client::Client::connect_and_enroll_with_operations(
-        &descriptor,
-        &options,
-        &["node", "run", "events"],
-    )?;
+    let enrollment = omt_client::Client::connect_and_enroll(&descriptor, &options)?;
 
     // F-U3-14: `Registry::issue` (auth.rs) downgrades an out-of-policy
     // actorNamespace request SILENTLY (never errors) — a length overflow
@@ -224,6 +220,12 @@ pub fn serve(
     // 不可知，交还给调用方）。
     let mut link = DaemonLink {
         runtime_dir: runtime_dir.clone(),
+        original_homes: enrollment.handshake["credential"]["homes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|home| home.as_str().map(str::to_string))
+            .collect(),
         options,
         client: enrollment.client,
     };
@@ -364,6 +366,9 @@ struct DaemonLink {
     runtime_dir: std::path::PathBuf,
     options: omt_client::EnrollOptions,
     client: omt_client::Client,
+    /// Preserve the initial grant across reconnects; newly declared workspaces
+    /// must not become readable as a side effect of recovering the connection.
+    original_homes: Vec<String>,
 }
 
 /// 重连尝试的退避间隔（总计 ≤ ~3s；成功即返回）。pub 供集成测试按总和
@@ -441,10 +446,23 @@ impl DaemonLink {
                     let _ = self.reconnect_once();
                     Err(problem)
                 }
+                TransportRoute::PassThrough if self.can_refresh_home_scope(&problem, &params) => {
+                    self.reconnect_once()?;
+                    self.client.call(action, params)
+                }
                 TransportRoute::PassThrough => Err(problem),
             },
             other => other,
         }
+    }
+
+    fn can_refresh_home_scope(&self, problem: &Problem, params: &serde_json::Value) -> bool {
+        // Authorization rejects before execution, so a single retry is safe
+        // even for writes. Never retry operation denials or unknown homes.
+        crate::cli::home_scope_rehandshake_hint(problem)
+            && params["homeId"]
+                .as_str()
+                .is_some_and(|home| self.original_homes.iter().any(|h| h == home))
     }
 
     /// 有界退避重连：重读存活 descriptor（daemon 重启后 endpoint / 令牌注册表
@@ -473,13 +491,12 @@ impl DaemonLink {
         let Some(descriptor) = candidate else {
             return Err(Problem::new("IO", "daemon descriptor 不可用"));
         };
-        match omt_client::Client::connect_and_enroll_with_operations(
-            &descriptor,
-            &self.options,
-            &["node", "run", "events"],
-        ) {
-            Ok(enrollment) => {
-                self.client = enrollment.client;
+        let stream = std::os::unix::net::UnixStream::connect(&descriptor.endpoint)
+            .map_err(|err| Problem::new("IO", format!("endpoint connect: {err}")))?;
+        let mut client = omt_client::Client::from_stream(stream);
+        match client.enroll_with_homes(&self.options, &self.original_homes) {
+            Ok(_) => {
+                self.client = client;
                 log_line("daemon 连接已重连（KTD12）");
                 Ok(())
             }

@@ -541,14 +541,18 @@ impl OnlineClient {
                 }
             })?;
 
+        // Resolve the requested home from discovery before probing: a cached
+        // token can still read the global home while lacking this workspace.
+        let home_id = resolve_home_id(&enrollment.handshake, globals)?;
         // U7/R10: home-SCOPE denials stamped requiresRehandshake (declared
         // after enrollment, generation rotation) heal exactly once — delete
         // the stored credential and re-enroll, mirroring the UNAUTHORIZED
         // fallback inside connect_and_enroll.
         let needs_credential_heal = {
-            let probe = enrollment
-                .client
-                .call("node/list", serde_json::json!({ "filter": {} }));
+            let probe = enrollment.client.call(
+                "node/list",
+                serde_json::json!({ "homeId": home_id, "filter": {} }),
+            );
             matches!(probe, Err(ref problem) if home_scope_rehandshake_hint(problem))
         };
         if needs_credential_heal {
@@ -612,7 +616,7 @@ impl OnlineClient {
 /// U7/R10: is this problem a home-SCOPE denial stamped with the server's
 /// requiresRehandshake hint (KTD3)? Only FORBIDDEN home-not-scoped and
 /// NOT_FOUND kind:home carry it; op-family FORBIDDEN deliberately does not.
-fn home_scope_rehandshake_hint(problem: &Problem) -> bool {
+pub(crate) fn home_scope_rehandshake_hint(problem: &Problem) -> bool {
     let hint = problem
         .details
         .as_ref()

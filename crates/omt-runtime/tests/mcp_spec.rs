@@ -1638,6 +1638,77 @@ fn daemon_restart_reconnects_on_next_call() {
     mcp.shutdown();
 }
 
+#[test]
+fn restarted_bridge_recovers_original_home_scope_without_reading_new_homes() {
+    let ctx = TestCtx::spawn_named("mcp-original-scope");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    let home_id = served_home_id(&ctx);
+    let mut mcp = McpProcess::spawn(&ctx);
+    initialize(&mut mcp);
+    assert_eq!(
+        call_tool(&mut mcp, "node__list", json!({"homeId": home_id}))["result"]["isError"],
+        false
+    );
+    daemon.kill();
+    assert!(common::wait_descriptor_gone(
+        &ctx.runtime_dir,
+        std::time::Duration::from_secs(20)
+    ));
+    let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.global_home_str()]);
+    let endpoint = wait_endpoint(&ctx);
+    // The bridge reconnects before the desktop has reopened the workspace.
+    let unavailable = call_tool(&mut mcp, "node__list", json!({"homeId": home_id}));
+    assert_eq!(unavailable["result"]["isError"], true, "{unavailable}");
+    let (mut desktop, credential) =
+        common::connected_client(&endpoint, "desktop").expect("desktop");
+    desktop
+        .call(
+            "home/declare",
+            common::authed(json!({"path": ctx.home}), &credential),
+        )
+        .expect("reopen original home");
+    let new_path = ctx.dir.path().join("new-workspace");
+    std::fs::create_dir_all(&new_path).unwrap();
+    let new_home = desktop
+        .call(
+            "home/declare",
+            common::authed(json!({"path": new_path}), &credential),
+        )
+        .expect("declare new home")["homeId"]
+        .clone();
+    let recovered = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type":"epic", "title":"original-scope-recovered"}),
+    );
+    assert_eq!(
+        recovered["result"]["isError"], false,
+        "original scope must recover: {recovered}"
+    );
+    let listed = call_tool(&mut mcp, "node__list", json!({"homeId": home_id}));
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert_eq!(
+        tool_payload(&listed)["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|node| node["title"] == "original-scope-recovered")
+            .count(),
+        1,
+        "a denied write is retried once, without duplication"
+    );
+    let denied = call_tool(&mut mcp, "node__list", json!({"homeId": new_home}));
+    assert_eq!(
+        denied["result"]["isError"], true,
+        "reconnect must not expand into a new home: {denied}"
+    );
+    assert!(denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("FORBIDDEN"));
+    mcp.shutdown();
+}
+
 /// mcp_spec 侧的假 pi 与 ticket 链（与 local_tools_cli 的同名脚手架同构）。
 fn install_fake_pi(ctx: &TestCtx, body: &str) {
     use std::os::unix::fs::PermissionsExt;

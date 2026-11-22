@@ -49,6 +49,9 @@ use crate::daemon;
 /// [`DaemonSession::enrollment_mut`] 惰性重建。
 pub struct DaemonSession {
     enrollment: Option<Enrollment>,
+    /// Retained when a timed-out connection is discarded; never populated
+    /// from the catalog of closed homes.
+    previous_homes: serde_json::Value,
     runtime_dir: PathBuf,
     /// F-TERM-164：同 home 的「重握手后仍被拒」冷却（homeId → 解禁时刻）。
     /// 重握手只能让**已声明**的 home 进凭据范围；home 未打开（NOT_FOUND
@@ -77,6 +80,7 @@ impl DaemonSession {
             let _ = daemon::register_admin_grant(&runtime_dir, &principal);
         }
         Ok(Self {
+            previous_homes: enrollment.handshake["homes"].clone(),
             enrollment: Some(enrollment),
             runtime_dir,
             rehandshake_cooldowns: std::collections::HashMap::new(),
@@ -87,13 +91,22 @@ impl DaemonSession {
     /// 惰性（重）建立（§51 timeout-no-replay 丢弃连接后的下一次调用）。
     fn enrollment_mut(&mut self) -> Result<&mut Enrollment, String> {
         if self.enrollment.is_none() {
-            let (enrollment, _spawned) = daemon::discover_or_spawn_and_enroll(&self.runtime_dir)?;
-            self.enrollment = Some(enrollment);
+            self.reestablish()?;
+            self.rehandshake_cooldowns.clear();
         }
         Ok(self
             .enrollment
             .as_mut()
             .expect("enrollment just established"))
+    }
+
+    fn reestablish(&mut self) -> Result<(), String> {
+        let (enrollment, _) = daemon::discover_or_spawn_and_enroll(&self.runtime_dir)?;
+        let enrollment =
+            daemon::restore_enrollment_homes(&self.runtime_dir, enrollment, &self.previous_homes)?;
+        self.previous_homes = enrollment.handshake["homes"].clone();
+        self.enrollment = Some(enrollment);
+        Ok(())
     }
 
     /// handshake 的 homes 投影（daemon_homes 命令用；必要时先惰性重建）。
@@ -127,10 +140,9 @@ impl DaemonSession {
             Err(problem) if daemon::is_daemon_gone(&problem.message, problem.code) => {
                 // The daemon exited legally (idle watchdog) or the endpoint
                 // died: rediscover-or-respawn, re-enroll, retry ONCE.
-                let (enrollment, _spawned) =
-                    daemon::discover_or_spawn_and_enroll(&self.runtime_dir)
-                        .map_err(|err| format!("rediscover after daemon loss: {err}"))?;
-                self.enrollment = Some(enrollment);
+                self.reestablish()
+                    .map_err(|err| format!("rediscover after daemon loss: {err}"))?;
+                self.rehandshake_cooldowns.clear();
                 let retry = self
                     .enrollment_mut()
                     .expect("enrollment just established")
@@ -169,10 +181,8 @@ impl DaemonSession {
                 // 之前，重放安全：重握手（新凭据覆盖新声明的 home）后重试
                 // 一次；重试仍拒则原样上抛（不带提示的 FORBIDDEN 走兜底，
                 // 不重握手——重握手扩不了操作族之外的范围）。
-                let (enrollment, _spawned) =
-                    daemon::discover_or_spawn_and_enroll(&self.runtime_dir)
-                        .map_err(|err| format!("re-handshake after home-scope denial: {err}"))?;
-                self.enrollment = Some(enrollment);
+                self.reestablish()
+                    .map_err(|err| format!("re-handshake after home-scope denial: {err}"))?;
                 let retry = self
                     .enrollment_mut()
                     .expect("enrollment just established")
@@ -397,6 +407,90 @@ const _: () = ();
 mod tests {
     use super::*;
 
+    #[test]
+    fn daemon_restart_reopens_previous_workspace_before_replaying_call() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace/.omt");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("omt.db"), []).unwrap();
+        let socket = tmp.path().join("restart.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::write(
+            omt_client::descriptor_path(tmp.path()),
+            serde_json::json!({
+                "schemaVersion": 1, "endpoint": socket, "generation": 1,
+                "pid": std::process::id(), "bootToken": "restart-test"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let opened = Arc::new(AtomicBool::new(true));
+        let lose_connection = Arc::new(AtomicBool::new(true));
+        let home = serde_json::json!({"homeId":"h_original", "kind":"workspace", "path":workspace});
+        let observed = opened.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (opened, lose_connection, home) =
+                    (opened.clone(), lose_connection.clone(), home.clone());
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let method = request["method"].as_str().unwrap();
+                        if method == "run/get" && lose_connection.swap(false, Ordering::SeqCst) {
+                            opened.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        let result = match method {
+                            "handshake/request" => {
+                                serde_json::json!({"homes":if opened.load(Ordering::SeqCst) { vec![home.clone()] } else { vec![] }, "credential":{"token":"restart-token", "principalId":"desktop:1"}})
+                            }
+                            "home/declare" => {
+                                assert_eq!(request["params"]["path"], home["path"]);
+                                opened.store(true, Ordering::SeqCst);
+                                serde_json::json!({"homeId":"h_original", "requiresRehandshake":true})
+                            }
+                            "run/get" if opened.load(Ordering::SeqCst) => {
+                                serde_json::json!({"run":{"runId":"RUN-1"},"items":[]})
+                            }
+                            _ => {
+                                writeln!(stream,"{}",serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"home not opened","data":{"code":"NOT_FOUND","message":"home not opened"}}})).unwrap();
+                                continue;
+                            }
+                        };
+                        writeln!(
+                            stream,
+                            "{}",
+                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let (enrollment, _) = daemon::discover_or_spawn_and_enroll(tmp.path()).unwrap();
+        let mut session = DaemonSession {
+            previous_homes: enrollment.handshake["homes"].clone(),
+            enrollment: Some(enrollment),
+            runtime_dir: tmp.path().to_path_buf(),
+            rehandshake_cooldowns: Default::default(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
+        };
+        let result = session
+            .call(
+                "run/get",
+                serde_json::json!({"homeId":"h_original","runId":"RUN-1"}),
+            )
+            .expect("reconnect must restore the original home before replay");
+        assert_eq!(result["run"]["runId"], "RUN-1");
+        assert!(observed.load(Ordering::SeqCst));
+    }
+
     /// 测试用：把一个不会触发 establish 的占位会话塞进共享槽（模块内
     /// 私有访问；Rust 测试不碰 `daemon::runtime_dir()` 所指的真实
     /// runtime——派发环境下 OMT_RUNTIME_DIR 指向正在编排的 runtime）。
@@ -404,6 +498,7 @@ mod tests {
         let shared = SharedSession::new();
         *shared.guard().expect("fresh lock") = Some(DaemonSession {
             enrollment: None,
+            previous_homes: serde_json::Value::Null,
             runtime_dir: dir.to_path_buf(),
             rehandshake_cooldowns: std::collections::HashMap::new(),
             rehandshake_cooldown: std::time::Duration::from_secs(60),
@@ -514,6 +609,7 @@ mod tests {
         let (enrollment, _) =
             daemon::discover_or_spawn_and_enroll(tmp.path()).expect("first enroll");
         let mut session = DaemonSession {
+            previous_homes: enrollment.handshake["homes"].clone(),
             enrollment: Some(enrollment),
             runtime_dir: tmp.path().to_path_buf(),
             rehandshake_cooldowns: std::collections::HashMap::new(),
@@ -619,6 +715,7 @@ mod tests {
         let (enrollment, _) =
             daemon::discover_or_spawn_and_enroll(tmp.path()).expect("first enroll");
         let mut session = DaemonSession {
+            previous_homes: enrollment.handshake["homes"].clone(),
             enrollment: Some(enrollment),
             runtime_dir: tmp.path().to_path_buf(),
             rehandshake_cooldowns: std::collections::HashMap::new(),
@@ -662,6 +759,7 @@ mod tests {
     fn handshake_homes_propagates_reestablishment_failure() {
         let mut session = DaemonSession {
             enrollment: None,
+            previous_homes: serde_json::Value::Null,
             runtime_dir: PathBuf::from("/nonexistent-omt-53/runtime"),
             rehandshake_cooldowns: std::collections::HashMap::new(),
             rehandshake_cooldown: std::time::Duration::from_secs(60),

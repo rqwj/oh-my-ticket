@@ -150,3 +150,26 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 - 拒绝前后子执行均 running、active=true、killReason 为空；parent 保持指向 M1；Run 和 item 均为 running，完整 item 投影相同，未释放认领。两名主控的 shim 均存活。随后由 M1 经注入 MCP 调用停止，返回 stopped=true；实际复查为 killed、active=false、killReason=user，Run 仍 running、item 回到 pending，两主控仍存活。
 - 验证结果：新增用例单跑 1/1；Codex 主控进程集成全套 32/32（285.97 秒）；定向 Clippy `-D warnings`、workspace 格式检查、Python 夹具语法检查和 diff 检查通过。测试进程清理后独立核对无本轮夹具、CLI、daemon 残留。桌面原 Agent 2 的 `exec-13639-3` 只读回查仍 running、active=true。未操作真实 Claude worker。
 - 持久脱敏摘要：`~/.omt-u19/20261120/evidence/controlled-master-stop-scope-20261122.json`，包含源提交与测试文件 SHA-256、实际拒绝消息、状态对照、检查结果及范围限制。构建与完整日志仅保存在本轮独立临时 target/log，未暂存 sidecar 或修改仓库 target 软链。本轮仅增加测试与验收记录，未改变生产行为。U19 整体验收仍未完成。
+
+## 活跃 Pi 跨 daemon 正常重启（2026-11-22，部分通过）
+
+- 原 Codex Agent 2（`agent-exec-50649-1` / `exec-13639-3`）经 MCP 新建 `TICKET-0010`「Pi 跨 daemon 重启存活验收」，派发真实 Pi Agent 14（`agent-exec-23311-3` / `exec-23311-3`），指定 `kimi-coding/k3`，关联 `RUN-0009`。认领后等待 1200 秒；重启前独立查询确认 Pi 与 item 均 running，item.startedAt 为 `2026-11-22T06:40:15.787Z`。
+- 保持桌面、主控和 Pi 打开，只对专用 runtime 执行正常 `daemon-stop`。旧 daemon PID 10481 正常 drain 并退出；随后专用 runtime 已由新 daemon PID 36696 接管，startedAt 为 `2026-11-22T06:41:20.417Z`。generation 从 2 变为 1，因此以 PID、启动时间和日志确认重启，不以 generation 递增作为依据。
+- **执行跨重启存活通过**：重启前后主控与原 Pi 均 running、active=true，execId 与 Pi parent 保持，主控会话引用的 SHA-256 相同。全 runtime 的 23 个 execId 集合前后相同，未重派发或产生重复执行。当前主控也经其已有 MCP 得到相同执行结果。
+- **工作区查询自动恢复未通过**：桌面事件订阅提示 `NOT_FOUND: home not opened`；主控的工单和 Run 查询各重试一次后仍返回该错误。新 daemon 的进程参数未包含 Project A/B 的显式 `--home`。这是已观察到的启动差异，尚未完成根因修复验证。CLI 的独立查询也失败，返回 `FORBIDDEN: principal not authorized for this action: home-not-scoped`。
+- 为收尾，通过桌面正常重新选择 Project A；界面错误提示消失，其 home.lock 的 owner 已为新 daemon。未重启或恢复主控，未改权限或凭据。主控再次查询工单和 Run，错误变为 `FORBIDDEN: … home-not-scoped`，只读重试仍失败。此手动重连不能计为自动恢复通过，也未恢复该主控的领域查询能力。
+- 原主控确认 Pi parent 仍为自己后，经已有 `exec__stop` 返回 stopped=true。最终独立执行查询确认 Pi killed、active=false、killReason=user，主控仍 running、active=true，引用与执行集合保持。另以 SQLite `mode=ro` 只读核对落盘状态：`TICKET-0010` 为 open，`RUN-0009` 为 running，item 为 pending、attempts=1、executor_session_id 为空。此数据库核对不代表主控 MCP 查询恢复；重启后、停止前的认领连续性未得到领域查询验证。
+- 脱敏前后快照及观察摘要保存在 `~/.omt-u19/20261120/evidence/pi-daemon-restart-20261122.json`。本轮仅更新验收记录；未修改生产代码，未操作 Claude worker。下一步应修复 daemon 重连后的 home 注册与客户端 scope 恢复，再用新长任务重跑此项。
+
+## daemon 重连工作区与原 scope 恢复修复（2026-11-22，通过）
+
+- 根因分三段：默认重启的 daemon 只打开全局 home；桌面业务连接和事件泵重握手时未重新声明旧连接已打开的 workspace；MCP 在 workspace 尚未重开时握手，拿到缺少该 home 的新凭据，后续 scope 拒绝不触发刷新。CLI 的旧凭据探针只读默认 home，因全局 home 可读而遗漏显式 Project A 的拒绝。目录中已知但关闭的 home 本就不应全部自动打开，未修改该契约。
+- 桌面业务连接和事件泵保留各自握手中的 workspace 快照，重连时只恢复其中缺失、仍有 `omt.db` 的目录，并核对声明返回的 homeId；重新握手使其进入新凭据。目录缺失或身份已替换时拒绝恢复，不初始化缺失目录。订阅目标切换时刷新连接，避免新目标沿用旧 home 范围。超时仍不重放原请求。
+- MCP 记住最初服务端授予的 homeId 集合，重连及 scope 自愈均显式请求该集合与当前 open homes 的交集。只对原范围内、带服务端 requiresRehandshake 提示的拒绝重握手并重试一次；MCP 仍无 home 管理能力，后来新声明的 home 不会因此变得可读。CLI 按显式选择的 home 探测旧凭据，复用原有一次刷新流程。未扩大操作族或修改跨主控停止策略。
+- 三个核心回归先在原实现上复现对应失败，再验证修复；补充缺失目录不初始化、替换目录身份拒绝和订阅目标刷新测试。最终 MCP 20/20、CLI 9/9、home declare 16/16、known homes 3/3、桌面 Rust 55/55、共享客户端 5/5，共 108 项通过。scope 回归同时验证拒绝后的写只落一次、随后原 home 可读、新 home 仍被拒。workspace all-targets Clippy `-D warnings`、root TypeScript typecheck、格式与 diff 检查通过。
+- 仅对本次修复文件进行了复用、质量、效率三份独立检查，统一 scope 提示判据与操作族配置，去掉每次 RPC 的 homes 深拷贝；另完成针对性人工正确性复核。未扩大到分支其他历史改动。专用 U19 桌面与 CLI/daemon 已更新为同源修复版，旧二进制保留在临时备份目录，未提交构建产物。
+- 真实复验准备阶段：原 Agent 2 的 `exec-13639-3` 经 `/exit` 正常退出为 0，修复版桌面恢复同一 agent，产生 `exec-68174-1`，会话引用 SHA-256 与最初主控相同。主控通过已有 MCP 新建 `TICKET-0011`「Pi daemon 重连修复验收」，派发 Pi Agent 15（`agent-exec-70517-1` / `exec-70517-1`，`kimi-coding/k3`），关联 `RUN-0010`。已认领，item.startedAt 为 `2026-11-22T07:08:58.210Z`，attempts=0。
+- 保持桌面、主控和 Pi，正常停止专用 daemon PID 36696。新 daemon PID 77772 的 startedAt 为 `2026-11-22T07:09:49.804Z`，参数只有 `--runtime-dir`，没有显式 Project A/B `--home`；日志在 READY 后自动记录 Project A 的 DECLARE。期间未切换或重新选择工作区，未手动声明 home、修改凭据或重启主控来辅助验收。
+- 自动恢复后 CLI 和原主控已有 MCP 均成功查询原工单与 Run，无前轮 NOT_FOUND/FORBIDDEN。停止前主控、子执行、父级、引用摘要和 Run 投影均与重启前相同；item 仍 running、startedAt/attempts 保持，25 个 execId 的集合不变，无重复派发。
+- 原主控核对 parent 仍为 `agent-exec-50649-1` 后调用 `exec__stop`，返回 stopped=true。MCP 报告与独立 CLI 复查一致：Pi killed、active=false、killReason=user；`TICKET-0011` open；`RUN-0010` running，item pending、attempts=1；主控 `exec-68174-1` running、active=true。桌面仍已连接，Pi 行显示 killed。此项通过，Claude worker 继续暂缓。
+- 脱敏证据：`~/.omt-u19/20261120/evidence/pi-daemon-reconnect-fix-20261122.json`，含前后快照、自动 DECLARE 日志、执行集合/认领投影对照、原引用摘要、部署二进制 SHA-256 及检查结果。原失败证据保留，未被通过结果覆盖。

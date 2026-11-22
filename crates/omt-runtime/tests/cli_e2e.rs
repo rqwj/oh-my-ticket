@@ -47,6 +47,40 @@ fn wait_ready(ctx: &TestCtx) -> String {
     }
 }
 
+#[test]
+fn explicit_home_refreshes_cached_credential_when_default_home_is_still_scoped() {
+    let ctx = TestCtx::spawn_named("cli-explicit-scope");
+    let _daemon = DaemonProcess::spawn(&ctx, &["--home", ctx.global_home_str()]);
+    let endpoint = wait_ready(&ctx);
+    let first = run_cli(&ctx, &["list"], &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let (mut client, credential) = common::connected_client(&endpoint, "desktop").expect("desktop");
+    let home_id = client
+        .call(
+            "home/declare",
+            common::authed(json!({"path": ctx.home}), &credential),
+        )
+        .expect("declare workspace")["homeId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let credential_path = ctx.runtime_dir.join("cli-credential.json");
+    let original_credential = std::fs::read(&credential_path).unwrap();
+    for home in [home_id.as_str(), ctx.home_str()] {
+        std::fs::write(&credential_path, &original_credential).unwrap();
+        let out = run_cli(&ctx, &["--home", home, "list"], &[]);
+        assert!(
+            out.status.success(),
+            "explicit home must heal: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// U1 (R22/KTD1): both binaries expose `--version` reporting the unified
 /// workspace product version — the anchor install smoke and brew formula
 /// checks rely on.
