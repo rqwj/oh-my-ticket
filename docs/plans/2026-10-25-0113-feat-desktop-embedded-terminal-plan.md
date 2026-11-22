@@ -15,6 +15,7 @@ updated: 2026-11-22
 
 ## Goal Capsule
 
+- **当前完成状态（2026-11-22）**：U19 按下述范围完成，Codex 交互主控可用。真实 Codex/Pi 的派发、观察、停止、恢复、权限限额、daemon/桌面异常恢复、两种停止路径及清理均有证据，最终 Rust/根目录/桌面门禁全过。下一步为 U14A 剩余工作，再进入 U15；不开放 Codex worker 或接管。详见 [U19 工作进度](2026-11-19-u19-work-progress.md)。
 - **当前验收范围（2026-11-22，用户指定）**：真实 Claude 验收先从 U19 排除，不再作为完成门禁。本轮以真实 Codex 主控派发 Pi 验证闭环，不要求补齐第二种真实 worker。保留既有 Claude 能力及假 harness 自动化回归，不启动真实 Claude；此范围调整不代表 Claude 真机验收通过。
 - **当前优先级（2026-11-16）**：先交付 Codex CLI 主 harness，在 OMT 内派发、查看和停止已有 harness 的子 agent，并支持主控会话重连与恢复。追加 U16–U19，沿用既有 U-ID；U14A 的 Codex 子 agent 剩余工作及 U15 的其他主控排在其后。U16 按验证项设置准入条件：CM1–CM3、CM5 定案后进入 U17；U18 还需 CM4 定案；CM6 的验证及其要求的按键适配须在 U19 终端验收前完成。历史 headless spike 不替代这些交互证据。
 - **Objective**：桌面端内嵌终端，作为与主 agent 日常对话、派发 ticket 的入口；同时用左侧工作区图标栏替换右上角的工作区切换弹窗。
@@ -31,7 +32,7 @@ updated: 2026-11-22
   - KD-E9 检查失败；
   - 需要改动 Product Contract 的范围。
 - **Tail ownership**：执行方记录实际验证结果；当前阶段未经用户要求不提交、不推送、不创建或合并 PR。
-- **Open blockers（2026-11-17）**：U16 已有 `codex-cli 0.169.0` [首轮实测](2026-11-17-codex-master-u16-validation.md)及 [CM4 后续调查](2026-11-17-codex-master-cm4-followup.md)。CM4 已验证专属 app-server 协议可在首次提交前识别新建、`/new`、`/resume`，双会话与连续恢复通过；空会话退出后不可恢复，必须失败可见。[U17 实现与自动化验证](2026-11-17-u17-work-progress.md)已完成（实现提交 `1ecd262`），专属 server 的监督、鉴权、配置与生命周期已收口，并通过真 CLI/shim + 假 Codex 身份链测试。U18 仍需实现引用状态机与恢复；U19 必须复核最终已鉴权桥接组合的真实 CM1–CM5，旧直启与新协议证据不能混作整体验收。CM6 的真实 IME、桌面粘贴/拖入和 resize 尚未验证，U19 前必须补齐。U16 不标为全部通过，Codex 主控尚未完成最终支持验收。
+- **历史准入与收口**：U16 的 `codex-cli 0.169.0` [首轮实测](2026-11-17-codex-master-u16-validation.md)及 [CM4 调查](2026-11-17-codex-master-cm4-followup.md)不单独代替整体验收。[U17 实现](2026-11-17-u17-work-progress.md)（`1ecd262`）及后续 U18 已落地；最终鉴权桥接组合的真实会话恢复、双会话、CM5 和 CM6 输入证据已在 U19 补齐，空会话不可恢复保持失败可见。Codex 0.171.0 的标题辅助配置兼容修复及真实复验也已完成，见 U19 收尾记录。旧日期的待验结论保留为历史事实，以当前完成状态为准。
 - **已有前置**：当前分支已有执行面、CLI/MCP 本地工具、主控身份与派发链路。2026-10-25 的“先合入 harness-benchmark 再开工”是历史分支要求，不再作为本轮前置；不据此推断远端已合并。
 - **Product Contract preservation**：本次按用户要求更新 R25，并增加 R35，将 Codex 主控提前；已有其他 harness、权限边界和生命周期要求保留。
 
@@ -1051,6 +1052,8 @@ CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` �
 
 **2026-11-19 进度**：真实 OMT 组件配合假 harness 已验证四种 worker 的派发和状态、权限限制、断线重连与连续恢复。xterm 的 Codex Shift+Enter 已修正。真实模型派发及 CM1–CM6 桌面验收待执行，U19 保持进行中。见[工作进度](2026-11-19-u19-work-progress.md)、[真机操作单](2026-11-19-u19-live-acceptance.md)和 findings log §151。
 
+**2026-11-22 完成**：按用户排除真实 Claude 后的范围，U19 六组场景完成。真实 Codex/Pi 的完成、停止、主控恢复、daemon/桌面正常及异常恢复、两种停止路径、派发开关、白名单、并发、时长与 off-rail 边界均有证据；写响应丢失保留受控自动化覆盖。默认 MCP 自动标题修复 `834b64c`、根锁／夹具回归修复 `0d50ea7` 经审查，最终 workspace test/Clippy、根 454/454、桌面 468/468 及构建检查通过。策略和 Project B 已还原，专用主控正常退出、桌面与 daemon 已关闭，无活动执行或登记进程残留。记录见 [U19 收尾](2026-11-19-u19-work-progress.md#权限限额最终门禁与清理2026-11-22通过)及 findings log §154；U14A §146 的问题仍按原状态保留。
+
 ### U14A. codex 子 agent 接入与 spike
 
 **Goal**：支持 Codex headless 子 agent 和只读 transcript。主 agent 已拆至优先的 U16–U19；本单元不再决定主控是否开工，Codex 子 agent 的接管仍在其 worker 验收后单独验证。
@@ -1130,7 +1133,7 @@ CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` �
 | 桌面端 | 在 `apps/desktop` 下运行 `pnpm test` 和 `pnpm build` | U1, U2, U8–U13, U17–U19 |
 | 手工验收 | 真机清单：中文输入法、复制粘贴、Ctrl+C 和 Esc、斜杠命令、权限确认、Shift+Enter、resize 时不闪烁、拖入 ticket 后不自动提交、关掉桌面端后会话继续并能连回、升级后恢复、时长上限预警、接管与状态裁决；Codex 主控按 CM1–CM6 与 U19，接管不在其首批范围。每一项都记录 harness 版本 | U8–U10, U13, U15, U16–U19 |
 
-CI 只跑 macOS；当前 workflow 未包含桌面前端 build/test，执行方仍须实际运行，不能用 Rust workspace CI 代替。U17–U19 同样执行上表 Rust/TS 门禁，Rust 测试清除继承的 OMT_RUNTIME_DIR/OMT_HOME，并按 CI 暂存两个 sidecar。手工验收结果记入 findings log 并在本计划引用；U16 已有 2026-11-17 隔离实测及 §147，CM4/CM6 尚未全部通过。
+CI 只跑 macOS；当前 workflow 未包含桌面前端 build/test，执行方仍须实际运行，不能用 Rust workspace CI 代替。U17–U19 同样执行上表 Rust/TS 门禁，Rust 测试清除继承的 OMT_RUNTIME_DIR/OMT_HOME，并按 CI 暂存两个 sidecar。手工验收结果记入 findings log 并在本计划引用；U16 首轮隔离实测见 §147，后续 CM4/CM6 和最终 U19 通过结果见 U19 工作进度，不能用首轮证据代替最终组合。
 
 ## Definition of Done
 

@@ -1,5 +1,7 @@
 # U19 真机验收操作单
 
+**2026-11-22 已执行完成**：按用户排除真实 Claude 后的范围通过 U19；策略及工作区列表已还原，专用执行、桌面与 daemon 已清理。最终结果及证据见[收尾记录](2026-11-19-u19-work-progress.md#权限限额最终门禁与清理2026-11-22通过)。以下清单保留供复验。
+
 2026-11-19 初版，2026-11-22 按用户指定调整范围。验收对象是同一构建中的桌面 xterm、OMT daemon/CLI/shim、带鉴权的专属 app-server、原生 Codex TUI 和真实 Pi worker。真实 Claude 先排除，不要求补齐第二种真实 worker；既有假 harness 自动化保留。下文是操作清单，已执行结果以[工作进度](2026-11-19-u19-work-progress.md)为准。上次 U16 的临时目录已不存在，当时的直接启动、PTY 字节注入和 U18 的假 Codex 测试均有各自证据。[主计划 U19](2026-10-25-0113-feat-desktop-embedded-terminal-plan.md#u19-codex-主控跨-harness-派发与生命周期验收) · [U16](2026-11-17-codex-master-u16-validation.md) · [U18](2026-11-17-u18-work-progress.md)
 
 ## 启动同源构建

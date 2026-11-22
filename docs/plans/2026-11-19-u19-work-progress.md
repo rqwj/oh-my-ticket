@@ -1,11 +1,12 @@
 # U19 Codex 主控跨 harness 验收进度
 
-2026-11-19 起，基线 `325a037`，U18 实现 `a636f7b`。**U19 进行中**。自动化已覆盖真实 OMT 组件与四种假 worker；后续真机已补齐 Codex 主控派发 Pi、完成与停止、主控恢复后管理原子任务、daemon 重启与崩溃恢复、桌面异常退出接回。[主计划 U19](2026-10-25-0113-feat-desktop-embedded-terminal-plan.md#u19-codex-主控跨-harness-派发与生命周期验收) · [真机验收操作单](2026-11-19-u19-live-acceptance.md)
+2026-11-19 起，基线 `325a037`，U18 实现 `a636f7b`。**U19 已完成（2026-11-22，按用户排除真实 Claude 后的范围）**。自动化覆盖真实 OMT 组件与四种假 worker；真实 Codex/Pi 已完成派发、观察、停止、恢复、权限限额、daemon/桌面异常恢复和清理验收。[主计划 U19](2026-10-25-0113-feat-desktop-embedded-terminal-plan.md#u19-codex-主控跨-harness-派发与生命周期验收) · [真机验收操作单](2026-11-19-u19-live-acceptance.md)
 
 ## 当前范围与剩余工作（2026-11-22）
 
 - 用户指定：真实 Claude 验收先从原计划 U19 排除，不再是暂缓但仍阻塞完成的项目；本轮使用真实 Codex 与 Pi，不要求替补第二种真实 worker。既有 Claude 能力和自动化回归保留，不将未做的真机验收标为通过。
-- 当前剩余四组：权限与限额的真机负向证据；桌面停止主控时保留／一并停止子任务及入口检查；默认 MCP 注入的标题辅助会话问题在当前版本的确认；最终完整回归、记录归档及验收清理。
+- 当前 U19 无剩余门禁。两种桌面停止路径、标题修复、权限限额负向、完整回归与清理均已完成，详见文末收尾记录。下一单元为 U14A 剩余工作，随后 U15。
+- 真机策略负向操作曾被自动审批要求具体安全设置确认，未绕过。用户随后明确选择“允许上述临时调整并还原”，才对 U19 专用环境临时修改主控派发开关、Pi 白名单、并发／时长和 Project B 列表。全部已恢复基线。完整回归暴露的心跳清理竞态、daemon 测试夹具启动窗口及桌面测试初始化竞态均已修复，最终门禁全过。
 - 写入落库后响应丢失已有受控自动化证据，纳入最终回归，不新增一项必做真机测试。U14A、U15 的后续顺序保持。下文带日期的“暂缓”“待验”等表述保留当时事实，当前范围以本节为准。
 
 ## 自动化证据
@@ -210,3 +211,48 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 - 通过专用启动器重开桌面，新桌面 PID 55437。进入 Project A → Agents，选中原 Agent 2 后直接显示「已连接」，历史回放和原生输入均正常；未点恢复会话、退出主控或创建新主控。重开后的快照再次完全匹配故障前状态，两条执行的进程 PID、shim PID 及各自启动标识、主控会话引用摘要、Pi parent 和认领者哈希均保持；28 个 execId 的集合不变。
 - 原主控通过已有 MCP 成功查询原 Pi、工单和 Run，确认 parent 仍指向 `h_i1d3ut26xpgp` 下的自己，认领者、startedAt 和 attempts=0 保持，未发现重复派发。随后 `exec__stop` 返回 stopped=true。MCP 完成报告与独立 CLI 最终复查一致：Pi killed、active=false、killReason=user；`TICKET-0014` open；`RUN-0013` running，item pending、attempts=1、认领者清空；原主控 `exec-68174-1` running、active=true。桌面保持已连接，Agent 18 显示 killed。
 - 本轮仅增加验收记录，无生产代码修改；diff 检查通过。脱敏证据保存在 `~/.omt-u19/20261120/evidence/pi-desktop-crash-20261122.json`，含故障身份校验、桌面关闭期间的进程状态、四阶段快照与逐项对照。此结果覆盖单个桌面进程异常退出，不覆盖系统重启或故障瞬间的在途写入。Claude worker 继续暂缓。下一步建议用受控用例补验写入已落库但响应丢失时的重试行为，核对不会重复建单或派发。
+
+## 默认 MCP 注入的自动标题修复与两种桌面停止路径（2026-11-22，通过）
+
+- 使用 `ff601c8` 基线、真实 Codex 0.171.0 和没有基础 `mcp_servers.omt-exec` 配置的专用 Codex home。新建 Agent 19（`exec-55437-1`）首轮仍复现标题辅助线程的 `-32600 / invalid transport`。其存储名称是首条提示词的截断回退，不能用“name 非空”判定标题生成成功。此为旧版问题在当前安装版本的再次复现，不依据上游 issue 状态推断。
+- 根因对照使用全新未登录 home 和真实 app-server，不提交模型 turn：同一 CLI-only stdio MCP 定义下，辅助 `thread/start` 的整表 `mcp_servers={…enabled=false}` 覆盖丢失原传输配置，返回 -32600；逐项 `mcp_servers.<name>.enabled=false` 成功创建 ephemeral=true 的 thread，MCP 计数文件始终未创建，探针 server 已回收。与[上游问题 #53087](https://github.com/openai/codex/issues/53087)描述的配置覆盖机制一致。
+- 修复限于执行面的 Codex bridge：只对明确 ephemeral 的 `thread/start`，把简单名称、纯 false 禁用表转换为等价叶覆盖。已有 dotted MCP 键、未知字段／名称、非纯禁用表及主会话保持原样；不写用户配置，不重新启用 MCP，不新增日志。独立检查发现缺省 config 会被可变 JSON 索引补成 null，先补失败回归，再改为不插入字段的 pointer_mut 查找。复用检查后直接消费已验证的原表，避免中间 Vec。
+- 新真实桥接进程用例先在旧实现上失败，修复后通过；完整 Codex 主控集成 33/33、配置单测 4/4。检查后的最终代码又复跑辅助会话三项集成 3/3，覆盖容量复用、矛盾身份和本次禁用覆盖。定向 all-targets Clippy -D warnings、根 TypeScript typecheck、Python 语法、格式和 diff 检查通过。复用、质量、效率三份独立检查及 correctness、standards、testing、agent-native、API-contract、本地 adversarial 审查已完成，无遗留可操作发现；未进行外部模型重试，不宣称跨模型审查通过。审查记录：`/tmp/compound-engineering-501/ce-code-review/20261122-172914-46e9c735/`。
+- 专用验收环境仅原子替换 `omt` CLI 并保留旧二进制备份，未替换 daemon 或桌面，未退出原 Agent 2。修复版新建 Agent 21（`exec-55437-3`）的真实原生 TUI 首轮自动生成名称“准备 TICKET-0015 验收”，新增标题日志无失败；Codex home 仍没有基础 omt-exec MCP 定义。旧故障和修复证据分别保留。
+- **保留子任务路径**：Agent 19 经自身 MCP 创建 `TICKET-0015`「Pi 停主控保留子任务验收」，派发 Pi Agent 20（`exec-78437-1`，`kimi-coding/k3`），关联 `RUN-0014`。已认领，startedAt=`2026-11-22T09:22:47.087Z`、attempts=0。桌面点击终止并在“是否一并停止”选择 No 后，主控 killed/user，原 Pi 仍 running、active=true，父级、进程启动标识和完整 Run 认领投影不变。随后单独通过桌面停止 Pi 做清理，item 回 pending、attempts=1。
+- **一并停止路径**：修复版 Agent 21 复用同一 open 工单派发新的 Pi Agent 22（`exec-90989-1`），仍关联 `RUN-0014`。独立 CLI 确认新认领者和 parent 指向 Agent 21，item running、attempts=1；不把上一条 Pi 当作本次样本。临时主控回复期间在桌面终止并选择 Yes，主控与 Pi 均 killed、active=false、killReason=user；工单 open，Run running、item pending、attempts=2、认领者清空。第二条路径的停止前认领取证来自独立 CLI，未宣称主控已完成其报告。
+- 两条停止路径未产生额外执行，原 Agent 2（`agent-exec-50649-1` / `exec-68174-1`）的完整身份与引用摘要保持，仍 running、active=true。所有本轮临时主控和 Pi 已停止，未操作真实 Claude。脱敏证据：`~/.omt-u19/20261120/evidence/u19-title-and-stop-paths-20261122.json`。当时完整测试另有失败，后续修复及最终通过结果见下节。标题兼容代码提交为 `834b64c`。
+
+## 权限限额、最终门禁与清理（2026-11-22，通过）
+
+策略测试均由原 Agent 2 经原生 MCP 发起，每个拒绝样本仅调用一次 `exec__start`，未用 CLI 绕过；普通 `allowFromMcp` 始终为 false。用户明确授权列明的临时调整与还原后才执行。原主控的 agent、exec、PID、shim 启动标识及引用摘要在各测试中保持。
+
+| 真机样本 | 实际结果 |
+|---|---|
+| 关闭主控派发 | `POLICY_DENIED`，理由 `terminalMasterDispatch`；执行集合保持 32 条。随后恢复开关。 |
+| 移除 Pi 白名单 | `POLICY_DENIED`，理由 Pi 不在白名单；执行集合不变。随后恢复 Pi。 |
+| 并发上限 1 | 交互主控不占 headless 名额，首只 Pi `exec-70517-9` 成功启动并认领。它占满名额后，对另一工单 `TICKET-0014` 的第二次派发被 `POLICY_DENIED` 拒绝；33 条执行集合、原 Pi 身份和认领投影保持。最初将交互主控计入容量的预期已纠正，无产品缺陷。 |
+| 时长上限 60 秒 | 原主控停止自己的容量样本（user），再对 `TICKET-0015` 请求 1200 秒，仅派发一次。新 Pi `exec-70517-11` 的实际 spec 为 60 秒，已认领；约 60.4 秒后 `killed / maxduration`。`RUN-0014` 仍 running，item pending、attempts=4、认领者清空；工单 open，主控仍 running。 |
+| Project B 移出侧栏 | 原主控对 B 的既有 `TICKET-0001` 派发被 `POLICY_DENIED` 拒绝，提示先加回图标栏（对应服务端 railWorkspace 闸门）；34 条执行集合未增加。随后通过“可添加的工作区”恢复原 B，未新建 home。 |
+
+策略按值核对恢复为原基线：CLI=true、普通 MCP=false、主控派发=true、四个原 harness 白名单、homeWorkspaceOnly、并发 4、最长 1800 秒、approvalMode=inherit；桌面 7200 秒、交互不限时保持。GUI 只调整了白名单数组顺序，成员相同。Project A/B 均在列表。
+
+完整回归发现并修复三个问题，代码提交 `0d50ea7`：
+
+- `home-lock` 的异步 heartbeat 在 release 后仍可能发布临时文件，重建旧锁或覆盖继任者。release 现在同步撤销发布权并按 token 释放，随后等待所有在途 heartbeat 清理；最终发布前检查与 rename 间不让出事件循环。双在途写入、立即继任和重复 release 的确定性回归先失败后通过。既有跨进程 TOCTOU 限制保留，不宣称替代 daemon 内核锁。
+- daemon 测试夹具原先约 2 秒的等待窗口小于本轮实际启动时间。改为匹配客户端的 10 秒截止时间，要求 descriptor PID 属于该 child，提前识别退出／启动错误；清理等待持有的 ChildProcess 关闭并回收失败夹具。六个定向用例覆盖延迟、前任 descriptor、提前退出、截止、启动错误和握手失败。
+- 桌面 CF2 测试曾在首次 workspace refresh 启动前注入超时，被随后的正常 refresh 清除。只修测试：先等到真实首个 node/tree 请求，再注入超时；保留 banner 可见及关闭断言。未修改终端渲染文件。
+
+上述改动完成三份独立简化检查及一次独立正确性／测试／生命周期审查，无遗留可操作发现。审查记录 `/private/tmp/omt-u19-closeout-20261122/root-gate-review.json`；审查未独立复跑套件，也未进行外部模型审查。
+
+| 最终门禁（最终代码） | 结果 |
+|---|---|
+| `cargo test --locked --workspace` | 全部通过；包含 Codex 主控进程集成 33 项、PTY 20 项、MCP 20 项及桌面 Rust。未据截断输出推算总数。 |
+| workspace all-targets Clippy `-D warnings`、cargo fmt | 通过。Rust 运行清除继承的 OMT_HOME/OMT_RUNTIME_DIR。 |
+| 根目录 typecheck、build:daemon、build、test | 通过；38 个测试文件、454/454。 |
+| 桌面 build、test | 通过；31 个测试文件、468/468。 |
+| Python fixture 语法、diff 检查 | 通过；无构建产物或验收运行数据进入提交。 |
+
+清理前留存上述状态后，原主控通过 `/exit` 正常退出，`exec-68174-1` 为 exited、exitCode=0，原引用摘要保留。专用桌面正常退出，专用 daemon 43219 经 `daemon-stop` 停止；34 条执行记录无活动执行，70 个登记／专用进程 PID 核对无残留，daemon 端点返回 ECONNREFUSED。停止清理不改变此前各 Run 的实测状态。未删除验收目录、会话或历史证据，未操作默认环境或真实 Claude。
+
+持久脱敏归档：`~/.omt-u19/20261120/evidence/u19-policy-and-closeout-20261122.json`。初始失败日志和原证据保留；最终测试日志在 `/private/tmp/omt-u19-closeout-20261122/`。U19 按当前范围完成，Codex 交互主控可用；Codex worker／接管继续由能力闸门拒绝，U14A §146 遗留问题和 U15 不因此完成。
