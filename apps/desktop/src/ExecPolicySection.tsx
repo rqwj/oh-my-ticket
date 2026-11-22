@@ -10,10 +10,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { desktopSettingsGet, desktopSettingsSet, execPolicyGet, execPolicySet } from './bridge'
 import type { DesktopSettings, DesktopSettingsView, ExecPolicy, ExecPolicyView } from './types'
+import { CODEX_UNATTENDED_NOTE } from './harnessNotes'
 
 // F-TERM-188：claude 进勾选项（U14）——存量 policy.json 的 harnesses 不自动
 // 改写，用户在界面上勾回即可
-const HARNESS_IDS = ['pi', 'omp', 'opencode', 'claude'] as const
+const HARNESS_IDS = ['pi', 'omp', 'opencode', 'claude', 'codex'] as const
 
 type FieldError = { field: 'maxConcurrent' | 'maxDurationSec' | 'desktopMaxDurationSec' | 'interactiveMaxDurationSec'; text: string }
 
@@ -235,6 +236,7 @@ export function ExecPolicySection() {
               <label key={id} className="ep-inline-check">
                 <input
                   type="checkbox"
+                  aria-describedby={id === 'codex' ? 'codex-unattended-note' : undefined}
                   checked={policy.harnesses.includes(id)}
                   onChange={e => update({
                     harnesses: e.target.checked ? [...policy.harnesses, id] : policy.harnesses.filter(h => h !== id),
@@ -255,6 +257,7 @@ export function ExecPolicySection() {
           </span>
           <span />
         </div>
+        <p id="codex-unattended-note" className="settings-hint">{CODEX_UNATTENDED_NOTE}</p>
         {policy.harnesses.length === 0 && (
           <p className="warning ep-callout warn">一个 harness 都没选——所有 CLI / MCP 派发都会被拒绝。</p>
         )}

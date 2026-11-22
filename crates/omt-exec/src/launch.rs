@@ -1123,9 +1123,19 @@ mod policy_gate_tests {
                     Some(crate::executor::process_start_identity(child.0.id()).unwrap());
             })
             .unwrap();
+            agents::mark_exec_spawned(
+                tmp.path(),
+                "h_test",
+                &agent.id,
+                "exec-u17",
+                child.0.id(),
+                Some(crate::executor::process_start_identity(child.0.id()).unwrap()),
+            )
+            .unwrap();
             let before = agents::get_agent(tmp.path(), "h_test", &agent.id)
                 .unwrap()
                 .unwrap();
+            assert_eq!(before.status, agents::AgentRecordStatus::Running);
             assert!(crate::control::shim_alive(&before.execs[0]));
             let rpc = |_: &str, _: serde_json::Value| panic!("resume must not call daemon");
             let err = resume_terminal(
@@ -1141,7 +1151,16 @@ mod policy_gate_tests {
                 None,
             )
             .unwrap_err();
-            assert!(err.contains("Codex"), "{err}");
+            // C3：未验收角色必须先由能力闸门拒绝，不能被后续主控恢复校验掩盖。
+            let expected_reason = match role {
+                crate::agents::ExecRole::Worker => "worker 后台派发尚未验收",
+                crate::agents::ExecRole::Takeover => "接管尚未验收",
+                crate::agents::ExecRole::Master => "Codex 只能恢复当前交互主控 exec",
+            };
+            assert!(
+                err.contains("Codex") && err.contains(expected_reason),
+                "{err}"
+            );
             assert!(
                 child.0.try_wait().unwrap().is_none(),
                 "refused resume must not stop the live exec"
@@ -1149,6 +1168,7 @@ mod policy_gate_tests {
             let after = agents::get_agent(tmp.path(), "h_test", &agent.id)
                 .unwrap()
                 .unwrap();
+            assert_eq!(after.status, agents::AgentRecordStatus::Running);
             assert_eq!(
                 before, after,
                 "refused resume must not mutate the existing record"

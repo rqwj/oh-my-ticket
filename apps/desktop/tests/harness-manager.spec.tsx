@@ -254,10 +254,17 @@ describe('SettingsPanel Harnesses 管理面 (U7)', () => {
   })
 })
 
+/** C3：Codex 投影复用相同身份、能力与沙箱参数，避免继承 OMP 的放行 flag。 */
+const codexWire = (over: Record<string, unknown> = {}) => harnessWire({
+  id: 'codex', label: 'Codex', masterUnsupported: null,
+  workerUnsupported: 'Codex worker 尚未验收', takeoverUnsupported: 'Codex 接管尚未验收',
+  unattendedFlag: ['--sandbox', 'workspace-write'],
+  ...over,
+})
+
 it('U17: enabled master-only harness explains worker and takeover limits', async () => {
   invokeMock.mockImplementation(async (cmd: string) => cmd === 'harness_list' ? { harnesses: [
-    harnessWire(), harnessWire({ id: 'codex', label: 'Codex', enabled: true, installed: true, state: 'ready',
-      masterUnsupported: null, workerUnsupported: 'Codex worker 尚未验收', takeoverUnsupported: 'Codex 接管尚未验收' }),
+    harnessWire(), codexWire({ enabled: true, installed: true, state: 'ready' }),
   ] } : {})
   render(<SettingsPanel {...baseProps} />)
   await openHarnessesTab()
@@ -265,4 +272,33 @@ it('U17: enabled master-only harness explains worker and takeover limits', async
   expect(screen.getByText('Codex worker 尚未验收')).toBeTruthy()
   expect(screen.getByText('Codex 接管尚未验收')).toBeTruthy()
   expect(screen.queryByText('已启用——可被派发；开关即时保存。')).toBeNull()
+})
+
+it('C3: missing Codex stays not ready while settings can enable and configure it alongside ready harnesses', async () => {
+  const codex = codexWire()
+  invokeMock.mockImplementation(async (cmd: string, args?: { harness?: string; config?: Record<string, unknown> }) => {
+    if (cmd === 'harness_list') return { harnesses: [harnessWire({ enabled: true, installed: true, state: 'ready' }), codex] }
+    if (cmd === 'harness_config_set') return {
+      ...codex,
+      enabled: args!.config!.enabled,
+      env: args!.config!.env,
+    }
+    return {}
+  })
+  render(<SettingsPanel {...baseProps} />)
+  await openHarnessesTab()
+  expect(navRow('OMP (oh-my-pi)').closest('button')?.textContent).toContain('就绪')
+  expect(navRow('Codex').closest('button')?.textContent).toContain('未检测到')
+  fireEvent.click(navRow('Codex'))
+  fireEvent.click(screen.getByRole('switch', { name: '启用 Codex' }))
+  await waitFor(() => expect(screen.getByRole('switch', { name: '启用 Codex' }).getAttribute('aria-checked')).toBe('true'))
+  fireEvent.click(screen.getByText('＋ 添加变量'))
+  fireEvent.change(screen.getByLabelText('环境变量名 1'), { target: { value: 'CODEX_HOME' } })
+  fireEvent.change(screen.getByLabelText('环境变量值 1'), { target: { value: '/tmp/c3-isolated-codex' } })
+  fireEvent.click(screen.getByText('保存'))
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('harness_config_set', {
+    harness: 'codex', config: { enabled: true, binary: { kind: 'detected' }, extraArgs: [], env: { CODEX_HOME: '/tmp/c3-isolated-codex' } },
+  }))
+  expect(navRow('Codex').closest('button')?.textContent).toContain('未检测到')
+  expect(navRow('OMP (oh-my-pi)').closest('button')?.textContent).toContain('就绪')
 })

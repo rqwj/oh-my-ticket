@@ -246,6 +246,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn c3_codex_requires_explicit_policy_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = load(tmp.path()).unwrap();
+        assert!(!policy.harnesses.iter().any(|id| id == "codex"));
+        assert_eq!(
+            check_launch(&policy, LaunchOrigin::Cli, "codex")
+                .unwrap_err()
+                .field,
+            "harnesses"
+        );
+        let settings = crate::desktop_settings::DesktopSettings {
+            terminal_master_dispatch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_launch_master(&settings, &policy, "codex")
+                .unwrap_err()
+                .field,
+            "harnesses"
+        );
+        let opted_in = ExecPolicy {
+            harnesses: vec!["codex".into()],
+            ..policy
+        };
+        validate(&opted_in).unwrap();
+        assert!(check_launch(&opted_in, LaunchOrigin::Cli, "codex").is_ok());
+        // C3：策略显式放行后，执行能力仍由独立闸门检查。
+    }
+
+    #[test]
     fn missing_file_yields_design_defaults() {
         let tmp = tempfile::tempdir().unwrap();
         let p = load(tmp.path()).unwrap();

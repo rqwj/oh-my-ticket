@@ -68,6 +68,25 @@ function bothMocks(overrides: { policy?: object; desktop?: object } = {}) {
 describe('ExecPolicySection', () => {
   beforeEach(() => invokeMock.mockReset())
 
+  it('C3 offers Codex only by opt-in and explains sandbox boundaries next to the checkbox', async () => {
+    invokeMock.mockImplementation(bothMocks())
+    render(<ExecPolicySection />)
+    const codex = await screen.findByRole('checkbox', { name: 'codex' })
+    expect(codex).not.toBeChecked()
+    const note = screen.getByText(/可读工作区外的文件/)
+    expect(note.textContent).toContain('只能写入工作区')
+    expect(note.textContent).toContain('不能提交')
+    expect(note.textContent).toContain('不能联网')
+    expect(note.textContent).toContain('即使沙箱禁用联网，run__report 的 note 仍可将读到的内容带出')
+    expect(note.id).toBeTruthy()
+    expect(codex).toHaveAttribute('aria-describedby', note.id)
+    fireEvent.click(codex)
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('exec_policy_set', {
+      policy: { ...defaults, harnesses: [...defaults.harnesses, 'codex'] },
+    }))
+  })
+
   it('shows the effective policy, its source and the unattended/CLI warnings', async () => {
     invokeMock.mockImplementation(bothMocks())
     render(<ExecPolicySection />)

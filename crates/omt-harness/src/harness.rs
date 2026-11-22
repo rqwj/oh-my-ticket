@@ -2,7 +2,7 @@
 //!
 //! daemon 是纯协调面（KD-D1），harness 的探测、配置与启动解析全部在
 //! 发起方进程内闭环（tauri command 包装留在桌面端）。本模块是 U2/U3 的地基：
-//! - `REGISTRY`/`HarnessDescriptor`：编译期内置类型表（v1 仅 opencode/omp）；
+//! - `REGISTRY`/`HarnessDescriptor`：编译期内置类型表与分模式能力；
 //! - `HarnessUserConfig`/`BinarySource`：机器本地用户配置（0600 落盘）；
 //! - `which_binary`/`probe_version`：探测原语（探测补超时——原实现
 //!   `.output()` 直等，挂起的 binary 会永久阻塞）。
@@ -207,6 +207,15 @@ pub fn probe_version(binary: &Path, args: &[&str], timeout_secs: u64) -> Option<
 
 /// 超时捕获完整 stdout（probe_version 的全量变体——模型列表要整份输出）。
 pub fn capture_with_timeout(binary: &Path, args: &[&str], timeout_secs: u64) -> Option<String> {
+    capture_with_timeout_env(binary, args, timeout_secs, &BTreeMap::new())
+}
+
+fn capture_with_timeout_env(
+    binary: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new(binary)
@@ -214,6 +223,7 @@ pub fn capture_with_timeout(binary: &Path, args: &[&str], timeout_secs: u64) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
+        .envs(env)
         .env("PATH", path_for_program(binary))
         .spawn()
         .ok()?;
@@ -269,7 +279,7 @@ pub struct HarnessDescriptor {
     /// 无法在无头进程内完成）。omp 裸跑进 TUI /login；opencode 走
     /// `auth login` 子命令。
     pub login_args: &'static [&'static str],
-    /// 指定模型的 flag（值接一个 model id；三家同为 `--model`）。
+    /// 指定模型的 flag（值接一个 model id；当前各家同为 `--model`）。
     pub model_args: &'static [&'static str],
     /// 模型列表命令参数（F-PI-2：opencode/omp 是 `models` 子命令，pi 是
     /// `--list-models` flag——`pi models` 会被当消息起 TUI 超时失败）。
@@ -421,20 +431,26 @@ pub const REGISTRY: &[HarnessDescriptor] = &[
         label: "Codex CLI",
         binary_name: "codex",
         probe_args: &["--version"],
-        unattended_flag: &[],
+        unattended_flag: &[
+            "--sandbox", "workspace-write",
+            "-c", "sandbox_workspace_write.network_access=false",
+            "-c", "sandbox_workspace_write.writable_roots=[]",
+            "-c", "approval_policy=\"never\"",
+            "-c", "shell_environment_policy.ignore_default_excludes=false",
+        ],
         prompt_channel: PromptChannel::Argv,
         // Future worker composition data; execution remains gated until accepted.
         argv_prefix: &["exec"],
         // Interactive master connects to an execution-owned dedicated app-server;
         // the supervisor supplies its endpoint and context, not a generic prompt flag.
         interactive_argv_prefix: &[],
-        headless_flags: &[],
+        headless_flags: &["--skip-git-repo-check"],
         login_args: &["login"],
         model_args: &["--model"],
-        model_list_args: &[],
+        model_list_args: &["debug", "models"],
         json_args: &["--json"],
         resume_args: &["resume"],
-        tool_hint: "The omt tools (exec__start, run__claim, ...) are declared by the omt-exec MCP server — call them directly as tools.",
+        tool_hint: "Call run__list, run__get, run__claim and run__report directly as tools provided by the omt-exec MCP server. The workspace-write sandbox allows reading files outside the workspace, but only writing inside the workspace; .git is not writable, so commits and network access are unavailable. If a ticket needs these operations or another sandbox-denied operation, use run__report with outcome blocked and explain the limitation; do not report it as done.",
         session_prealloc_args: &[],
         system_prompt_args: &[],
         interactive_env: &[],
@@ -619,12 +635,16 @@ impl LaunchPlan {
     /// 手工改写的 config.json 不得经此路径破坏 desktop 注入——§3.1 spawn env
     /// 合并规则，`manager.spawn` 侧还有第三道硬校验）。
     pub fn sanitized_env(&self) -> BTreeMap<String, String> {
-        self.env
-            .iter()
-            .filter(|(k, _)| !RESERVED_ENV_KEYS.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        sanitized_env(&self.env)
     }
+}
+
+fn sanitized_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    // C3：只过滤用户配置的覆盖项，保留继承的执行身份。
+    env.iter()
+        .filter(|(k, _)| !RESERVED_ENV_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// exec_start 的 launch 解析：读真实用户配置（无配置/未启用 → Err，含可读
@@ -965,17 +985,40 @@ fn parse_pi_models(output: &str) -> Vec<ModelEntry> {
     models
 }
 
+/// C3：Codex `debug models` 只投影可见且有效的 slug，
+/// 不返回目录中的指令或其他供应商、账号元数据。
+fn parse_codex_models(output: &str) -> Vec<ModelEntry> {
+    let Ok(catalog) = serde_json::from_str::<serde_json::Value>(output) else {
+        return Vec::new();
+    };
+    catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["visibility"].as_str() == Some("list"))
+        .filter_map(|model| {
+            let id = model["slug"].as_str()?;
+            validate_model_id(id).ok()?;
+            Some(ModelEntry {
+                id: id.to_string(),
+                group: None,
+            })
+        })
+        .collect()
+}
+
 pub fn parse_models_output(provider_id: &str, output: &str) -> Vec<ModelEntry> {
     match provider_id {
         "opencode" => parse_opencode_models(output),
         "omp" => parse_omp_models(output),
         "pi" => parse_pi_models(output),
+        "codex" => parse_codex_models(output),
         _ => Vec::new(),
     }
 }
 
 // ---------------------------------------------------------------------------
-// 探测投影与并行探测（设置页数据面 harness_list 的内核；三家并行、
+// 探测投影与并行探测（设置页数据面 harness_list 的内核；各家并行、
 // 单家梯子最长 14s）
 // ---------------------------------------------------------------------------
 
@@ -1089,7 +1132,7 @@ pub fn harness_entry(d: &HarnessDescriptor, cfg: Option<&HarnessUserConfig>) -> 
 
 /// 对全部 REGISTRY 条目并行求值（F-BENCH-25）：探测是 spawn+等待的 I/O
 /// 等待，顺序执行会把各家的探针梯子叠加——梯子放宽到 2/6/6s 后，一个
-/// 挂住的 binary 单家最坏 14s，顺序三家 = 42s，并行墙钟 = 最慢一家。
+/// 挂住的 binary 单家最坏 14s，并行墙钟 = 最慢一家。
 /// 输出保持 REGISTRY 顺序；共享数据（configs）以只读引用进入。
 pub fn probe_all<T: Send>(
     f: impl Fn(&'static HarnessDescriptor) -> T + Sync,
@@ -1111,7 +1154,15 @@ pub fn probe_all<T: Send>(
 pub fn resolve_listing_program(runtime_dir: &Path, provider_id: &str) -> Result<PathBuf, String> {
     let descriptor = descriptor_of(provider_id)
         .ok_or_else(|| format!("unsupported harness type: {provider_id}"))?;
-    if let Some(cfg) = load_configs(runtime_dir).get(provider_id) {
+    let configs = load_configs(runtime_dir);
+    resolve_listing_program_for(descriptor, configs.get(provider_id))
+}
+
+fn resolve_listing_program_for(
+    descriptor: &HarnessDescriptor,
+    cfg: Option<&HarnessUserConfig>,
+) -> Result<PathBuf, String> {
+    if let Some(cfg) = cfg {
         if let BinarySource::Manual { path } = &cfg.binary {
             let p = PathBuf::from(path);
             if p.is_file() {
@@ -1144,13 +1195,16 @@ pub fn models_value(runtime_dir: &Path, harness: &str) -> Result<serde_json::Val
     if d.model_list_args.is_empty() {
         return Ok(serde_json::json!({ "models": [] }));
     }
-    let program = resolve_listing_program(runtime_dir, harness)?;
-    let output = capture_with_timeout(&program, d.model_list_args, MODEL_LIST_TIMEOUT_SECS)
-        .ok_or_else(|| format!("{harness} 的模型列表命令 {MODEL_LIST_TIMEOUT_SECS}s 内无输出"))?;
-    let models: Vec<serde_json::Value> = parse_models_output(harness, &output)
-        .into_iter()
-        .map(|m| serde_json::json!({ "id": m.id, "group": m.group }))
-        .collect();
+    let configs = load_configs(runtime_dir);
+    let cfg = configs.get(harness);
+    let program = resolve_listing_program_for(d, cfg)?;
+    let env = cfg.map(|cfg| sanitized_env(&cfg.env)).unwrap_or_default();
+    let output =
+        capture_with_timeout_env(&program, d.model_list_args, MODEL_LIST_TIMEOUT_SECS, &env)
+            .ok_or_else(|| {
+                format!("{harness} 的模型列表命令失败或 {MODEL_LIST_TIMEOUT_SECS}s 内未完成")
+            })?;
+    let models = parse_models_output(harness, &output);
     Ok(serde_json::json!({ "models": models }))
 }
 
@@ -1216,6 +1270,158 @@ mod tests {
                 assert!(check_execution_supported(descriptor_of(id).unwrap(), execution).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn c3_codex_headless_composition_preserves_master_contract() {
+        let d = descriptor_of("codex").unwrap();
+        assert_eq!(d.model_list_args, &["debug", "models"]);
+        assert_eq!(d.login_args, &["login"]);
+        for name in ["omt-exec", "run__claim", "run__report", "blocked"] {
+            assert!(d.tool_hint.contains(name), "missing {name}");
+        }
+        assert!(!d.tool_hint.contains("exec__start"));
+        let plan = resolve_launch_shape_of("codex");
+        assert_eq!(
+            compose_launch_args(&plan, false, "PROMPT", None, None, None),
+            ["exec", "--skip-git-repo-check", "--json", "PROMPT"]
+        );
+        let mut expected = vec!["exec", "--skip-git-repo-check", "--json"];
+        expected.extend([
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "shell_environment_policy.ignore_default_excludes=false",
+            "--model",
+            "gpt-5.1-codex",
+        ]);
+        let mut first = expected.clone();
+        first.push("PROMPT");
+        assert_eq!(
+            compose_launch_args(&plan, true, "PROMPT", None, Some("gpt-5.1-codex"), None),
+            first
+        );
+        expected.extend(["resume", "exact-thread-id", "FOLLOWUP"]);
+        assert_eq!(
+            compose_launch_args(
+                &plan,
+                true,
+                "FOLLOWUP",
+                None,
+                Some("gpt-5.1-codex"),
+                Some("exact-thread-id")
+            ),
+            expected
+        );
+        assert_eq!(
+            compose_interactive_args(&plan, None, None, None, &[], None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compose_interactive_args(&plan, None, Some("exact-thread-id"), None, &[], None),
+            ["resume", "exact-thread-id"]
+        );
+        assert!(d.master_unsupported.is_none());
+        assert!(d.worker_unsupported.is_some());
+        assert!(d.takeover_unsupported.is_some());
+    }
+
+    #[test]
+    fn c3_codex_models_only_expose_valid_visible_slugs() {
+        let output = serde_json::json!({ "models": [
+            {"slug":"gpt-5.1-codex", "display_name":"Codex", "visibility":"list", "instructions":"private catalog details"},
+            {"slug":"hidden", "visibility":"hide"},
+            {"slug":"missing-visibility"},
+            {"slug":"--flag", "visibility":"list"},
+            {"slug":"bad id", "visibility":"list"},
+            {"slug":"", "visibility":"list"},
+            {"slug":"x".repeat(129), "visibility":"list"},
+            {"slug":42, "visibility":"list"},
+            {"slug":"provider/model-2", "visibility":"list"}
+        ] }).to_string();
+        assert_eq!(
+            parse_models_output("codex", &output),
+            vec![
+                ModelEntry {
+                    id: "gpt-5.1-codex".into(),
+                    group: None
+                },
+                ModelEntry {
+                    id: "provider/model-2".into(),
+                    group: None
+                },
+            ]
+        );
+        for invalid in ["not json", "[]", "{}", r#"{"models":{}}"#] {
+            assert!(parse_models_output("codex", invalid).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c3_models_value_uses_configured_home_and_filters_reserved_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("fake-codex-home");
+        std::fs::create_dir(&home).unwrap();
+        // C3：输出超过管道缓冲区，验证子进程退出前能持续读取完整 JSON。
+        std::fs::write(home.join("catalog.json"), serde_json::json!({"models":[{
+            "slug":"configured-model", "visibility":"list", "display_name":"x".repeat(256 * 1024),
+        }]}).to_string()).unwrap();
+        let binary = tmp.path().join("fake-model-list");
+        std::fs::write(&binary, r##"#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = debug ] && [ "$2" = models ] || exit 11
+[ "$MODEL_LIST_CANARY" = configured ] || exit 12
+[ "$OPENAI_API_KEY" = fake-model-list-auth ] || exit 14
+for value in "$OMT_RUNTIME_DIR" "$OMT_HOME" "$OMT_EXEC_ID" "$OMT_MASTER_EXEC" "$OMT_CODEX_REMOTE_TOKEN" "$PATH"; do
+  [ "$value" != forged-reserved ] || exit 13
+done
+/bin/cat "$CODEX_HOME/catalog.json"
+"##).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = BTreeMap::from([
+            ("CODEX_HOME".into(), home.display().to_string()),
+            ("MODEL_LIST_CANARY".into(), "configured".into()),
+            ("OPENAI_API_KEY".into(), "fake-model-list-auth".into()),
+        ]);
+        for key in RESERVED_ENV_KEYS {
+            env.insert((*key).into(), "forged-reserved".into());
+        }
+        // C3：绕过保存校验，覆盖用户手动改写 config.json 的情况。
+        upsert_config(
+            tmp.path(),
+            "codex",
+            HarnessUserConfig {
+                enabled: false,
+                binary: BinarySource::Manual {
+                    path: binary.display().to_string(),
+                },
+                env,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            models_value(tmp.path(), "codex").unwrap(),
+            serde_json::json!({"models":[{"id":"configured-model", "group":null}]})
+        );
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nprintf 'fake-catalog-secret'\nprintf 'fake-stderr-secret' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let err = models_value(tmp.path(), "codex").unwrap_err();
+        assert!(err.contains("codex"));
+        assert!(
+            !err.contains("secret"),
+            "child output must not appear in errors"
+        );
     }
 
     /// KTD11：claude 进入注册表，会话预分配 / 系统提示注入 / 交互 env 就位。
@@ -1372,7 +1578,7 @@ mod tests {
         }
     }
 
-    /// F-BENCH-25：三家并行——顺序执行 ≥ 3×600ms，并行 ≈ 600ms。纯线程
+    /// F-BENCH-25：各家并行——顺序执行随注册表长度增加，并行 ≈ 600ms。纯线程
     /// sleep（无进程 spawn），不受 exec 评估停顿影响
     #[test]
     fn probe_all_runs_entries_concurrently() {

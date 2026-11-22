@@ -22,6 +22,7 @@ import { useRef, useEffect, useMemo, useState } from 'react'
 import { omtCall, harnessLaunchPreview, harnessListModels, bindingsGet, type ExecStartOutcome, type HarnessLaunchPreview, type HarnessModelEntry } from './bridge'
 import { readHarnessBag, writeHarnessBag, harnessList, workerUnavailableReason, resolveBindingForNode, nodesById, nodeTitlesById, type HarnessEntry, type ResolvedBinding } from './store'
 import { agentDisplayName } from './agentUi'
+import { CODEX_UNATTENDED_NOTE } from './harnessNotes'
 import type { AgentRecord, HomeInfo, OmtNode } from './types'
 
 const SLOW_DISPATCH_MS = 5000 // 超时未返回 → 展开 ①–⑧ 步骤降级清单（§九-7）
@@ -596,6 +597,7 @@ export function ExecutionDialog({
                   />
                   我已知悉 {selectedEntry.label} 将无人值守执行文件/命令操作
                 </label>
+                {effectiveHarness === 'codex' && <p className="settings-hint">{CODEX_UNATTENDED_NOTE}</p>}
                 <label className="ack-line muted">
                   <input
                     type="checkbox"

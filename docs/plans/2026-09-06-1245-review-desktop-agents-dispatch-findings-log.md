@@ -4731,3 +4731,25 @@ A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
 最终冻结代码的完整 `cargo test --locked --workspace` 通过：789 passed、0 failed、5 ignored（既有忽略项）；修改的两库分别为 omt-exec 315、omt-harness 93。Codex 定向 33/33、根 typecheck/build/test（454/454）、桌面 build/test（468/468）、workspace all-targets Clippy -D warnings、fmt 和 diff 检查全部通过。正式审查最终为 Ready to merge，无遗留可操作发现。首次沙箱内的 socket 测试因 EPERM 失败，随后获准仅为隔离测试使用本地 socket，不计为产品修复。所有真实进程测试使用假 harness，没有运行真实 Codex／Pi／Claude，也未重开 U19 环境。
 
 限制：已写入的旧 jsonl 不追溯改写；没有 agent/provider 记录的 legacy raw 不能可靠归属 Codex，维持原嗅探。启发式脱敏仍不保证无键名裸令牌；回答／思考按 C2 明确约定完整保留。Codex worker／接管仍由现有能力闸门拒绝；本次不代表 C3–C5 或真实 worker 验收完成。测试与变异日志位于 `/private/tmp/omt-c2-*.log`，汇总清单保存在 `/private/tmp/omt-c2-verification.json`。
+
+## §156 — 2026-11-22 U14A C3 描述符、模型列表与设置（通过）
+
+基线 `060b66d`。沿用 U17–U19 已验收的 Codex 交互主控与恢复能力，仅补齐 C3 的未来 headless 组合、模型查询和设置说明。代码、测试与本节一并提交；没有改动计划正文、协议或生成绑定，也没有开放 worker／接管。
+
+| C3 要求 | 实现或复用 |
+|---|---|
+| 描述符与工具提示 | 补齐 `exec --skip-git-repo-check --json`、`--model`、`resume` 与计划规定的 workspace-write 配置；精确断言首跑、无人值守、模型和续跑参数。交互参数保持。worker 提示使用 `omt-exec` 的 `run__list/run__get/run__claim/run__report`，遇到沙箱限制须 blocked 上报。 |
+| 模型列表 | `debug models` 只投影 `visibility=list` 且通过既有模型 ID 校验的 slug，输出仍为 `ModelEntry`，不返回目录内的指令／账号元数据。坏 JSON、错误结构、隐藏项和无效 ID 有回归。 |
+| 配置环境 | 从同一次配置读取确定 binary 与 env；复用保留键过滤，传入配置的 `CODEX_HOME` 和 provider 认证变量，保留继承的执行身份。假子进程验证超过 256 KiB 的完整输出、全部配置保留键不可覆盖，以及失败文案不包含子进程输出。 |
+| 设置与同意文案 | 策略页增加显式 Codex 勾选，生产默认列表仍不含 Codex。复用已有 harness 设置页，测试未安装状态、启用和保存 `CODEX_HOME`，并核对其他 harness 的就绪状态。策略页与未来派发确认共用 D3 说明，包括工作区外凭据可读、写入／git／网络限制及 `run__report` note 的内容外带通道。 |
+| 模式闸门与错误 | 现有 worker／接管拒绝继续有效，Codex 主控正常启动／恢复能力不回退。泛型 MCP 不支持提示更新为现有四家 worker；Codex 专属拒绝保持。 |
+
+命令与数据形状依据既有 C0 S5/S6/S8 脱敏样本，并只读核对公开的 [Codex CLI 官方实现](https://github.com/openai/codex/blob/main/codex-rs/cli/src/main.rs) 中 `DebugSubcommand::Models` 与 `run_debug_models_command`。本轮未运行安装的真实 Codex，因此没有将上游源码或旧样本当作当前安装版本的真机兼容证明。
+
+三份独立简化检查完成，统一设置测试夹具并直接复用 `ModelEntry` 序列化。正式 `ce-code-review` 覆盖 correctness、standards、testing、maintainability、agent-native、security、reliability 和本地 adversarial；receipt 为 complete，run `20261122-221743-20393381`。独立 validator 确认唯一 P2 #1：原共用文案遗漏 report note 外带通道。两处断言先红后修复通过，独立复核确认关闭，无遗留可操作发现。原 receipt、`apply-result.json` 与 `test-followup.json` 保存在 `/tmp/compound-engineering-501/ce-code-review/20261122-221743-20393381/`。未重试既有外部认证／自动审批失败，不计跨模型审查。
+
+实际执行 11 项变异检查：描述符 git 参数、模型命令、可见性、配置 env、保留键过滤、默认白名单、泛型错误、策略勾选、确认文案，以及 start／resume_terminal 能力检查。最初移除恢复检查时旧测试仍通过：后续 Codex 恢复校验掩盖了缺失的能力拒绝。仅加强既有测试，明确 Worker／Takeover 的拒绝原因、拒绝前后 Running、子进程存活和完整记录不变；随后两个入口的变异都因断言失败被捕获，全部源码已还原。新功能的实际红绿日志与变异清单见 `/private/tmp/omt-c3-*.log`、`/private/tmp/omt-c3-mutations.json` 和 `/private/tmp/omt-c3-gate-mutations{,-initial}.json`，不宣称所有测试均先于实现。
+
+生产代码冻结后的完整 Rust workspace 为 **794 passed / 0 failed / 5 ignored**（63 个测试结果），含 Codex 主控集成 33 项。随后仅增强上述测试；最终两库 **413/413**（omt-exec 317、omt-harness 96）通过。最后一次默认并行两库检查中，既有 `wedged_lease_rpc_completes_with_pending_marker` 墙钟为 11.2 秒，超过 10 秒断言；隔离复验为 1.34 秒，降低至两线程后的完整两库通过，未放宽或删除断言。保留这项并发计时敏感性记录，不将其误记为 C3 产品修复。根 typecheck/build:daemon/build/test（454/454）、桌面最终 build/test（471/471）、最终 workspace all-targets Clippy -D warnings、fmt 与 diff 检查通过。汇总 `/private/tmp/omt-c3-verification.json`，全量日志 `/private/tmp/omt-c3-workspace-final.log`，最终两库 `/private/tmp/omt-c3-libs-final-recheck.log`。
+
+本轮只使用假 harness／临时目录，没有运行真实 harness 或 GUI，也未写入默认环境或 U19 验收环境。C4 worker MCP 注入与 C5 真机仍待完成，未来 worker 确认测试只在夹具中放行能力，不代表生产可派发。后续 C5 由执行验收者在专用环境的一轮验收窗口内核对实际版本的模型查询、配置 home、可见条目和受控失败；关注“模型列表命令失败”及能力拒绝文案，不记录原始目录或凭据。若查询越过配置环境或 worker 提前开放，停止该轮验收并回退本单元提交，保留禁用状态；不在当前编码轮执行部署或真实探针。

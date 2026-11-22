@@ -1200,6 +1200,23 @@ const codexMasterOnly = () => harnessWire({
 })
 
 describe('U17 worker capability', () => {
+  it('C3 future Codex worker confirmation explains read/write, commit and network limits', async () => {
+    // C3：生产仍仅支持主控；此处模拟未来验收通过的 worker 能力。
+    const routes = invokeRoutesOf(baseDialogRoutes(), [{ ...codexMasterOnly(), workerUnsupported: null }])
+    const props = await renderDialog({}, async (cmd, args) => cmd === 'harness_list_models' ? { models: [] } : routes(cmd, args))
+    const ack = await screen.findByRole('checkbox', { name: /我已知悉 Codex/ })
+    const note = screen.getByText(/可读工作区外的文件/)
+    expect(note.textContent).toContain('只能写入工作区')
+    expect(note.textContent).toContain('不能提交')
+    expect(note.textContent).toContain('不能联网')
+    expect(note.textContent).toContain('即使沙箱禁用联网，run__report 的 note 仍可将读到的内容带出')
+    expect(note.closest('.ack-box')?.contains(ack)).toBe(true)
+    expect((screen.getByRole('button', { name: '派发' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(ack)
+    fireEvent.click(screen.getByRole('button', { name: '派发' }))
+    await waitFor(() => expect(props.startDispatch).toHaveBeenCalledWith(expect.objectContaining({ harness: 'codex', unattended: true })))
+  })
+
   it.each([undefined, 'codex'])('skips master-only first/default harness (%s)', async defaultHarness => {
     await renderDialog({}, invokeRoutesOf(baseDialogRoutes({ defaultHarness }), [codexMasterOnly(), harnessWire()]))
     await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))

@@ -789,7 +789,7 @@ pub fn prepare_with_role(
             PI_SPEC,
         ),
         other => Err(format!(
-            "provider {other} 无 MCP 注入实现（v1 仅 opencode/omp/pi）"
+            "provider {other} 无 MCP 注入实现（worker 支持 opencode/omp/pi/claude）"
         )),
     }
 }
@@ -1198,6 +1198,35 @@ mod tests {
         root["mcpServers"]["omt"]["command"]
             .as_str()
             .map(str::to_string)
+    }
+
+    #[test]
+    fn c3_unsupported_worker_provider_message_lists_current_implementations() {
+        let rig = rig();
+        let err = prepare(
+            &rig.fake_omt,
+            &rig.runtime,
+            &rig.workspace,
+            "unknown",
+            "exec-c3",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unknown") && err.contains("opencode/omp/pi/claude"),
+            "{err}"
+        );
+        let codex = prepare(
+            &rig.fake_omt,
+            &rig.runtime,
+            &rig.workspace,
+            "codex",
+            "exec-c3",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(codex, "Codex MCP 注入仅支持交互主控");
+        assert!(!rig.runtime.join("harness/codex-injection").exists());
     }
 
     #[test]
