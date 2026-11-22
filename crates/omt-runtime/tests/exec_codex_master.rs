@@ -1,6 +1,25 @@
 //! Real CLI/shim/supervisor with fake Codex and worker harnesses.
 
 #[test]
+fn codex_auxiliary_mcp_disables_preserve_cli_transport_and_primary_reference() {
+    let fixture = Fixture::start("u18_aux_mcp_config", None);
+    assert_eq!(fixture.evidence("aux-mcp-result.json")["success"], true);
+    let config = fixture.evidence("aux-mcp-config.json");
+    assert!(config.get("mcp_servers").is_none());
+    assert_eq!(config["mcp_servers.omt-exec.enabled"], false);
+    assert_eq!(config["mcp_servers.other.enabled"], false);
+    assert_eq!(config["model_reasoning_effort"], "low");
+    let record = fixture.agent();
+    assert_eq!(
+        record.execs.last().unwrap().harness_session_ref.as_deref(),
+        fixture.evidence("ready.json")["reference"].as_str()
+    );
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    assert_eq!(fixture.terminal().status, AgentRecordStatus::Exited);
+    fixture.assert_children_gone();
+}
+
+#[test]
 fn codex_hidden_supervisor_refuses_unbacked_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_omt"))

@@ -32,6 +32,44 @@ fn literal(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
 }
 
+/// U19：Codex 临时标题/recap 会话整表覆盖会丢失 CLI 注入的 MCP 传输。
+/// 仅将纯禁用表改为等价的叶覆盖；未知配置、冲突键及主会话原样转发。
+fn preserve_auxiliary_mcp_transports(value: &mut Value) {
+    if value["method"] != "thread/start" || value["params"]["ephemeral"] != true {
+        return;
+    }
+    let Some(config) = value
+        .pointer_mut("/params/config")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) else {
+        return;
+    };
+    if servers.is_empty()
+        || config.keys().any(|key| key.starts_with("mcp_servers."))
+        || servers.iter().any(|(name, settings)| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || settings.as_object().is_none_or(|table| {
+                    table.len() != 1 || table.get("enabled") != Some(&Value::Bool(false))
+                })
+        })
+    {
+        return;
+    }
+    if let Some(Value::Object(servers)) = config.remove("mcp_servers") {
+        config.extend(
+            servers
+                .into_iter()
+                .map(|(name, _)| (format!("mcp_servers.{name}.enabled"), Value::Bool(false))),
+        );
+    }
+}
+
 fn context(spec: &LaunchSpec) -> String {
     format!(
         "{}\nUse exec__list / exec__status to observe child agents. Stop an owned child with exec__stop using its validated execId, never a PID. Preserve ticket IDs and titles when reporting results.",
@@ -477,7 +515,7 @@ fn bridge(
             offset = 0;
             match socket.read() {
                 Ok(Message::Text(text)) => {
-                    let value: Value =
+                    let mut value: Value =
                         serde_json::from_str(&text).map_err(|_| "Codex TUI 消息格式无效")?;
                     if !value.is_object() {
                         return Err("Codex TUI 消息必须为对象");
@@ -513,6 +551,7 @@ fn bridge(
                             .map_err(|_| "Codex bridge 拒绝响应失败")?;
                         continue;
                     }
+                    preserve_auxiliary_mcp_transports(&mut value);
                     pending = serde_json::to_vec(&value).map_err(|_| "Codex TUI 消息编码失败")?;
                     pending.push(b'\n');
                     input_progress = Instant::now();
@@ -721,6 +760,58 @@ fn run_inner(runtime: &Path, home: &str, agent: &str, exec: &str) -> Result<i32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_mcp_disable_compatibility_keeps_other_settings_and_is_idempotent() {
+        let mut value = serde_json::json!({"id": 7, "method": "thread/start", "params": {
+            "ephemeral": true, "config": {"model": "test-model", "mcp_servers": {
+                "omt-exec": {"enabled": false}, "other_2": {"enabled": false}
+            }}
+        }});
+        preserve_auxiliary_mcp_transports(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({"id": 7, "method": "thread/start", "params": {
+                "ephemeral": true, "config": {"model": "test-model",
+                    "mcp_servers.omt-exec.enabled": false, "mcp_servers.other_2.enabled": false}
+            }})
+        );
+        let once = value.clone();
+        preserve_auxiliary_mcp_transports(&mut value);
+        assert_eq!(value, once);
+    }
+
+    #[test]
+    fn auxiliary_mcp_disable_compatibility_preserves_unknown_and_primary_requests() {
+        let mut without_config =
+            serde_json::json!({"method": "thread/start", "params": {"ephemeral": true}});
+        let original = without_config.clone();
+        preserve_auxiliary_mcp_transports(&mut without_config);
+        assert_eq!(without_config, original);
+        for config in [
+            serde_json::json!({"mcp_servers": {}}),
+            serde_json::json!({"mcp_servers": {"omt-exec": {"enabled": true}}}),
+            serde_json::json!({"mcp_servers": {"omt-exec": {"enabled": false, "command": "/custom"}}}),
+            serde_json::json!({"mcp_servers": {"omt-exec": {"enabled": false}, "other": {"enabled": "false"}}}),
+            serde_json::json!({"mcp_servers": {"special.name": {"enabled": false}}}),
+            serde_json::json!({"mcp_servers": {"": {"enabled": false}}}),
+            serde_json::json!({"mcp_servers": {"omt-exec": {"enabled": false}}, "mcp_servers.omt-exec.command": "/custom"}),
+            serde_json::json!({"mcp_servers": false}),
+            Value::Null,
+        ] {
+            let mut request = serde_json::json!({"method": "thread/start", "params": {"ephemeral": true, "config": config}});
+            let original = request.clone();
+            preserve_auxiliary_mcp_transports(&mut request);
+            assert_eq!(request, original);
+        }
+        for (method, ephemeral) in [("thread/start", false), ("thread/resume", true)] {
+            let mut request = serde_json::json!({"method": method, "params": {"ephemeral": ephemeral,
+                "config": {"mcp_servers": {"omt-exec": {"enabled": false}}}}});
+            let original = request.clone();
+            preserve_auxiliary_mcp_transports(&mut request);
+            assert_eq!(request, original);
+        }
+    }
 
     #[test]
     fn codex_configuration_preserves_literals_and_owns_transport() {

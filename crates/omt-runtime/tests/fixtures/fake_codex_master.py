@@ -313,6 +313,12 @@ if "app-server" in sys.argv:
         elif request.get("method") == "thread/start":
             # U18/评审#4/#5：假服务显式回传辅助身份；仅记录是否错误转发超额请求。
             if request.get("params", {}).get("ephemeral") is True:
+                if mode == "u18_aux_mcp_config":
+                    override = request["params"].get("config", {})
+                    record("aux-mcp-config.json", override)
+                    if "mcp_servers" in override:
+                        print(json.dumps({"id": request["id"], "error": {"code": -32600, "message": "invalid transport"}}), flush=True)
+                        continue
                 if request["id"] == 900:
                     record("aux-overflow-forwarded.json", {"forwarded": True})
                 if (root / "aux-contradiction").exists():
@@ -477,6 +483,12 @@ else:
         if mode == "u18_ambiguous": sys.exit(0)
         raise
 record("ready.json", {"ready": True, "reference": reference})
+if mode == "u18_aux_mcp_config":
+    send({"id": 70, "method": "thread/start", "params": {"ephemeral": True, "config": {
+        "mcp_servers": {"omt-exec": {"enabled": False}, "other": {"enabled": False}},
+        "model_reasoning_effort": "low"}}})
+    reply = receive()
+    record("aux-mcp-result.json", {"success": reply.get("result", {}).get("thread", {}).get("ephemeral") is True})
 if mode.startswith("u19_"):
     send({"id": 3, "method": "turn/start", "params": {"threadId": reference}})
     assert "result" in receive()
