@@ -27,11 +27,14 @@
 /// spawn_reader 对回落行保留其真实 stream 标注）。
 pub fn parse_line(provider: &str, line: &str) -> Vec<serde_json::Value> {
     let trimmed = line.trim();
+    if provider == "codex" && is_codex_stdin_notice(trimmed) {
+        return Vec::new();
+    }
     if !trimmed.starts_with('{') {
-        return vec![raw_event(trimmed)];
+        return vec![provider_raw_event(provider, trimmed)];
     }
     let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return vec![raw_event(trimmed)];
+        return vec![provider_raw_event(provider, trimmed)];
     };
     match provider {
         "opencode" => parse_opencode(&ev),
@@ -80,6 +83,20 @@ pub fn extract_session_id(provider: &str, line: &str) -> Option<String> {
 
 fn raw_event(text: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "raw", "stream": "stdout", "text": text })
+}
+
+/// F-TERM-219：Codex 的非 JSON／坏 JSON 同样清洗，其他 provider 保持原状。
+fn provider_raw_event(provider: &str, text: &str) -> serde_json::Value {
+    if provider == "codex" {
+        raw_event(&codex_clean(text))
+    } else {
+        raw_event(text)
+    }
+}
+
+/// Codex 首跑的固定 stdin 提示不进入 transcript 或失败详情。
+pub fn is_codex_stdin_notice(line: &str) -> bool {
+    line.trim() == "Reading additional input from stdin..."
 }
 
 /// F-TERM-145 / U14：会话结论——pi/omp 看 `agent_end`（最后一条 assistant
@@ -257,6 +274,9 @@ pub fn is_known_noise(provider: &str, line: &str) -> bool {
         return false;
     }
     let trimmed = line.trim();
+    if provider == "codex" && is_codex_stdin_notice(trimmed) {
+        return true;
+    }
     if !trimmed.starts_with('{') {
         return false;
     }
@@ -652,7 +672,7 @@ fn parse_claude(ev: &serde_json::Value) -> Vec<serde_json::Value> {
 // codex (U14A C2)
 // ---------------------------------------------------------------------------
 
-/// U14A C2：事件文本统一出口——**先**过 [`sanitize_text`] **再**截 400
+/// U14A C2：工具、诊断及 raw 文本出口——**先**过 [`sanitize_text`] **再**截 400
 /// 字符（与 claude 的 tool_result 限长同款），实时与回放同路径。
 /// 注意：sanitize_text 依赖键名形态（key/token/secret…、`sk-` 前缀），
 /// 裸 JWT 这类无键令牌挡不住——不是完全防护（计划 C2 注明）。
@@ -666,7 +686,8 @@ fn codex_clean(text: &str) -> String {
 }
 
 /// U14A C2：input JSON 的字符串值逐个脱敏 + 截断（command / mcp
-/// arguments / file changes——leaseToken、命令行里的 key 都在这层挡）。
+/// arguments / file changes）。F-TERM-222：只看字符串内容，不依据父键名
+/// 脱敏；leaseToken 这类无键名的裸值不保证过滤，与其他 harness 的既有范围一致。
 fn codex_clean_value(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::String(text) => serde_json::Value::String(codex_clean(text)),
@@ -744,7 +765,7 @@ fn parse_codex(ev: &serde_json::Value, trimmed: &str) -> Vec<serde_json::Value> 
                 Some(m) if !m.is_empty() => {
                     vec![serde_json::json!({ "kind": "error", "message": codex_clean(m) })]
                 }
-                _ => vec![raw_event(&codex_clean(trimmed))],
+                _ => vec![provider_raw_event("codex", trimmed)],
             }
         }
         "item.started" => {
@@ -774,15 +795,15 @@ fn parse_codex(ev: &serde_json::Value, trimmed: &str) -> Vec<serde_json::Value> 
             let status = item["status"].as_str().unwrap_or_default();
             match item["type"].as_str().unwrap_or_default() {
                 "agent_message" => match item["text"].as_str().filter(|t| !t.is_empty()) {
-                    Some(text) => vec![
-                        serde_json::json!({ "kind": "assistant_text", "text": codex_clean(text) }),
-                    ],
+                    Some(text) => {
+                        vec![serde_json::json!({ "kind": "assistant_text", "text": text })]
+                    }
                     None => Vec::new(),
                 },
                 "reasoning" => match item["text"].as_str().filter(|t| !t.is_empty()) {
-                    Some(text) => vec![
-                        serde_json::json!({ "kind": "assistant_thinking", "text": codex_clean(text) }),
-                    ],
+                    Some(text) => {
+                        vec![serde_json::json!({ "kind": "assistant_thinking", "text": text })]
+                    }
                     None => Vec::new(),
                 },
                 "error" => vec![serde_json::json!({
@@ -846,12 +867,12 @@ fn parse_codex(ev: &serde_json::Value, trimmed: &str) -> Vec<serde_json::Value> 
                 }
                 // 其他 item 类型（web_search/todo_list/collab_tool_call…，
                 // 样本未出现——exec_events.rs 列名）：raw 保留排查
-                _ => vec![raw_event(&codex_clean(&ev.to_string()))],
+                _ => vec![provider_raw_event("codex", &ev.to_string())],
             }
         }
         // 未知顶层类型 → raw 不中断（exec_events.rs 可能新增事件；文本
         // 用原始行——与 parse_line_auto 的回落一致，A2 同口径）
-        _ => vec![raw_event(&codex_clean(trimmed))],
+        _ => vec![provider_raw_event("codex", trimmed)],
     }
 }
 
@@ -1090,7 +1111,7 @@ mod tests {
         );
 
         // mcp_tool_call started → tool_call mcp__<server>__<tool>（s6.jsonl:4；
-        // arguments 里的 leaseToken 值为脱敏占位）
+        // 本 fixture 只有 homeId/runId，不包含 leaseToken）
         let mcp_start = r#"{"type":"item.started","item":{"id":"mcp_01","type":"mcp_tool_call","server":"omt-exec","tool":"run__claim","arguments":{"homeId":"h_sandbox","runId":"RUN-0042"},"result":null,"error":null,"status":"in_progress"}}"#;
         assert_eq!(
             parse_line("codex", mcp_start),
@@ -1294,6 +1315,76 @@ mod tests {
         let raw_text = parsed[0]["text"].as_str().unwrap();
         assert!(!raw_text.contains("sk-canary-abcdef123456"), "{raw_text}");
         assert!(raw_text.chars().count() <= 400);
+    }
+
+    /// F-TERM-217：回答／思考不是工具诊断，不应清洗或截断；与 claude 同口径。
+    #[test]
+    fn codex_assistant_content_preserves_full_text_and_key_prose() {
+        let text = format!(
+            "{}下一步的关键 key: 先改 adapters，再补三条用例。",
+            "回答与思考".repeat(300)
+        );
+        for (item_type, kind) in [
+            ("agent_message", "assistant_text"),
+            ("reasoning", "assistant_thinking"),
+        ] {
+            let line = serde_json::json!({"type": "item.completed", "item": {
+                "id": "long-answer", "type": item_type, "text": text
+            }})
+            .to_string();
+            let expected = vec![serde_json::json!({"kind": kind, "text": text})];
+            assert_eq!(parse_line("codex", &line), expected);
+            assert_eq!(parse_line_auto(&line), expected);
+        }
+        let claude = serde_json::json!({"type":"assistant", "message":{"content":[{"type":"text","text":text}]}}).to_string();
+        assert_eq!(parse_line("claude", &claude)[0]["text"], text);
+    }
+
+    /// F-TERM-219/223：非 JSON、坏 JSON 与未知事件都要先脱敏再限长；其他家保持。
+    #[test]
+    fn codex_raw_fallbacks_redact_secrets_and_bound_long_lines() {
+        let long = "长".repeat(1000);
+        let auth = r#"{"access_token":"fake-auth-access","refresh_token":"fake-auth-refresh"}"#;
+        let lines = [
+            "OPENAI_API_KEY=sk-canary-c2-raw".to_string(),
+            "{broken JSON token=fake-malformed-token".to_string(),
+            long.clone(),
+            format!("{{broken {long} OPENAI_API_KEY=sk-canary-after-limit"),
+            serde_json::json!({"type":"unknown.codex.event", "auth.json": auth}).to_string(),
+            serde_json::json!({"type":"item.completed", "item":{"id":"unknown", "type":"future_item", "auth.json":auth}}).to_string(),
+            format!("auth.json: {auth}"),
+        ];
+        for line in &lines {
+            let parts = parse_line("codex", line);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0]["kind"], "raw");
+            let text = parts[0]["text"].as_str().unwrap();
+            assert!(text.chars().count() <= 400, "raw text exceeds limit");
+            for secret in [
+                "sk-canary-c2-raw",
+                "fake-malformed-token",
+                "sk-canary-after-limit",
+                "fake-auth-access",
+                "fake-auth-refresh",
+            ] {
+                assert!(
+                    !text.contains(secret),
+                    "raw leaked synthetic secret: {secret}"
+                );
+            }
+        }
+        assert_eq!(parse_line("codex", &long)[0]["text"], "长".repeat(400));
+        let raw = "OPENAI_API_KEY=sk-canary-other-provider";
+        for provider in ["pi", "omp", "opencode", "claude", "unknown"] {
+            assert_eq!(parse_line(provider, raw), vec![raw_event(raw)]);
+        }
+        let stdin_notice = "Reading additional input from stdin...";
+        assert!(parse_line("codex", stdin_notice).is_empty());
+        assert!(is_known_noise("codex", stdin_notice));
+        assert_eq!(
+            parse_line("pi", stdin_notice),
+            vec![raw_event(stdin_notice)]
+        );
     }
 
     /// U14A C2：会话 id 与失败结论（D9）——thread.started 的 thread_id 归档；

@@ -842,11 +842,13 @@ fn spawn_reader(
                 })];
             }
             for part in parts {
-                // U14A C2（codex）：留存最后一条 error 文本——不随 Succeeded
-                // 清除，classify 的 codex 退出详情用它（脱敏在出口统一做）
+                // F-TERM-220：仅留存原始顶层 error；item.completed 的警告
+                // 仍显示为 error 事件，但不能覆盖退出详情。不随 Succeeded 清除。
                 if harness == "codex"
                     && part["kind"] == "error"
                     && part["message"].as_str().is_some_and(|m| !m.is_empty())
+                    && serde_json::from_str::<serde_json::Value>(&line)
+                        .is_ok_and(|event| event["type"] == "error")
                 {
                     *session
                         .last_error_text
@@ -870,6 +872,15 @@ fn spawn_reader(
                 on_event(part);
             }
             if let Some(log) = log.as_mut() {
+                // F-TERM-218：writeln 可能拆成多次写，Codex 两个 reader
+                // 共用 transcript 锁保护整条 raw 记录，避免串错 stderr 前缀。
+                // 这里已离开事件追加和 sink；其他 harness 保持原写入行为。
+                let _guard = (harness == "codex").then(|| {
+                    session
+                        .events_write
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
                 let _ = writeln!(log, "[{stream}] {line}");
             }
         }
@@ -877,8 +888,8 @@ fn spawn_reader(
 }
 
 /// U14A C2（codex）：非 0 退出的失败详情——最后的顶层 error 文本优先；
-/// 否则取 raw.log 尾部（先去掉 `Reading additional input from stdin...`
-/// 行——S2 实测首跑即使 stdin 为空也会打印它），统一过 sanitize_stderr_tail。
+/// 否则只取 raw.log 的 stderr 尾部（先去前缀及已知 stdin 提示行），
+/// 统一过 sanitize_stderr_tail。F-TERM-218：stdout 不得进入详情或占用预算。
 fn codex_exit_detail(session: &ExecSession) -> String {
     if let Some(text) = session
         .last_error_text
@@ -893,15 +904,15 @@ fn codex_exit_detail(session: &ExecSession) -> String {
     }
     let tail = std::fs::read_to_string(&session.raw_log)
         .map(|text| {
-            let lines: Vec<&str> = text
+            let mut lines: Vec<&str> = text
                 .lines()
-                .filter(|l| !l.contains("Reading additional input from stdin"))
+                .rev()
+                .filter_map(|line| line.strip_prefix("[stderr] "))
+                .filter(|line| !omt_harness::adapters::is_codex_stdin_notice(line))
+                .take(10)
                 .collect();
-            let start = lines.len().saturating_sub(10);
-            lines[start..].join(
-                "
-",
-            )
+            lines.reverse();
+            lines.join("\n")
         })
         .unwrap_or_default();
     sanitize_stderr_tail(&tail)
@@ -2074,7 +2085,9 @@ pub fn transcript_tail_from(
     // 旧 transcripts/<home>/，取第一个有 jsonl 或 raw.log 的——迁移中断
     // （agent.json 已写、文件还没搬）时回落旧目录
     let mut candidates = Vec::new();
+    let mut is_codex = false;
     if let Ok(Some((agent, _))) = crate::agents::find_exec_in_home(runtime_dir, home_id, exec_id) {
+        is_codex = agent.harness == "codex";
         if let Ok(dir) = crate::layout::agent_dir(runtime_dir, home_id, &agent.id) {
             candidates.push(dir);
         }
@@ -2125,15 +2138,28 @@ pub fn transcript_tail_from(
             };
             // U12：结构化模式下 raw.log 里是 JSON 行——嗅探解析回结构化
             // 事件（与实时流一致的历史回放）；非 JSON/嗅探不认识 → raw
-            let mut parts = omt_harness::adapters::parse_line_auto(body);
+            // F-TERM-219/221：已有 Codex 记录时保留 provider 上下文，使坏
+            // JSON／非 JSON stderr 也走清洗。其他家及无记录旧数据维持嗅探。
+            let mut parts = if is_codex {
+                omt_harness::adapters::parse_line("codex", body)
+            } else {
+                omt_harness::adapters::parse_line_auto(body)
+            };
             // F-TERM-204/209：历史回放同样跳过已知噪声（嗅探认识但产出
             // 为空的 claude 行——不包成 raw，判定与实时流同源）
-            if parts.is_empty() && !omt_harness::adapters::is_known_noise_auto(body) {
-                parts = vec![serde_json::json!({
-                    "kind": "raw",
-                    "stream": stream,
-                    "text": body,
-                })];
+            if parts.is_empty() {
+                let known_noise = if is_codex {
+                    omt_harness::adapters::is_known_noise("codex", body)
+                } else {
+                    omt_harness::adapters::is_known_noise_auto(body)
+                };
+                if !known_noise {
+                    parts = vec![serde_json::json!({
+                        "kind": "raw",
+                        "stream": stream,
+                        "text": body,
+                    })];
+                }
             }
             // 嗅探回落 raw 时保留真实流标注（adapters 的 raw 兜底固定 stdout）
             if parts.len() == 1 && parts[0]["kind"] == "raw" {
@@ -6299,16 +6325,6 @@ mod tests {
             Arc::new(|_| {}),
         );
         handle.join().unwrap();
-        if std::env::var("CX_DEBUG").is_ok() {
-            eprintln!(
-                "JSONL={}",
-                std::fs::read_to_string(&session.events_log).unwrap_or_default()
-            );
-            eprintln!(
-                "RAW={}",
-                std::fs::read_to_string(&session.raw_log).unwrap_or_default()
-            );
-        }
         // error 文本留存（不随 Succeeded 清除——供 classify 用）
         assert_eq!(
             *session.last_error_text.lock().unwrap(),
@@ -6329,6 +6345,24 @@ mod tests {
         assert!(jsonl.contains("\"kind\":\"tool_result\""), "{jsonl}");
         assert!(jsonl.contains("\"kind\":\"usage\""), "{jsonl}");
         assert!(!jsonl.contains("sk-canary-abcdef123456"), "{jsonl}");
+        // F-TERM-223 / MX1：顶层 error 后成功，退出 0 仍必须成功。
+        let terminal = classify(
+            &session,
+            Some(0),
+            None,
+            false,
+            None,
+            session.started,
+            STARTUP_WINDOW,
+        );
+        assert_eq!(terminal, Terminal::Exited(0));
+        finish_terminal(&session, &terminal);
+        let agent = agents::get_agent(&session.runtime_dir, &session.home_id, &session.agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.status, AgentRecordStatus::Exited);
+        assert_eq!(agent.execs.last().unwrap().exit_code, Some(0));
+        assert!(agent.execs.last().unwrap().failure_detail.is_none());
         // raw.log 0600（U14A C2：codex 专用）
         #[cfg(unix)]
         {
@@ -6340,6 +6374,378 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "raw.log 必须 0600");
         }
         let _ = runtime;
+    }
+
+    /// F-TERM-218：stdout 不能占用 stderr 诊断预算，也不能复制进失败详情。
+    #[test]
+    fn codex_exit_detail_ignores_stdout_before_taking_stderr_tail() {
+        let (_dir, session) = codex_test_session("exec-c2-stderr", None);
+        let mut lines = vec!["[stderr] ERROR: real-stderr-crash".to_string()];
+        lines.extend((0..12).map(|_| format!("[stdout] {}", "stdout-only".repeat(300))));
+        lines.push("[stderr] Reading additional input from stdin...".into());
+        std::fs::write(&session.raw_log, lines.join("\n")).unwrap();
+        assert_eq!(codex_exit_detail(&session), "ERROR: real-stderr-crash");
+        std::fs::write(
+            &session.raw_log,
+            "[stdout] stdout-only\n[stderr] Reading additional input from stdin...\n",
+        )
+        .unwrap();
+        assert!(codex_exit_detail(&session).is_empty());
+    }
+
+    /// F-TERM-218：并发 reader 的 raw 记录必须整行落盘，不能串错 stderr 前缀。
+    #[test]
+    fn codex_concurrent_raw_readers_keep_stream_prefixes_and_stderr_tail_intact() {
+        let (_dir, session) = codex_test_session("exec-c2-concurrent-raw", None);
+        let session = Arc::new(session);
+        let count = 512;
+        let stdout_lines: Vec<_> = (0..count)
+            .map(|i| format!("stdout-only-{i:03}-{}", "x".repeat(128)))
+            .collect();
+        let stderr_lines: Vec<_> = (0..count)
+            .map(|i| format!("ERROR: real-stderr-{i:03}"))
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let sink: EventSink = Arc::new(move |_| {
+            barrier.wait();
+        });
+        let stdout = spawn_reader(
+            std::io::Cursor::new(stdout_lines.join("\n") + "\n"),
+            "stdout",
+            "codex".into(),
+            session.clone(),
+            sink.clone(),
+        );
+        let stderr = spawn_reader(
+            std::io::Cursor::new(stderr_lines.join("\n") + "\n"),
+            "stderr",
+            "codex".into(),
+            session.clone(),
+            sink,
+        );
+        stdout.join().unwrap();
+        stderr.join().unwrap();
+        let raw = std::fs::read_to_string(&session.raw_log).unwrap();
+        let stdout_actual: Vec<_> = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("[stdout] "))
+            .collect();
+        let stderr_actual: Vec<_> = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("[stderr] "))
+            .collect();
+        assert_eq!(raw.lines().count(), count * 2);
+        assert_eq!(stdout_actual, stdout_lines);
+        assert_eq!(stderr_actual, stderr_lines);
+        assert_eq!(
+            codex_exit_detail(&session),
+            stderr_lines[count - 10..].join("\n")
+        );
+    }
+
+    /// F-TERM-220：item 警告仍显示，但不能成为崩溃详情或覆盖最后的顶层错误。
+    #[test]
+    fn codex_item_warning_does_not_replace_real_failure_detail() {
+        for top_error in [false, true] {
+            let (_dir, session) = codex_test_session("exec-c2-warning", None);
+            let session = Arc::new(session);
+            let mut stdout = String::new();
+            if top_error {
+                stdout.push_str("{\"type\":\"error\",\"message\":\"older-top-level-error\"}\n{\"type\":\"error\",\"message\":\"real-top-level-error\"}\n{\"type\":\"turn.completed\",\"usage\":{}}\n");
+            }
+            stdout.push_str("{\"type\":\"item.completed\",\"item\":{\"id\":\"warning\",\"type\":\"error\",\"message\":\"Model metadata warning\"}}\n");
+            spawn_reader(
+                std::io::Cursor::new(stdout),
+                "stdout",
+                "codex".into(),
+                session.clone(),
+                Arc::new(|_| {}),
+            )
+            .join()
+            .unwrap();
+            spawn_reader(
+                std::io::Cursor::new("ERROR: real-stderr-crash\n"),
+                "stderr",
+                "codex".into(),
+                session.clone(),
+                Arc::new(|_| {}),
+            )
+            .join()
+            .unwrap();
+            assert_eq!(
+                *session.last_error_text.lock().unwrap(),
+                top_error.then(|| "real-top-level-error".to_string())
+            );
+            let expected = if top_error {
+                "real-top-level-error"
+            } else {
+                "ERROR: real-stderr-crash"
+            };
+            let terminal = classify(
+                &session,
+                Some(1),
+                None,
+                false,
+                None,
+                session.started,
+                STARTUP_WINDOW,
+            );
+            assert_eq!(terminal, Terminal::Failed(expected.into()));
+            finish_terminal(&session, &terminal);
+            let agent =
+                agents::get_agent(&session.runtime_dir, &session.home_id, &session.agent_id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                agent.execs.last().unwrap().failure_detail.as_deref(),
+                Some(expected)
+            );
+            assert!(std::fs::read_to_string(&session.events_log)
+                .unwrap()
+                .contains("Model metadata warning"));
+        }
+    }
+
+    /// F-TERM-223：失败结论走 reader、分类及持久化，不能被 exit 1 泛化或改成未认领。
+    #[test]
+    fn codex_turn_failed_reader_preserves_detail_for_both_exit_codes() {
+        for code in [0, 1] {
+            let (_dir, session) = codex_test_session("exec-c2-turn-failed", None);
+            let session = Arc::new(session);
+            let input =
+                "{\"type\":\"turn.failed\",\"error\":{\"message\":\"real-turn-failure\"}}\n";
+            spawn_reader(
+                std::io::Cursor::new(input),
+                "stdout",
+                "codex".into(),
+                session.clone(),
+                Arc::new(|_| {}),
+            )
+            .join()
+            .unwrap();
+            let terminal = classify(
+                &session,
+                Some(code),
+                None,
+                false,
+                None,
+                session.started,
+                STARTUP_WINDOW,
+            );
+            assert_eq!(terminal, Terminal::Failed("real-turn-failure".into()));
+            finish_terminal(&session, &terminal);
+            let agent =
+                agents::get_agent(&session.runtime_dir, &session.home_id, &session.agent_id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                agent.execs.last().unwrap().failure_detail.as_deref(),
+                Some("real-turn-failure")
+            );
+            assert_eq!(agent.status, AgentRecordStatus::Failed);
+        }
+    }
+
+    /// F-TERM-217/219/221/223：jsonl 与缺失时的 raw 回放都走真实 reader 和 tail。
+    #[test]
+    fn codex_reader_tail_and_raw_replay_preserve_answers_and_redact_diagnostics() {
+        let (_dir, session) = codex_test_session("exec-c2-tail", None);
+        let session = Arc::new(session);
+        let answer = format!("{} key: 下一步修改适配器", "答".repeat(1500));
+        let auth = r#"{"access_token":"fake-c2-access","refresh_token":"fake-c2-refresh"}"#;
+        let stdout = [
+            serde_json::json!({"type":"item.completed", "item":{"id":"answer","type":"agent_message","text":answer}}).to_string(),
+            serde_json::json!({"type":"item.started", "item":{"id":"call","type":"command_execution","command":"OPENAI_API_KEY=sk-canary-c2-call"}}).to_string(),
+            serde_json::json!({"type":"item.completed", "item":{"id":"call","type":"command_execution","aggregated_output":auth,"exit_code":0}}).to_string(),
+            serde_json::json!({"type":"future.codex.event", "auth.json":auth}).to_string(),
+            "{malformed token=fake-c2-malformed".into(),
+        ].join("\n") + "\n";
+        let stderr = format!("Reading additional input from stdin...\nOPENAI_API_KEY=sk-canary-c2-stderr\nauth.json: {auth}\n{}\n", "长".repeat(1000));
+        spawn_reader(
+            std::io::Cursor::new(stdout),
+            "stdout",
+            "codex".into(),
+            session.clone(),
+            Arc::new(|_| {}),
+        )
+        .join()
+        .unwrap();
+        spawn_reader(
+            std::io::Cursor::new(stderr),
+            "stderr",
+            "codex".into(),
+            session.clone(),
+            Arc::new(|_| {}),
+        )
+        .join()
+        .unwrap();
+        for raw_replay in [false, true] {
+            if raw_replay {
+                std::fs::remove_file(&session.events_log).unwrap();
+            }
+            let events = transcript_tail_from(
+                &session.runtime_dir,
+                &session.home_id,
+                &session.exec_id,
+                None,
+            );
+            assert_eq!(events.len(), 8);
+            let raw_events: Vec<_> = events
+                .iter()
+                .filter(|event| event["kind"] == "raw")
+                .collect();
+            assert_eq!(
+                raw_events.len(),
+                5,
+                "safe raw diagnostics must remain visible"
+            );
+            assert!(raw_events
+                .iter()
+                .any(|event| event["text"] == "长".repeat(400)));
+            assert!(raw_events.iter().any(|event| event["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("{malformed token=")));
+            assert_eq!(
+                events
+                    .iter()
+                    .find(|e| e["kind"] == "assistant_text")
+                    .unwrap()["text"],
+                answer
+            );
+            // exec__tail 读取同一 jsonl 的分页入口；raw 回放由桌面 tail 覆盖。
+            let page = if raw_replay {
+                serde_json::Value::Null
+            } else {
+                let page = transcript_page(
+                    &session.runtime_dir,
+                    &session.home_id,
+                    &session.exec_id,
+                    None,
+                    100,
+                )
+                .unwrap();
+                assert_eq!(page["events"].as_array().unwrap(), &events);
+                page
+            };
+            let encoded = serde_json::to_string(&(&events, page)).unwrap();
+            for secret in [
+                "sk-canary-c2-call",
+                "fake-c2-access",
+                "fake-c2-refresh",
+                "fake-c2-malformed",
+                "sk-canary-c2-stderr",
+            ] {
+                assert!(
+                    !encoded.contains(secret),
+                    "tail leaked synthetic secret, raw_replay={raw_replay}: {secret}"
+                );
+            }
+            assert!(!encoded.contains("Reading additional input from stdin"));
+            for event in events.iter().filter(|e| e["kind"] == "raw") {
+                assert!(event["text"].as_str().unwrap().chars().count() <= 400);
+            }
+        }
+    }
+
+    /// F-TERM-221 / A4：只有已登记 Codex 的回放采用 Codex 清洗规则。
+    #[test]
+    fn codex_raw_replay_uses_recorded_provider_for_top_level_errors() {
+        for harness in ["codex", "pi", "omp", "opencode", "claude"] {
+            for message in [
+                "长".repeat(500),
+                "正常 key: 完整错误详情".into(),
+                String::new(),
+                "OPENAI_API_KEY=sk-canary-c2-replay".into(),
+            ] {
+                let (_dir, session) = codex_test_session("exec-c2-replay-error", None);
+                agents::update_agent(
+                    &session.runtime_dir,
+                    &session.home_id,
+                    &session.agent_id,
+                    |agent| {
+                        agent.harness = harness.into();
+                        true
+                    },
+                )
+                .unwrap();
+                let line = serde_json::json!({"type":"error", "message":message}).to_string();
+                std::fs::remove_file(&session.events_log).unwrap();
+                std::fs::write(&session.raw_log, format!("[stdout] {line}\n")).unwrap();
+                let mut events = transcript_tail_from(
+                    &session.runtime_dir,
+                    &session.home_id,
+                    &session.exec_id,
+                    None,
+                );
+                for event in &mut events {
+                    for field in ["execId", "seq", "ts"] {
+                        event.as_object_mut().unwrap().remove(field);
+                    }
+                }
+                let expected = if harness == "codex" {
+                    omt_harness::adapters::parse_line("codex", &line)
+                } else {
+                    vec![serde_json::json!({"kind":"error", "message":message})]
+                };
+                assert_eq!(events, expected, "{harness} replay changed");
+            }
+        }
+    }
+
+    /// F-TERM-223 / A4：独立进程固定 umask，避免并行测试的全局权限竞态。
+    #[cfg(unix)]
+    #[test]
+    fn codex_raw_log_permissions_leave_other_harnesses_unchanged() {
+        const CHILD: &str = "OMT_C2_RAW_MODE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::tests::codex_raw_log_permissions_leave_other_harnesses_unchanged",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "permission subprocess failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY：仅这个精确用例的隔离子进程运行，其他测试不会共享此 umask。
+        let previous = unsafe { libc::umask(0o022) };
+        for harness in ["codex", "pi", "omp", "opencode", "claude"] {
+            let (_dir, mut session) = codex_test_session("exec-c2-mode", None);
+            session.harness = harness.into();
+            let session = Arc::new(session);
+            spawn_reader(
+                std::io::Cursor::new("diagnostic\n"),
+                "stderr",
+                harness.into(),
+                session.clone(),
+                Arc::new(|_| {}),
+            )
+            .join()
+            .unwrap();
+            let mode = std::fs::metadata(&session.raw_log)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                if harness == "codex" { 0o600 } else { 0o644 },
+                "{harness} raw mode changed"
+            );
+        }
+        unsafe {
+            libc::umask(previous);
+        }
     }
 
     /// U14A C2：usage 线程累计差值走真实 finish_terminal 两次——首个
