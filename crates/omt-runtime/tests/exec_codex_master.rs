@@ -101,7 +101,7 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         ctx.runtime_dir = ctx.dir.path().join("runtime ' with\\ spaces");
-        let worker_harness = if mode == "u18_worker" {
+        let worker_harness = if matches!(mode, "u18_worker" | "u18_scope") {
             Some("pi")
         } else {
             mode.strip_prefix("u19_")
@@ -209,7 +209,11 @@ impl Fixture {
                     "#!/bin/sh\nexec {} {} worker {} \"$@\"\n",
                     quote(&python),
                     quote(script.to_str().unwrap()),
-                    quote(harness)
+                    quote(if mode == "u18_scope" {
+                        "pi_wait"
+                    } else {
+                        harness
+                    })
                 )
             };
             std::fs::write(&worker, body).unwrap();
@@ -1313,6 +1317,229 @@ fn codex_two_masters_in_one_workspace_keep_independent_references() {
     assert!(omt_exec::control::shim_alive(b.execs.last().unwrap()));
     std::fs::write(fixture.evidence.join("quit"), "").unwrap();
     fixture.terminal();
+}
+
+#[test]
+fn codex_foreign_master_mcp_stop_preserves_live_claimed_worker() {
+    fn request(root: &Path, label: &str, calls: Value) -> Value {
+        let pending = root.join("scope-request.tmp");
+        std::fs::write(&pending, json!({"label":label,"calls":calls}).to_string()).unwrap();
+        std::fs::rename(pending, root.join("scope-request.json")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(error) = std::fs::read_to_string(root.join("matrix-error.json")) {
+                panic!("scripted MCP failed: {error}");
+            }
+            if let Ok(text) = std::fs::read_to_string(root.join(format!("scope-{label}.json"))) {
+                return serde_json::from_str(&text).unwrap();
+            }
+            assert!(Instant::now() < deadline, "missing MCP response: {label}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn result(batch: &Value, index: usize) -> Value {
+        let raw = &batch["results"][index];
+        assert_eq!(raw["isError"], false, "MCP call {index} failed: {raw}");
+        serde_json::from_str(raw["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    struct Stop<'a>(&'a Path, String);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = omt_exec::control::stop_exec(self.0, &self.1);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline
+                && omt_exec::control::find_exec(self.0, &self.1)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| omt_exec::control::shim_alive(&e.exec))
+            {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+
+    // Only the model/TUI and Pi are stand-ins. Both masters, their injected
+    // MCP processes, the worker claim, daemon and detached shims are real.
+    let fixture = Fixture::start("u18_scope", None);
+    fixture.evidence("ready.json");
+    let task = fixture.evidence("matrix-task.json");
+    let started = request(
+        &fixture.evidence,
+        "start",
+        json!([{"tool":"exec__start","arguments":task}]),
+    );
+    let worker = result(&started, 0);
+    // Reuse the fixture's panic-safe worker cleanup before any later assertion.
+    std::fs::write(
+        fixture.evidence.join("worker-result.json"),
+        worker.to_string(),
+    )
+    .unwrap();
+    let target = json!({"execId":worker["execId"]});
+    let run_target = json!({"homeId":task["homeId"],"runId":worker["runId"]});
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut attempt = 0;
+    loop {
+        let observed = request(
+            &fixture.evidence,
+            &format!("claim-{attempt}"),
+            json!([{"tool":"run__get","arguments":run_target}]),
+        );
+        if result(&observed, 0)["items"][0]["state"] == "running" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Pi did not claim the run item");
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let second_root = fixture.ctx.dir.path().join("scope-second");
+    std::fs::create_dir_all(&second_root).unwrap();
+    let mut config = omt_harness::harness::load_configs(&fixture.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    config
+        .env
+        .insert("OMT_U17_EVIDENCE".into(), second_root.display().to_string());
+    omt_harness::harness::upsert_config(&fixture.ctx.runtime_dir, "codex", config).unwrap();
+    let second = omt_exec::launch::start(
+        &|_, _| Ok(json!({})),
+        &omt_exec::launch::LaunchRequest {
+            runtime_dir: &fixture.ctx.runtime_dir,
+            omt_bin: Path::new(env!("CARGO_BIN_EXE_omt")),
+            home_id: "h_test",
+            home_path: &fixture.ctx.home,
+            target: omt_exec::executor::LaunchTarget::Workspace,
+            origin: omt_exec::policy::LaunchOrigin::Desktop,
+            harness: "codex",
+            unattended: false,
+            model: None,
+            resume_session: None,
+            target_agent_id: None,
+            parent: None,
+            max_duration: Some(Duration::from_secs(120)),
+            mode: omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 },
+            role: ExecRole::Master,
+            master_dispatch: false,
+        },
+    )
+    .unwrap();
+    let _second_stop = Stop(&fixture.ctx.runtime_dir, second.exec_id.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !second_root.join("ready.json").exists() {
+        assert!(Instant::now() < deadline, "second master did not start");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let other = omt_exec::agents::get_agent(&fixture.ctx.runtime_dir, "h_test", &second.agent_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(other.id, fixture.agent().id);
+    assert_ne!(
+        other.execs.last().unwrap().harness_session_ref,
+        fixture.agent().execs.last().unwrap().harness_session_ref
+    );
+
+    let checked = request(
+        &second_root,
+        "deny",
+        json!([
+            {"tool":"exec__status","arguments":target},
+            {"tool":"run__get","arguments":run_target},
+            {"tool":"exec__stop","arguments":target},
+            {"tool":"exec__status","arguments":target},
+            {"tool":"run__get","arguments":run_target}
+        ]),
+    );
+    assert_eq!(
+        checked["master"],
+        format!("h_test/{}/{}", second.agent_id, second.exec_id)
+    );
+    let denied = &checked["results"][2];
+    assert_eq!(denied["isError"], true);
+    let message = denied["content"][0]["text"].as_str().unwrap();
+    // This precise refusal is reached only after per-call master identity and
+    // nearest-shim ancestry validation, rather than a nestedDispatch failure.
+    assert!(message.starts_with("POLICY_DENIED:"), "{message}");
+    assert!(message.contains("只能停止自己派出的子 agent"), "{message}");
+    let expected_parent = json!({"homeId":"h_test","agentId":fixture.outcome.agent_id});
+    for index in [0, 3] {
+        let status = result(&checked, index);
+        assert_eq!(status["agent"]["status"], "running");
+        assert_eq!(status["active"], true);
+        assert_eq!(status["agent"]["parent"], expected_parent);
+        assert_eq!(status["exec"]["killReason"], Value::Null);
+    }
+    let before = result(&checked, 1);
+    let after = result(&checked, 4);
+    assert_eq!(before["run"]["status"], "running");
+    assert_eq!(after["run"]["status"], "running");
+    assert_eq!(before["items"][0]["state"], "running");
+    assert_eq!(after["items"][0]["state"], "running");
+    assert!(
+        before["items"] == after["items"],
+        "denied stop changed the claim"
+    );
+    assert!(omt_exec::control::shim_alive(
+        fixture.agent().execs.last().unwrap()
+    ));
+    assert!(omt_exec::control::shim_alive(other.execs.last().unwrap()));
+
+    let stopped = request(
+        &fixture.evidence,
+        "owned-stop",
+        json!([{"tool":"exec__stop","arguments":target}]),
+    );
+    assert_eq!(
+        result(&stopped, 0),
+        json!({"execId":worker["execId"],"stopped":true})
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut attempt = 0;
+    loop {
+        let settled = request(
+            &fixture.evidence,
+            &format!("settled-{attempt}"),
+            json!([
+                {"tool":"exec__status","arguments":target},
+                {"tool":"run__get","arguments":run_target}
+            ]),
+        );
+        let status = result(&settled, 0);
+        let run = result(&settled, 1);
+        if status["active"] == false && run["items"][0]["state"] == "pending" {
+            assert_eq!(status["agent"]["status"], "killed");
+            assert_eq!(status["exec"]["killReason"], "user");
+            assert_eq!(status["agent"]["parent"], expected_parent);
+            assert_eq!(run["run"]["status"], "running");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owned stop did not release the item"
+        );
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(omt_exec::control::shim_alive(
+        fixture.agent().execs.last().unwrap()
+    ));
+    assert!(omt_exec::control::shim_alive(other.execs.last().unwrap()));
+    eprintln!(
+        "U19_STOP_SCOPE {}",
+        json!({
+            "transport":"real MCP/daemon/shim", "harnesses":"local fixtures",
+            "differentMasters":true,"differentReferences":true,
+            "foreignStop":{"isError":true,"message":message},
+            "workerBefore":"running","workerAfterDeniedStop":"running",
+            "claimUnchanged":true,"parentUnchanged":true,"mastersSurvived":true,
+            "ownedStop":{"stopped":true,"status":"killed","active":false,
+                "killReason":"user","runStatus":"running","itemState":"pending"}
+        })
+    );
+    std::fs::write(second_root.join("quit"), "").unwrap();
+    std::fs::write(fixture.evidence.join("quit"), "").unwrap();
+    fixture.terminal();
+    fixture.assert_children_gone();
 }
 
 #[test]

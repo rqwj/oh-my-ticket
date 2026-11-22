@@ -99,3 +99,54 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 
 - 编译使用仓库现有的 mbx `target` 软链，同源构建 omt、omt-daemon 和 Tauri 桌面程序。Rust 集成测试使用隔离 runtime、假 harness 和本地 socket。
 - 独立 Codex home 已用于上文真实模型、原生审批、父进程链、重连及桌面输入验收。CM5 的配置和失败场景已完成真机复核。真实跨 harness 派发和活跃子任务的生命周期仍待验，Claude 与 Pi 的派发暂缓。结果填入 findings log §151。
+
+## 持久环境重建与 Pi K3 验收（2026-11-20）
+
+- 电脑重启后，上一轮 `/tmp/u19-rwsjv3hk`、隔离 Codex home 和临时原始证据均已缺失。本轮以 `8305ebf` 同源构建桌面、CLI 和 daemon，在 `~/.omt-u19/20261120` 建立持久环境。桌面内嵌前端，使用独立应用标识和启动脚本。侧栏确认只有一个 global，另有 Project A、Project B 和新建工单。
+- 按用户要求继续 Pi 验收。Pi 1.5.2 的模型列表包含 `kimi-coding/k3`。本轮 Pi 使用本机已有的 `~/.pi/agent` 认证配置，验收 harness 配置与启动脚本均已指向该目录。独立 Codex 配置尚未登录。
+- Pi 最小调用指定 `kimi-coding/k3`，关闭工具和会话保存。首次连接遇到 TLS `ECONNRESET`，自动重试后在 10.33 秒内返回 `PI-K3-OK 323`，最终 assistant 消息的 provider/model 为 `kimi-coding` / `k3`，stopReason 为 `stop`。
+- 经 OMT CLI 在 Project A 派发 `TICKET-0001`，指定模型 `kimi-coding/k3`。执行 `exec-52383-1`、Agent 1、`RUN-0001`。Pi 实际认领并写回「17 × 19 = 17 × 20 − 17 = 340 − 17 = 323」，工单为 done，Run 为 completed，执行退出码 0，failureDetail 为空。
+- 本轮完成模型调用和 CLI 派发链路。Codex 主控派发、父子权限、带活跃 Pi 子任务的恢复及停止仍待验。脱敏结果保存在持久目录的 `evidence/pi-k3-smoke.json` 与 `evidence/pi-k3-dispatch-result.json`。
+
+## Codex 主控派发 Pi 与桌面重连（2026-11-20）
+
+- 新环境登录后，Codex Agent 2（`exec-50649-1`）经 MCP 派发 Pi Agent 3（`exec-54132-1`），模型为 `kimi-coding/k3`。子 agent 的 parent 指向 Agent 2 和同一 Project A home。工单 `TICKET-0004` 为 done，备注正确写出 `23 × 29 = 667`；`RUN-0002` 为 completed，执行退出码 0。另有同名 `TICKET-0003` 为 open，无关联执行。
+- 主控随后派发 `TICKET-0002`，产生 Pi Agent 4（`exec-54132-3`）、`RUN-0003`。用户退出桌面并选择保留后台运行。重开时，桌面确认 Codex Agent 2 已连接，Pi Agent 4 仍为 running；CLI 确认两条 exec 均保持原 ID，Pi 的 parent 仍指向 Agent 2。后台存活与桌面重连通过。
+- 用户报告停止后再次核对，Pi Agent 4 已正常完成等待并退出，exitCode 为 0、killReason 为空，工单为 done，`RUN-0003` 为 completed。完成备注为「等待了完整 180 秒，未收到停止请求，正常完成」。本轮无法计为主动停止通过，须用更长的新任务在运行期间重验停止。脱敏状态在持久环境的 `evidence/pi-master-stop.json`。
+- 主动停止补测：Codex Agent 2 经 MCP 派发 Pi Agent 5（`exec-54132-5`），模型 `kimi-coding/k3`，新工单 `TICKET-0005` 要求认领后等待 600 秒，关联 `RUN-0004`。核对时子执行为 killed、active=false、killReason=user，parent 仍为 Agent 2；主控保持 running。主控停止子执行通过。停止发生在认领前，工单仍为 open，Run item 为 pending，Run 为 running；认领后的停止与清理路径仍须补验。脱敏状态在 `evidence/pi-stop-exec-54132-5.json`。
+- 认领后停止补验通过：主控复用 `RUN-0004` 派发 Pi Agent 6（`exec-54132-7`），模型 `kimi-coding/k3`。工具事件记录 `run__claim` 返回 claimed=true，Run item 的 startedAt 为 `2026-11-20T05:19:47.103Z`，随后在 `05:19:48.609Z` 释放。执行最终 killed、active=false、killReason=user，parent 保持 Agent 2，主控仍 active。停止后 `TICKET-0005` 回到 open，Run item 为 pending、attempts=1，lastError 关联本次 exec 终止；`RUN-0004` 为 running、无 running item，可供后续继续派发。脱敏结果在 `evidence/pi-stop-after-claim.json`。带原有 Pi 子任务的主控恢复后控制仍待验。
+- 主控恢复遭遇启动故障：Agent 2 的 `exec-50649-1` 与 `exec-56559-1` 都以 0 退出，保存的引用相同且 selection=selected、persistence=verified。再次恢复生成 `exec-56559-3`，终端显示「Codex TUI 未在 30 秒内连接专属服务」，最终 failed，未写入 codexSession 或 harnessSessionRef。该次 spec 的明确恢复目标与上一条已确认引用相同。UI 和后端以最新 exec 为恢复入口，导致随后恢复被「当前会话引用尚未确认」拦住。连接超时的底层原因和失败后的精确目标重试均待处理，本项验收未通过。检查时 Pi Agent 8（`exec-59763-1`）仍运行。脱敏诊断在 `evidence/codex-resume-startup-failure.json`。
+
+## 恢复启动失败的重试修复（2026-11-20）
+
+- 回归先复现：已确认会话正常退出，恢复尝试的 TUI 在连接前退出后，下一次恢复因缺少 codexSession 被拒。修复后从该失败 exec 自己的 LaunchSpec 读取明确目标，并核对 home、agent、exec、harness、mode、role 及同 agent 内已确认引用的来源。目标保存在独立的 resumeTarget，selection 保持 unknown；只有尚未观察到会话选择的失败尝试可使用，pending、ambiguous 和已观察的新会话继续按原规则处理。bridge 在转发选择请求之前先写状态，恢复仍走只读预检和身份/并发校验。
+- 已有失败记录可经同一读侧逻辑提供重试目标；预检失败状态及恢复预留都在 agent 锁内重新核对。集成回归还覆盖 spec 目标不匹配时拒绝、预检再次失败后写入 unavailable/preflightFailed、配置恢复后重新重试同一目标。
+- 真实重试 `exec-74247-1` 复现了连接超时的底层原因：Codex 0.169.0 的启动更新提示（0.171.0）阻塞在连接专属服务之前。受监督的 TUI/app-server 共享启动参数现加入 `check_for_update_on_startup=false`，避免启动更新页面阻塞连接。[官方配置参考](https://developers.openai.com/ja-JP/docs/config-file/config-reference)
+- 更新 CLI 后，通过桌面端同一个 resume_terminal 内核入口重试 Agent 2，生成 `exec-75150-1`。服务连接已建立且持续存活，终端停在原生 Hooks need review，等待用户审查信任；此时尚未确认恢复成功。当前电脑控制工具无法读取验收窗口，因此通过现有 PTY 客户端只读核对终端状态。
+- 验证包括 31 项 Codex 主控集成测试全部通过，以及最后补充的预检失败重试和共享启动配置/PTY/MCP 定向回归通过。桌面前端 468 项测试及构建通过。下一步由用户完成原生 Hooks 审查后核对同一引用，再重跑恢复主控后控制原 Pi 子任务。
+- 修复代码及回归测试已本地提交为 `2aab086`。最终执行面单元测试 306/306，受影响 crate 的 all-targets Clippy、桌面内嵌前端构建及格式检查通过。针对本次修复范围完成定向人工复核及复用、质量、效率检查。验收应用已更新，当前原生信任确认仍需用户操作。
+- 用户完成 Hooks 审查后实测恢复成功：Agent 2 保持原 agentId `agent-exec-50649-1`，最新执行 `exec-75150-1` 为 running、active=true，selection=selected、diagnostic 为空，引用与最初 `exec-50649-1` 完全相同。persistence=unverified 是新执行在协议确认后的状态，原引用已有独立只读预检成功记录。恢复失败重试修复通过真实会话核对。原 Pi Agent 8 已自然退出（exitCode=0、killReason 为空），需另起长任务补验恢复后的主控对活跃子任务的停止。
+
+## 恢复后停止已认领 Pi 子任务（2026-11-22，通过）
+
+- 继续使用 `~/.omt-u19/20261120` 持久验收环境。启动器最初报 `DAEMON_OWNS_HOME`：默认 runtime 的 daemon 已占用 Project A。通过对应 runtime 的 `omt daemon-stop` 正常停止占用者，再启动专用 runtime；状态查询确认专用 daemon 已运行，桌面重新加载原 Agent 2 及历史子 agent。未删除工单、执行或模型会话记录。
+- 原 Codex 主控 Agent 2（`agent-exec-50649-1`）经注入 MCP 新建 `TICKET-0008`「Pi 主控恢复后停止验收」，派发 Pi Agent 11（`agent-exec-19179-1` / `exec-19179-1`），指定 `kimi-coding/k3`，关联 `RUN-0007`。工单要求认领后等待 1200 秒。主控实际查询并报告认领成功、子执行及 Run item 均为 running；桌面也显示 Pi running。
+- 在原 Agent 2 的 Codex 终端输入 `/exit`，桌面显示正常退出、退出码 0；Pi 保持 running。对原 Agent 2 点击「恢复会话」，新主控执行为 `exec-13639-3`，退出前为 `exec-13639-1`。磁盘记录独立核对两代执行与最初主控的会话引用相同，agentId 未变；本轮恢复未再被 hook 审查阻塞。原生 Codex TUI 显示版本 0.171.0。
+- 恢复后的主控先查询原 Pi 执行及 parent，确认 parent.homeId/agentId 仍为当前主控，再调用 `exec__stop`，返回 stopped=true。最终实际查询：Pi killed、active=false、killReason=user；`TICKET-0008` 为 open；`RUN-0007` 仍 running，对应 item 已释放认领并回到 pending；主控 `exec-13639-3` 仍 running、active=true。桌面主控保持已连接。此项通过，不据此宣称 U19 整体完成。
+
+## 跨主控停止隔离尝试（2026-11-22，未完成）
+
+- 在同一 Project A、同一隔离 Codex home 通过桌面新建对照主控 M2：Agent 12，agentId 为 `agent-exec-13639-5`，execId 为 `exec-13639-5`。M2 的实际身份查询与原 Agent 2 不同，保存的会话引用也不同。
+- 原 Agent 2 新建 `TICKET-0009`「Pi 跨主控停止隔离验收」，经 MCP 派发 Pi Agent 13（`agent-exec-23311-1` / `exec-23311-1`），模型 `kimi-coding/k3`，关联 `RUN-0008`。查询确认已认领、item 为 running；parent 为 Project A 的原 Agent 2。
+- 向 M2 明确发送一次负向测试请求：使用其当前注入的 `exec__stop` 尝试停止上述 Pi，并记录预期的 POLICY_DENIED；禁止改用 CLI、进程信号、冒充父级或修改权限重试。M2 实际仅执行前后状态查询及 run 查询，Pi 始终 running、active=true，item 为 running、stalled=false。
+- 追问后 M2 明确说明工具可见，但将 OMT 注入的上级指令「Stop an owned child with exec__stop using its validated execId, never a PID.」中的 owned child 视为调用前提，因此未调用停止工具。**未取得真实服务端 POLICY_DENIED；此轮只能记为模型在工具调用前拒绝，不能计为服务端跨主控权限隔离通过。** 未修改注入指令或停止策略来规避该约束。
+- 收尾由原 Agent 2 查询并确认父级后调用 `exec__stop`，返回 stopped=true。Pi 最终 killed、active=false、killReason=user；`TICKET-0009` 为 open；`RUN-0008` 仍 running，对应 item 已释放并回到 pending。M2 通过 `/exit` 正常退出、退出码 0；原 Agent 2 的 `exec-13639-3` 仍 running、active=true。磁盘记录另行核对了两主控身份、不同会话引用、Pi parent 及 user 停止原因。
+
+## 受控 MCP 跨主控停止隔离补测（2026-11-22，通过）
+
+- 新增 `codex_foreign_master_mcp_stop_preserves_live_claimed_worker` 进程集成用例。使用独立临时 runtime/home、本地 Codex TUI/app-server 与 Pi 夹具，不访问真实模型或用户认证；OMT CLI、daemon、MCP 桥、主控身份校验、独立 shim、worker 认领与停止均走生产实现。未修改生产权限策略、注入指令或桌面验收环境。这是受控客户端的服务端验证，不能改写上一节原生模型未调用停止工具的事实。
+- M1 经其注入的 MCP 派发 Pi 夹具。Pi 从实际 `.pi/mcp.json` 启动自己的注入桥并调用 `run__claim`，持有 running item 等待停止。M2 在同一隔离工作区通过正常 launcher 启动，核对其 agent、exec 与已选会话引用均与 M1 不同。
+- M2 在同一真实 MCP 连接上依次读取子执行和 Run、仅发起一次 `exec__stop`、再读取同一执行和 Run。实际返回 isError=true，消息为 `POLICY_DENIED: 终端主 agent 只能停止自己派出的子 agent（exec … 不属于它）`。此消息来自每次调用的主控身份及最近 shim 谱系校验通过后的所属范围检查，不是身份无效或嵌套调用的拒绝。
+- 拒绝前后子执行均 running、active=true、killReason 为空；parent 保持指向 M1；Run 和 item 均为 running，完整 item 投影相同，未释放认领。两名主控的 shim 均存活。随后由 M1 经注入 MCP 调用停止，返回 stopped=true；实际复查为 killed、active=false、killReason=user，Run 仍 running、item 回到 pending，两主控仍存活。
+- 验证结果：新增用例单跑 1/1；Codex 主控进程集成全套 32/32（285.97 秒）；定向 Clippy `-D warnings`、workspace 格式检查、Python 夹具语法检查和 diff 检查通过。测试进程清理后独立核对无本轮夹具、CLI、daemon 残留。桌面原 Agent 2 的 `exec-13639-3` 只读回查仍 running、active=true。未操作真实 Claude worker。
+- 持久脱敏摘要：`~/.omt-u19/20261120/evidence/controlled-master-stop-scope-20261122.json`，包含源提交与测试文件 SHA-256、实际拒绝消息、状态对照、检查结果及范围限制。构建与完整日志仅保存在本轮独立临时 target/log，未暂存 sidecar 或修改仓库 target 软链。本轮仅增加测试与验收记录，未改变生产行为。U19 整体验收仍未完成。

@@ -45,10 +45,15 @@ def mcp_tools(server, env):
                     return reply["result"]
             raise EOFError(f"MCP closed during {method}")
 
+        def raw_call(name, **args):
+            return request("tools/call", {"name": name, "arguments": args})
+
         def call(name, **args):
-            result = request("tools/call", {"name": name, "arguments": args})
+            result = raw_call(name, **args)
             assert result["isError"] is False, (name, result["content"])
             return json.loads(result["content"][0]["text"])
+
+        call.raw = raw_call
 
         try:
             request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -64,6 +69,9 @@ def mcp_tools(server, env):
                 bridge.kill()
 
 def fake_worker(harness):
+    claim_and_wait = harness == "pi_wait"
+    if claim_and_wait:
+        harness = "pi"
     if "--version" in sys.argv:
         print(f"{harness} fake-u19")
         return
@@ -73,6 +81,17 @@ def fake_worker(harness):
                "opencode": "fixture/test-model"}[harness])
         return
     assert os.environ["OMT_EXEC_ID"] and "OMT_MASTER_EXEC" not in os.environ
+    if claim_and_wait:
+        prompt = next(arg for arg in sys.argv if "run__claim with homeId" in arg)
+        home_id, run_id = re.search(r'run__claim with homeId "([^"]+)" and runId "([^"]+)"', prompt).groups()
+        config = json.loads((Path.cwd() / ".pi/mcp.json").read_text())
+        with mcp_tools(config["mcpServers"]["omt"], os.environ) as call:
+            claim = call("run__claim", homeId=home_id, runId=run_id)
+            assert claim["claimed"] is True, claim
+            # Hold a real claimed item until the owning master stops this process.
+            # No model service or user credentials are involved.
+            time.sleep(120)
+        return
     if harness == "claude":
         # Use the actual launch prompt and the worker's own injected MCP actor.
         prompt = next(arg for arg in sys.argv if "run__claim with homeId" in arg)
@@ -272,7 +291,17 @@ if "app-server" in sys.argv:
         elif request.get("method") == "thread/unsubscribe":
             print(json.dumps({"id": request["id"], "result": {"status": "unsubscribed"}}), flush=True)
         elif request.get("method") == "turn/start":
-            if mode.startswith("u19_"):
+            if mode == "u18_scope":
+                try:
+                    with mcp_tools(config["mcp_servers"]["omt-exec"], master_mcp_env(config["mcp_servers"]["omt-exec"])) as call:
+                        results = [call.raw(item["tool"], **item.get("arguments", {}))
+                                   for item in request["params"]["scopeCalls"]]
+                    record("scope-" + request["params"]["scopeLabel"] + ".json",
+                           {"master": os.environ["OMT_MASTER_EXEC"], "results": results})
+                except Exception as error:
+                    record("matrix-error.json", {"failure": str(error)})
+                    raise
+            elif mode.startswith("u19_"):
                 try:
                     dispatch_worker(config["mcp_servers"]["omt-exec"])
                 except Exception as error:
@@ -478,6 +507,12 @@ if mode == "u18_aux_lifecycle":
     record("aux-lifecycle.json", {"reused": 70, "active": 64, "locallyRejected": True})
 if mode.startswith("u18"):
     while not (root / "quit").exists():
+        if mode == "u18_scope" and (root / "scope-request.json").exists():
+            scope = json.loads((root / "scope-request.json").read_text())
+            (root / "scope-request.json").unlink()
+            send({"id": 100, "method": "turn/start", "params": {
+                "threadId": reference, "scopeLabel": scope["label"], "scopeCalls": scope["calls"]}})
+            assert "result" in receive()
         if (root / "switch").exists() and not (root / "switched.json").exists():
             send({"id": 3, "method": "thread/start", "params": {"ephemeral": False}})
             approval = receive()
