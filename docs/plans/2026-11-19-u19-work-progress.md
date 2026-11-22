@@ -183,3 +183,15 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 - 原主控核对父级仍为自己后调用 `exec__stop`，返回 stopped=true。主控报告与独立 CLI 复查一致：Pi killed、active=false、killReason=user；`TICKET-0012` open；`RUN-0011` running，item pending、attempts=1、认领者已清空；主控 `exec-68174-1` running、active=true，桌面已连接。最终恢复与原 Pi 子任务控制通过；Claude worker 未操作。
 - **待修：崩溃后的启动重试与子进程回收。** 成功前另有 PID 89167、89303 的 STARTUP，日志出现 DAEMON_OWNS_HOME（指向 89167）和 BOOTSTRAP_TIMEOUT。只读 ps 确认旧 PID 77772 及这两个失败启动进程均为 Z，父进程均为桌面 PID 68174；当前服务进程 89695 也由该桌面持有。此为已观察到的回收问题，尚未完成完整因果诊断，不能据最终恢复宣称启动过程无异常。建议下一步排查桌面的 daemon 子进程 wait/reap、僵尸 PID 判活与 bootstrap 竞争，再复验恢复耗时和无僵尸残留。
 - 本轮没有在途写请求，因此不覆盖响应丢失时的写入幂等性。本轮只新增验收记录，未修改生产代码；脱敏快照、故障注入校验、日志、认领哈希对照与限制保存在 `~/.omt-u19/20261120/evidence/pi-daemon-crash-20261122.json`。
+
+## 桌面 daemon 子进程回收修复与崩溃复验（2026-11-22，通过）
+
+- 根因：桌面的 `spawn_sidecar` 丢弃 std::process::Child，daemon 退出后没有 wait/reap；僵尸 PID 的 kill(0) 仍成功，bootstrap 把旧持有者判作存活并进入描述符等待。第一名重启者已先占用 global home，等待超时期间其他启动又被 DAEMON_OWNS_HOME 拒绝。上轮的 Z 状态、父进程与日志对应这一链路；原有进程集成夹具会主动回收被杀 daemon，所以未覆盖桌面父进程这条路径。
+- 修复仅在桌面 daemon 启动包装内保留 Child 并启动专用 wait 线程，沿用执行面已有的回收方式；spawn 内芯抽为私有测试缝。保持 setsid 脱离会话和存活 descriptor 的就绪判据，不修改共享 PID 判活、bootstrap、领域逻辑或停止权限。
+- 正常退出、启动失败和 SIGKILL 三个回收用例先失败，修复后通过。复核发现临时 shell 可在 dyld 启动阶段消耗原来的两秒预算，夹具现先发 ready 标志，再开始不变的两秒回收断言；未用更长的回收等待掩盖僵尸。另修正上一轮缺失目录测试的非阻塞读断言：EOF 或 WouldBlock 均表示没有收到 RPC 数据，任何字节或其他错误仍失败。最终桌面 Rust 58/58、daemon 生命周期 4/4、选举 1/1，共 63 项通过；桌面 all-targets Clippy -D warnings、root typecheck、格式和 diff 检查通过。
+- 针对本次单文件代码差异完成复用、质量、效率三份独立检查，以及 correctness、standards、testing、reliability、adversarial 本地审查；无可操作缺陷。外部审查均未产出结果：Claude 执行环境认证失败，Grok 初始化失败，Grok 提权重试被自动审批以缺少明确代码内容及接收方授权为由拒绝；未再重试，使用本地 adversarial 替代，不宣称跨模型审查通过。审查记录在 `/tmp/compound-engineering-501/ce-code-review/20261122-154023-f5d89b87/`。
+- 更新仅替换专用 U19 桌面二进制。退出旧桌面时选择继续后台运行，原 Codex 主控 `exec-68174-1` 保持，没有 /exit 或恢复。旧桌面退出后的遗留僵尸交由系统收养回收。准备阶段正常停止旧 daemon，让修复版桌面 PID 14817 自动启动 daemon PID 15511；ps 核对后者 PPID=14817，确保本次故障确实覆盖新回收路径。
+- 原 Agent 2 经已有 MCP 新建 `TICKET-0013`「Pi daemon 回收修复崩溃复验」，派发 Pi Agent 17（`agent-exec-70517-5` / `exec-70517-5`，`kimi-coding/k3`），关联 `RUN-0012`。已认领，startedAt=`2026-11-22T07:50:43.801Z`、attempts=0、stalled=false。
+- 经 descriptor、内核可执行路径、runtime 参数及启动时间校验后，于 `2026-11-22T07:52:37.252335Z` 只对 daemon PID 15511 发送一次 SIGKILL。未手动重启或切换工作区，新 daemon PID 43219、generation=2 在 `07:52:43.266Z` 自动发布，约 6.0 秒；日志只有一次 STARTUP/READY，没有 BOOTSTRAP_TIMEOUT 或 DAEMON_OWNS_HOME。旧 PID 已不存在，桌面子进程只剩 43219（Ss），没有 Z。此为单次观测，不代表固定恢复时限。
+- 停止前快照逐项对照确认主控、原 Pi、父级、引用摘要、Run 认领投影完全相同；认领者哈希、startedAt、attempts 与 stalled 保持，27 个 execId 的集合不变。原主控已有 MCP 同样成功核对，确认父级为 `agent-exec-50649-1` 后调用 exec__stop，返回 stopped=true。最终 MCP 与独立 CLI 一致：Pi killed、active=false、killReason=user；工单 open；`RUN-0012` running，item pending、attempts=1、认领者清空；原主控 running、active=true，桌面已连接。
+- 持久脱敏结果在 `~/.omt-u19/20261120/evidence/pi-daemon-reaping-fix-20261122.json`，包含身份校验、前后快照、认领哈希、启动日志、子进程状态、部署哈希和审查限制。Claude worker 未操作。下一步建议补测桌面进程异常退出后重新打开，核对原主控/Pi 存活、PTY 接回与原 Pi 停止控制；在途写响应丢失仍是另一独立场景。

@@ -74,8 +74,18 @@ pub fn live_descriptor(dir: &Path) -> Option<Descriptor> {
 /// app; an idle watchdog exits it when truly unused.
 #[cfg(unix)]
 pub fn spawn_sidecar(dir: &Path) -> Result<Descriptor, String> {
-    use std::os::unix::process::CommandExt;
     let binary = sidecar_path("omt-daemon")?;
+    spawn_sidecar_process(&binary, dir)?;
+    // F-TERM-153：只等**存活**的 descriptor——`wait_for_descriptor` 只看文件
+    // 存在，重启残留的旧 descriptor（pid 已死）会被立刻接受，随后 enroll 连
+    // 旧 socket 必然 `Connection refused`（§39 已在 shim 侧修过同一问题）。
+    omt_client::wait_for_live_descriptor(dir, Duration::from_secs(10))
+        .ok_or_else(|| "sidecar produced no live descriptor within 10s".to_string())
+}
+
+#[cfg(unix)]
+fn spawn_sidecar_process(binary: &Path, dir: &Path) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
     let mut command = Command::new(binary);
     command
         .arg("--runtime-dir")
@@ -94,14 +104,17 @@ pub fn spawn_sidecar(dir: &Path) -> Result<Descriptor, String> {
             Ok(())
         });
     }
-    command
+    let mut child = command
         .spawn()
         .map_err(|err| format!("spawn sidecar: {err}"))?;
-    // F-TERM-153：只等**存活**的 descriptor——`wait_for_descriptor` 只看文件
-    // 存在，重启残留的旧 descriptor（pid 已死）会被立刻接受，随后 enroll 连
-    // 旧 socket 必然 `Connection refused`（§39 已在 shim 侧修过同一问题）。
-    omt_client::wait_for_live_descriptor(dir, Duration::from_secs(10))
-        .ok_or_else(|| "sidecar produced no live descriptor within 10s".to_string())
+    let pid = child.id();
+    // Retain the Child until it exits. A detached session still needs its
+    // parent to reap it; otherwise bootstrap mistakes the zombie for a live
+    // predecessor. App exit drops the waiter, leaving the daemon running.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 /// §49 desktop-dispatch-rpc-bound：desktop 会话 socket 的读写超时。桌面端
@@ -317,6 +330,89 @@ pub fn status(dir: &Path) -> DaemonStatus {
 mod tests {
     use super::*;
 
+    struct SidecarChild(u32);
+
+    impl Drop for SidecarChild {
+        fn drop(&mut self) {
+            // Red-test/panic cleanup only. Successful assertions disarm this
+            // guard, so the test cannot accidentally reap on behalf of code.
+            if self.0 == 0 {
+                return;
+            }
+            unsafe {
+                let mut status = 0;
+                if libc::waitpid(self.0 as i32, &mut status, libc::WNOHANG) == 0 {
+                    libc::kill(self.0 as i32, libc::SIGKILL);
+                    libc::waitpid(self.0 as i32, &mut status, 0);
+                }
+            }
+        }
+    }
+
+    fn check_sidecar_child_reaped(script: &str, kill: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-daemon");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\n: > \"$OMT_RUNTIME_DIR/ready\"\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pid = spawn_sidecar_process(&binary, dir.path()).unwrap();
+        let mut cleanup = SidecarChild(pid);
+        // macOS can delay loading a fresh script. Start the reap budget only
+        // once the fixture has actually entered its exit/long-running path.
+        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("ready").exists() {
+            assert!(
+                std::time::Instant::now() < startup_deadline,
+                "sidecar fixture did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if kill {
+            assert_eq!(
+                unsafe { libc::getsid(pid as i32) },
+                pid as i32,
+                "daemon stays detached"
+            );
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let disappeared = loop {
+            if unsafe { libc::kill(pid as i32, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            disappeared,
+            "desktop left daemon child {pid} unreaped after exit"
+        );
+        cleanup.0 = 0;
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_successful_exit() {
+        check_sidecar_child_reaped("exit 0", false);
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_startup_failure() {
+        check_sidecar_child_reaped("exit 17", false);
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_sigkill() {
+        check_sidecar_child_reaped("exec /bin/sleep 60", true);
+    }
+
     #[test]
     fn restoring_a_missing_workspace_never_initializes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,7 +436,11 @@ mod tests {
         assert!(!missing.exists());
         use std::io::Read;
         // No home/declare reached the server before refusal.
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        match peer.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("unexpected RPC data before missing-home refusal: {other:?}"),
+        }
     }
 
     #[test]
