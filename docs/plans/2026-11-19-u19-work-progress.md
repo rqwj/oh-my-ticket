@@ -173,3 +173,13 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 - 自动恢复后 CLI 和原主控已有 MCP 均成功查询原工单与 Run，无前轮 NOT_FOUND/FORBIDDEN。停止前主控、子执行、父级、引用摘要和 Run 投影均与重启前相同；item 仍 running、startedAt/attempts 保持，25 个 execId 的集合不变，无重复派发。
 - 原主控核对 parent 仍为 `agent-exec-50649-1` 后调用 `exec__stop`，返回 stopped=true。MCP 报告与独立 CLI 复查一致：Pi killed、active=false、killReason=user；`TICKET-0011` open；`RUN-0010` running，item pending、attempts=1；主控 `exec-68174-1` running、active=true。桌面仍已连接，Pi 行显示 killed。此项通过，Claude worker 继续暂缓。
 - 脱敏证据：`~/.omt-u19/20261120/evidence/pi-daemon-reconnect-fix-20261122.json`，含前后快照、自动 DECLARE 日志、执行集合/认领投影对照、原引用摘要、部署二进制 SHA-256 及检查结果。原失败证据保留，未被通过结果覆盖。
+
+## daemon 异常退出恢复验收（2026-11-22，最终恢复与控制通过，启动回收待修）
+
+- 使用 `7cbb534` 的专用验收桌面和 sidecar。原主控 Agent 2（`agent-exec-50649-1` / `exec-68174-1`）经已有 MCP 新建 `TICKET-0012`「Pi daemon 异常退出恢复验收」，派发真实 Pi Agent 16（`agent-exec-70517-3` / `exec-70517-3`，`kimi-coding/k3`），关联 `RUN-0011`，认领后等待 1200 秒。故障前 Pi/item 均 running；item.startedAt 为 `2026-11-22T07:21:02.550Z`、attempts=0、stalled=false，另记录认领者 SHA-256。
+- 从专用 runtime 的持久 descriptor 解析 daemon PID 77772，核对内核可执行路径、精确 runtime 参数、进程启动时间、socket 可达和 descriptor 未变化后，于 `2026-11-22T07:22:08.258578Z` 只向该 PID 发送一次 SIGKILL。未向进程组、主控、Pi 或其他 worker 发送信号。桌面保持打开，未手动启动 daemon、切换工作区、声明 home 或修改凭据。
+- 第一份故障后快照确认旧 daemon 已不可用，工单/Run 查询暂时返回 stale descriptor 的 NOT_FOUND；主控和 Pi 均仍 running、active=true。随后后台自动拉起新 daemon PID 89695，generation=2，startedAt 为 `2026-11-22T07:22:43.997Z`，距故障约 35.7 秒。新 daemon 参数只有专用 `--runtime-dir`，READY 后自动恢复 Project A，未通过显式 Project A `--home` 辅助。
+- 最终恢复后的 CLI 与原主控已有 MCP 均可查询原工单和 Run。停止前两条执行、Pi parent、主控引用摘要、Run item 投影与故障前一致，认领者哈希、startedAt、attempts=0、stalled=false 均保持。26 个 execId 的集合不变，无重复派发或替代执行。
+- 原主控核对父级仍为自己后调用 `exec__stop`，返回 stopped=true。主控报告与独立 CLI 复查一致：Pi killed、active=false、killReason=user；`TICKET-0012` open；`RUN-0011` running，item pending、attempts=1、认领者已清空；主控 `exec-68174-1` running、active=true，桌面已连接。最终恢复与原 Pi 子任务控制通过；Claude worker 未操作。
+- **待修：崩溃后的启动重试与子进程回收。** 成功前另有 PID 89167、89303 的 STARTUP，日志出现 DAEMON_OWNS_HOME（指向 89167）和 BOOTSTRAP_TIMEOUT。只读 ps 确认旧 PID 77772 及这两个失败启动进程均为 Z，父进程均为桌面 PID 68174；当前服务进程 89695 也由该桌面持有。此为已观察到的回收问题，尚未完成完整因果诊断，不能据最终恢复宣称启动过程无异常。建议下一步排查桌面的 daemon 子进程 wait/reap、僵尸 PID 判活与 bootstrap 竞争，再复验恢复耗时和无僵尸残留。
+- 本轮没有在途写请求，因此不覆盖响应丢失时的写入幂等性。本轮只新增验收记录，未修改生产代码；脱敏快照、故障注入校验、日志、认领哈希对照与限制保存在 `~/.omt-u19/20261120/evidence/pi-daemon-crash-20261122.json`。
