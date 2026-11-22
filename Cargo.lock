@@ -2795,6 +2795,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "toml 0.8.19",
  "tungstenite",
  "vt100",
 ]
@@ -2808,6 +2809,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml 0.8.19",
 ]
 
 [[package]]

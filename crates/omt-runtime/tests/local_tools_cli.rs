@@ -17,9 +17,30 @@ fn run_cli(ctx: &TestCtx, args: &[&str]) -> std::process::Output {
         .expect("run omt")
 }
 
+/// 只允许指定的假 harness 参与探测，其他 provider 不读取或运行本机安装。
+fn pin_missing_harnesses_except(ctx: &TestCtx, detected: Option<&str>) {
+    for descriptor in omt_harness::harness::REGISTRY {
+        if detected == Some(descriptor.id) {
+            continue;
+        }
+        omt_harness::harness::upsert_config(
+            &ctx.runtime_dir,
+            descriptor.id,
+            omt_harness::harness::HarnessUserConfig {
+                binary: omt_harness::harness::BinarySource::Manual {
+                    path: ctx.dir.path().join("missing-harness").display().to_string(),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn harness_list_and_policy_work_without_a_daemon() {
     let ctx = TestCtx::spawn_named("local-cli-ro");
+    pin_missing_harnesses_except(&ctx, None);
     let out = run_cli(&ctx, &["harness", "list", "--json"]);
     assert!(
         out.status.success(),
@@ -47,6 +68,7 @@ fn pi_detection_finds_nvm_and_falls_back_to_user_bin() {
     use std::path::Path;
 
     let ctx = TestCtx::spawn_named("local-cli-pi-detect");
+    pin_missing_harnesses_except(&ctx, Some("pi"));
     let home = ctx.dir.path();
     let versions = home.join(".nvm/versions/node");
     let install_pi = |bin: &Path, version: &str| {

@@ -1095,6 +1095,74 @@ mod tests {
     }
 
     #[test]
+    fn c4_codex_worker_appends_injection_after_first_and_resume_prompt() {
+        for resume in [None, Some("thread-existing")] {
+            let (tmp, runtime, mut spec) = rig("exit 0", None);
+            let capture = tmp.path().join("argv");
+            let fake = write_script(tmp.path(), "fake-codex", &format!(
+                "printf '%s\\n' \"$@\" > {}\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'",
+                crate::mcp_injection::posix_single_quote(capture.to_str().unwrap())
+            ));
+            omt_harness::harness::upsert_config(
+                &runtime,
+                "codex",
+                omt_harness::harness::HarnessUserConfig {
+                    enabled: true,
+                    binary: omt_harness::harness::BinarySource::Manual {
+                        path: fake.display().to_string(),
+                    },
+                    extra_args: vec![],
+                    env: Default::default(),
+                },
+            )
+            .unwrap();
+            spec.harness = "codex".into();
+            spec.prompt = "C4-PROMPT".into();
+            spec.resume_session = resume.map(str::to_string);
+            let dir = crate::layout::agent_dir(&runtime, "h_test", &spec.agent_id).unwrap();
+            spec.write(&crate::layout::exec_file(
+                &dir,
+                "exec-s",
+                crate::layout::ExecFile::Spec,
+            ))
+            .unwrap();
+            assert_eq!(
+                execute(
+                    &runtime,
+                    "h_test",
+                    &spec.agent_id,
+                    "exec-s",
+                    recording_leaser(Default::default(), &runtime),
+                    idle_keepalive()
+                ),
+                0
+            );
+            let actual: Vec<String> = std::fs::read_to_string(&capture)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let injection = crate::mcp_injection::prepare(
+                &spec.omt_path,
+                &runtime,
+                tmp.path(),
+                "codex",
+                "exec-s",
+                false,
+            )
+            .unwrap();
+            let prompt = actual.iter().position(|arg| arg == "C4-PROMPT").unwrap();
+            assert_eq!(&actual[prompt + 1..], injection.spawn_args());
+            assert_eq!(actual[0], "exec");
+            if let Some(id) = resume {
+                assert_eq!(&actual[prompt - 2..prompt], ["resume", id]);
+            } else {
+                assert!(!actual.iter().any(|arg| arg == "resume"));
+            }
+        }
+    }
+
+    #[test]
     fn shim_runs_harness_to_completion_and_archives() {
         let (_t, runtime, spec) = rig("echo '{\"type\":\"agent_end\"}'\nexit 0", Some("RUN-1"));
         let calls = Arc::new(Mutex::new(Vec::new()));

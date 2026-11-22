@@ -1338,6 +1338,20 @@ mod tests {
     #[test]
     fn harness_list_redacts_env_values_and_extra_args() {
         let tmp = tempfile::tempdir().unwrap();
+        // Projection tests must not discover or execute installed harnesses.
+        for descriptor in omt_harness::harness::REGISTRY {
+            omt_harness::harness::upsert_config(
+                tmp.path(),
+                descriptor.id,
+                omt_harness::harness::HarnessUserConfig {
+                    binary: omt_harness::harness::BinarySource::Manual {
+                        path: tmp.path().join("missing-harness").display().to_string(),
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
         let mut env = std::collections::BTreeMap::new();
         env.insert("API_KEY".to_string(), "sk-secret-123".to_string());
         omt_harness::harness::upsert_config(
@@ -1345,6 +1359,9 @@ mod tests {
             "pi",
             omt_harness::harness::HarnessUserConfig {
                 enabled: true,
+                binary: omt_harness::harness::BinarySource::Manual {
+                    path: tmp.path().join("missing-pi").display().to_string(),
+                },
                 extra_args: vec![
                     "--api-key".into(),
                     "sk-secret-456".into(),
@@ -1354,7 +1371,6 @@ mod tests {
                     "Authorization: Bearer abc.def".into(),
                 ],
                 env,
-                ..Default::default()
             },
         )
         .unwrap();

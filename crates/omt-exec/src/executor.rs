@@ -3990,6 +3990,86 @@ mod tests {
     }
 
     #[test]
+    fn c4_codex_runtime_argv_redacts_all_persisted_projections() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        let home_path = dir.path().join("ws/.omt");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let args: Vec<String> = [
+            "-c",
+            "mcp_servers.remote.env={OPAQUE=\"canary-env\"}",
+            "--config",
+            "mcp_servers.omt-exec.http_headers={Authorization=\"Basic canary-header\"}",
+            "--config=mcp_servers.omt-exec.env={OPAQUE=\"canary-inline\"}",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let initial = omt_harness::sanitize::sanitize_codex_args(&args);
+        assert!(!initial.join(" ").contains("canary"));
+        let agent = agents::register_agent(
+            &runtime,
+            "h_test",
+            "codex",
+            NewExec {
+                exec_id: "exec-c4-projection".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: initial,
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
+            },
+        )
+        .unwrap();
+        let transcript_dir = crate::layout::agent_dir(&runtime, "h_test", &agent.id).unwrap();
+        let manager = ExecutionManager::with_limits(STARTUP_WINDOW, DEFAULT_MAX_DURATION);
+        let session = manager.spawn(&runtime, SpawnRequest {
+            exec_id: "exec-c4-projection".into(), agent_id: agent.id.clone(), home_id: "h_test".into(),
+            home_path, harness: "codex".into(), node_id: None, run_id: None,
+            program: write_script(dir.path(), "fake-config", "echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'"),
+            args, env_additions: BTreeMap::new(), mcp: McpInjection::None,
+            transcript_dir: transcript_dir.clone(),
+        }, Arc::new(|_| {})).unwrap();
+        wait_for(|| session.terminal().map(|_| ()), Duration::from_secs(15)).unwrap();
+        let jsonl = std::fs::read_to_string(crate::layout::exec_file(
+            &transcript_dir,
+            "exec-c4-projection",
+            crate::layout::ExecFile::Jsonl,
+        ))
+        .unwrap();
+        let events: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let header = events
+            .iter()
+            .find(|ev| ev["kind"] == "session_header")
+            .unwrap();
+        let start = events
+            .iter()
+            .find(|ev| ev["kind"] == "session_start")
+            .unwrap();
+        let record = agents::get_agent(&runtime, "h_test", &agent.id)
+            .unwrap()
+            .unwrap();
+        let expected = serde_json::json!([
+            "-c",
+            "mcp_servers.remote.env=***",
+            "--config",
+            "mcp_servers.omt-exec.http_headers=***",
+            "--config=mcp_servers.omt-exec.env=***"
+        ]);
+        assert_eq!(header["argv"], expected);
+        assert_eq!(start["args"], expected);
+        assert_eq!(serde_json::json!(record.execs[0].binary_args), expected);
+        assert!(!jsonl.contains("canary"));
+    }
+
+    #[test]
     fn argv_into_session_start_is_sanitized() {
         // F-U2-8(b)：session_start 事件的 args 必须是脱敏后的
         let dir = tempfile::tempdir().unwrap();

@@ -12,6 +12,7 @@ omt-harness = { path = "../omt-harness" }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = "0.8.19"
 sha2 = { workspace = true }
 portable-pty = { workspace = true }
 vt100 = { workspace = true }

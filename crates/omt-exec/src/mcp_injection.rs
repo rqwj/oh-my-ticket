@@ -750,7 +750,35 @@ pub fn prepare_with_role(
                 )],
             })
         }
-        "codex" => Err("Codex MCP 注入仅支持交互主控".into()),
+        "codex" => {
+            // Worker overrides are leaves: preserve Codex's user-config conflict
+            // behavior and scope automatic tool approval to this server only.
+            let command = toml::Value::String(omt_path.display().to_string());
+            let args = toml::Value::Array(
+                [
+                    "--runtime-dir".to_string(),
+                    runtime_dir.display().to_string(),
+                    "--actor".to_string(),
+                    format!("exec:{exec_id}"),
+                    "mcp".to_string(),
+                ]
+                .into_iter()
+                .map(toml::Value::String)
+                .collect(),
+            );
+            Ok(McpInjection::ConfigArgs {
+                spawn_args: vec![
+                    "-c".into(),
+                    format!("mcp_servers.omt-exec.command={command}"),
+                    "-c".into(),
+                    format!("mcp_servers.omt-exec.args={args}"),
+                    "-c".into(),
+                    "mcp_servers.omt-exec.required=true".into(),
+                    "-c".into(),
+                    "mcp_servers.omt-exec.default_tools_approval_mode=\"approve\"".into(),
+                ],
+            })
+        }
         "claude" => prepare_claude(omt_path, runtime_dir, exec_id, master),
         "opencode" => {
             let value = serde_json::json!({
@@ -949,7 +977,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_master_injection_is_required_explicit_and_master_only() {
+    fn codex_master_injection_is_required_explicit_and_role_isolated() {
         let tmp = tempfile::tempdir().unwrap();
         let omt = tmp.path().join("omt 'quoted\\ binary");
         std::fs::write(&omt, "fake").unwrap();
@@ -971,16 +999,58 @@ mod tests {
             assert!(spawn_args[1].contains(expected), "missing {expected}");
         }
         assert!(!spawn_args[1].contains("REMOTE_TOKEN"));
-        assert!(prepare_with_role(
-            &omt,
-            tmp.path(),
-            tmp.path(),
-            "codex",
-            "exec-c",
-            false,
-            false
-        )
-        .is_err());
+        assert!(!spawn_args[1].contains("default_tools_approval_mode"));
+    }
+
+    #[test]
+    fn c4_codex_worker_toml_roundtrip_and_fileless_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let special = " spaces\"\\控制\n\t\r\u{0}\u{8}\u{c}\u{1b}\u{7f}";
+        let omt = tmp.path().join("omt spaces\"\\控制\u{1b}\u{7f}");
+        std::fs::write(&omt, "fake").unwrap();
+        let runtime = tmp.path().join(format!("runtime{special}"));
+        let config = tmp.path().join("config.toml");
+        let original = b"[mcp_servers.omt-exec]\nurl = 'https://example.invalid'\n";
+        std::fs::write(&config, original).unwrap();
+        let injection =
+            prepare_with_role(&omt, &runtime, tmp.path(), "codex", "exec-c4", false, false)
+                .unwrap();
+        let args = injection.spawn_args();
+        assert_eq!(args.len(), 8);
+        let mut document = String::new();
+        for pair in args.as_chunks::<2>().0 {
+            assert_eq!(pair[0], "-c");
+            document.push_str(&pair[1]);
+            document.push('\n');
+        }
+        let parsed: toml::Value = toml::from_str(&document).unwrap();
+        let server = &parsed["mcp_servers"]["omt-exec"];
+        assert_eq!(server["command"].as_str(), omt.to_str());
+        assert_eq!(
+            server["args"].clone().try_into::<Vec<String>>().unwrap(),
+            [
+                "--runtime-dir",
+                runtime.to_str().unwrap(),
+                "--actor",
+                "exec:exec-c4",
+                "mcp"
+            ]
+        );
+        assert_eq!(server["required"].as_bool(), Some(true));
+        assert_eq!(
+            server["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
+        assert_eq!(
+            server.as_table().unwrap().len(),
+            4,
+            "no master env or global approval"
+        );
+        assert_eq!(injection.env_entry(), None);
+        release(&runtime, &injection).unwrap();
+        assert!(!runtime.exists());
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 
     /// U14A C1：ConfigArgs——无文件的参数注入（codex 的 `-c` 形态，C4
@@ -1224,8 +1294,8 @@ mod tests {
             "exec-c3",
             false,
         )
-        .unwrap_err();
-        assert_eq!(codex, "Codex MCP 注入仅支持交互主控");
+        .unwrap();
+        assert!(matches!(codex, McpInjection::ConfigArgs { .. }));
         assert!(!rig.runtime.join("harness/codex-injection").exists());
     }
 

@@ -4753,3 +4753,27 @@ A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
 生产代码冻结后的完整 Rust workspace 为 **794 passed / 0 failed / 5 ignored**（63 个测试结果），含 Codex 主控集成 33 项。随后仅增强上述测试；最终两库 **413/413**（omt-exec 317、omt-harness 96）通过。最后一次默认并行两库检查中，既有 `wedged_lease_rpc_completes_with_pending_marker` 墙钟为 11.2 秒，超过 10 秒断言；隔离复验为 1.34 秒，降低至两线程后的完整两库通过，未放宽或删除断言。保留这项并发计时敏感性记录，不将其误记为 C3 产品修复。根 typecheck/build:daemon/build/test（454/454）、桌面最终 build/test（471/471）、最终 workspace all-targets Clippy -D warnings、fmt 与 diff 检查通过。汇总 `/private/tmp/omt-c3-verification.json`，全量日志 `/private/tmp/omt-c3-workspace-final.log`，最终两库 `/private/tmp/omt-c3-libs-final-recheck.log`。
 
 本轮只使用假 harness／临时目录，没有运行真实 harness 或 GUI，也未写入默认环境或 U19 验收环境。C4 worker MCP 注入与 C5 真机仍待完成，未来 worker 确认测试只在夹具中放行能力，不代表生产可派发。后续 C5 由执行验收者在专用环境的一轮验收窗口内核对实际版本的模型查询、配置 home、可见条目和受控失败；关注“模型列表命令失败”及能力拒绝文案，不记录原始目录或凭据。若查询越过配置环境或 worker 提前开放，停止该轮验收并回退本单元提交，保留禁用状态；不在当前编码轮执行部署或真实探针。
+
+## §157 — 2026-11-22 U14A C4 worker MCP 注入与审查（通过）
+
+基线 `bc70262`，用户授权完成 C4、审查、验证并本地提交。修改保持在共享执行面及必要的回归夹具；不修改领域规则、协议、生成绑定或计划正文。Codex worker／接管能力闸门和默认白名单保持，C4 的底层注入可用不代表已开放派发。
+
+| C4 要求 | 实现与证据 |
+|---|---|
+| worker 身份与审批范围 | 新增无文件的四项 `-c` 叶覆盖：command、显式 `--runtime-dir` 和 `exec:<execId>` args、required=true、仅 `omt-exec` 的 default_tools_approval_mode=approve。既有 master 整表注入分支保持原样，仍为 master actor 和原 env_vars，不增加自动工具审批；worker 不带 master 环境或全局放宽项。 |
+| TOML 与生命周期 | 使用已在 lock 中的 toml 0.8.19 序列化与解析，不用 JSON 字符串代替全部 TOML 转义。回归往返验证空格、双引号、反斜杠、中文、控制字符和 DEL。ConfigArgs release 没有文件操作，临时用户 config.toml 内容不变。Cargo.lock 只增加两处既有包引用。 |
+| 首跑与续跑 argv | 新增假 Codex，经真实 shim 执行首跑／resume；直接捕获子进程 argv，核对 prompt 后追加完整注入参数、resume ID 和 exec 前缀。复用既有组合器和 release，没有修改 shim 的生产控制路径。 |
+| 参数脱敏 | `sanitize_args` 本身处理 `-c k=v`、`--config k=v`、`--config=k=v` 和附着式 `-ck=v`。一般值隐藏为 key=***，包括 env/http_headers 内联表。仅保留四种经过类型与形状校验的无凭据诊断字段，并重新序列化去掉注释。完整 server 表、其他字段和带凭据标记的值仍隐藏；初始 Codex 快照保持更严格的全值隐藏。无值 -c 不吞掉后续凭据 flag。 |
+| 实际记录与权限 | 真 ExecutionManager＋假脚本核对 session_header、session_start、持久化 binaryArgs 三处均无测试假密钥。既有真实 MCP 回归 injected_harness_bridge_exposes_no_local_tools 通过：exec actor 看不到 harness__/exec__，直接调用 exec__list 也被拒绝；未增加主控工具权限。 |
+
+计划中“整个 `mcp_servers.omt-exec.*` 前缀保留原值”的旧表述按 canonical AGENTS 的秘密保护要求收窄：该命名空间也能容纳 env／Authorization／内联表，不能整体当作无凭据。只保留已识别的 command、args、required、server approval 诊断形状，未放宽用户配置中的凭据保护。
+
+四个新增行为测试先观察失败再修改生产代码：sanitize 1 failed，worker／shim／executor 3 failed，见 `/private/tmp/omt-c4-red-{sanitize,exec}.log`。定向 green 包含 sanitize 15、MCP injection 29、C4 进程路径 3、local 20、真实 MCP 工具权限 1。九项实际变异全部因测试断言失败被捕获：worker actor、required、server approval、TOML 转义、运行时脱敏、任意配置值脱敏、无值 config、初始 config 后凭据 flag、诊断注释外带。所有源码已还原，清单 `/private/tmp/omt-c4-mutations.json`；不是以编译失败计作捕获。
+
+三份独立简化检查完成，仅采纳早判必然隐藏的字段／非法形状，避免无用解析和序列化。正式 `ce-code-review` receipt complete／Ready to merge，run `20261122-225903-41e5bb6f`，八个独立上下文覆盖 correctness、standards、testing、security、adversarial、maintainability、agent-native、reliability，无可操作发现。没有待复核 finding，因此未派 validator。审查工件 `/tmp/compound-engineering-501/ce-code-review/20261122-225903-41e5bb6f/`。没有重试既有外部认证／自动审批边界，不计跨模型审查。额外坏 TOML、转义和 benign／附着参数的三投影组合是可增补覆盖项，不作为已发生的缺陷或已验证外部兼容性。
+
+生产代码冻结后的完整 Rust workspace **798 passed / 0 failed / 5 ignored**（63 个测试结果），其中 Codex 主控 33、master dispatch 18、PTY 20；最终两库 **417/417**（omt-exec 320、omt-harness 97）。Clippy 曾指出两处测试写法，去掉冗余 Default 和改用 as_chunks 后，最终 C4 定向 3 项及全工作区 all-targets Clippy -D warnings 再次通过，没有放宽规则。根 typecheck/build/build:daemon 和桌面 build 通过，根测试 **454/454**、桌面 **471/471**。根目录首次默认并行回归中 config-parity 等待临时 descriptor 超时；未改断言或产品逻辑，maxWorkers=2 的完整复验通过。fmt、diff 检查通过，无新增忽略项。最终全量 `/private/tmp/omt-c4-workspace-final.log`、最终构建 `/private/tmp/omt-c4-build-daemon-final.log`、根复验 `/private/tmp/omt-c4-root-tests-recheck.log`；汇总 `/private/tmp/omt-c4-verification.json`。
+
+隔离限制：作者曾在检查前运行旧 local 投影测试，该夹具使用默认 Detected，可能触发已安装 harness 的 --version；没有进程身份记录，不能声称本轮全程未探测真实 CLI。发现后已改为临时缺失路径，并在完整回归前隔离另外两个 runtime CLI 夹具，仅保留测试专用假 pi 的探测。该旧夹具也存在于此前的全量回归，因此 §155／§156 的“没有运行真实 harness”不能作为零版本探测的证明。本轮未直接启动真实模型任务、GUI、默认或 U19 验收环境，也未做默认 Codex home 的 A5 元数据验收；不把修正后的夹具当作历史无探测证明。
+
+后续运行验证：C5 先补派发、失败、认领与续跑端到端测试，再由验收执行者在专用环境的一轮窗口内验证安装版本、同名用户配置、required 初始化失败、per-server approve、worker 无主控工具及首跑／续跑的实际工具调用。仅保留脱敏 argv 和错误分类，关注 `MCP tool call requires approval`、`required MCP servers failed to initialize` 及 actor 归属；若出现凭据明文、错误 master 身份或闸门提前开放，停止该轮并回退本单元提交，保持禁用。当前没有部署或 C5 真机通过声明。

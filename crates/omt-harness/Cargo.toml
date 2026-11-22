@@ -9,6 +9,7 @@ description = "Harness registry, probing, launch composition, stream adapters an
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = "0.8.19"
 
 [dev-dependencies]
 regex = "1"
