@@ -246,6 +246,12 @@ describe('CF2：timeoutNotice 绑定 home 与 refreshNodes 序号', () => {
     const { App } = await import('../src/App')
     render(<App />)
     await waitFor(() => expect(railIcons().length).toBe(1))
+    // 图标可见时 per-home effect 可能还未发出首次读；先等它发出，
+    // 避免该读变成「超时之后的新刷新」并按 CF2 契约自动清掉提示。
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('omt_call', {
+      method: 'node/tree',
+      params: { homeId: homeA.homeId },
+    }))
     expect(document.querySelector('.timeout-notice')).toBeNull()
     await act(async () => {
       dispatchTimeout('h_a')

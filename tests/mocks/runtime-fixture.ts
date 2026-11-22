@@ -92,6 +92,7 @@ export interface RuntimeFixtureOptions {
 interface SpawnedDaemon {
   readonly pid: number
   readonly runtimeDir: string
+  stop(signal: NodeJS.Signals): Promise<void>
 }
 
 function waitMs(ms: number): Promise<void> {
@@ -123,117 +124,133 @@ export async function spawnDaemon(runtimeDir: string, homes: Array<{ path: strin
     stdio: ['ignore', 'ignore', 'inherit'],
     detached: true,
   })
-  const pid = child.pid
-  child.unref()
-  // Wait for descriptor.json (the client polls too; this just bounds errors).
-  const descriptorPath = join(runtimeDir, 'descriptor.json')
-  for (let attempt = 0; attempt < 100 && !existsSync(descriptorPath); attempt += 1) {
-    await waitMs(20)
+  let hasClosed = false
+  let startupError: Error | undefined
+  const closed = new Promise<void>(resolve => {
+    child.once('close', () => { hasClosed = true; resolve() })
+  })
+  child.on('error', (error: NodeJS.ErrnoException) => {
+    startupError = new Error(`omt-daemon failed to start (${error.code ?? 'unknown error'})`)
+  })
+  child.once('exit', (code, signal) => {
+    startupError ??= new Error(`omt-daemon exited before publishing its descriptor (code ${code}, signal ${signal})`)
+  })
+  const stop = async (signal: NodeJS.Signals): Promise<void> => {
+    if (hasClosed) return
+    child.kill(signal)
+    const timer = signal === 'SIGKILL' ? undefined : setTimeout(() => { child.kill('SIGKILL') }, 1_000)
+    try {
+      await closed
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
-  if (!existsSync(descriptorPath)) throw new Error(`omt-daemon failed to write ${descriptorPath}`)
-  return { pid: pid as number, runtimeDir }
+  child.unref()
+  // Match the client's ten-second boot window. A restart may still have the
+  // predecessor's descriptor, so wait for this child to publish its own.
+  const descriptorPath = join(runtimeDir, 'descriptor.json')
+  const deadline = Date.now() + 10_000
+  try {
+    while (Date.now() < deadline) {
+      if (startupError !== undefined) throw startupError
+      if (child.pid !== undefined && OmtClient.readDescriptor(runtimeDir)?.pid === child.pid) {
+        return { pid: child.pid, runtimeDir, stop }
+      }
+      await waitMs(20)
+    }
+    throw new Error(`omt-daemon failed to write ${descriptorPath} within 10s`)
+  } catch (error) {
+    await stop('SIGKILL')
+    throw error
+  }
 }
 
 /** Create one isolated runtime + connected service. */
 export async function createRuntimeFixture(options: RuntimeFixtureOptions = {}): Promise<RuntimeFixture> {
   const root = mkdtempSync(join(tmpdir(), `omt-test-${options.label ?? 'rt'}-`))
-  const globalPath = join(root, 'global-home')
-  mkdirSync(globalPath, { recursive: true })
+  let startedDaemon: SpawnedDaemon | undefined
+  let connectedService: OmtService | undefined
+  try {
+    const globalPath = join(root, 'global-home')
+    mkdirSync(globalPath, { recursive: true })
 
-  const workspacePath = join(root, 'workspace')
-  if (options.workspace) {
-    mkdirSync(join(workspacePath, '.omt'), { recursive: true })
-  }
-
-  const homes = [{ path: globalPath, global: true }]
-  if (options.workspace) homes.push({ path: join(workspacePath, '.omt'), global: false })
-  const daemon = await spawnDaemon(join(root, 'runtime'), homes)
-
-  const service = new OmtService({
-    runtimeDir: daemon.runtimeDir,
-    name: `oh-my-ticket-test-${process.pid}`,
-    // The fixture owns the daemon lifecycle (spawn/restart/stop); the
-    // service must never win a respawn race with a home-less daemon.
-    noSpawn: true,
-  })
-  await service.ready()
-
-  const registry = service.homes()
-  const byPath = new Map(registry.map(home => [home.path ?? '', home.homeId]))
-  const globalHomeId = byPath.get(globalPath)
-  if (globalHomeId === undefined) throw new Error(`daemon did not report global home ${globalPath}: ${JSON.stringify(registry.map(h => h.path))}`)
-
-  let stopped = false
-  let currentPid = daemon.pid
-  const spawnOver = async (): Promise<void> => {
-    const next = await spawnDaemon(daemon.runtimeDir, homes)
-    currentPid = next.pid
-  }
-  const killDaemon = async (): Promise<void> => {
-    try {
-      process.kill(currentPid, 'SIGKILL')
-    } catch {
-      /* already gone */
+    const workspacePath = join(root, 'workspace')
+    if (options.workspace) {
+      mkdirSync(join(workspacePath, '.omt'), { recursive: true })
     }
-    // Wait for the old process to release the socket.
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      try {
-        process.kill(currentPid, 0)
-        await waitMs(20)
-      } catch {
-        break
-      }
+
+    const homes = [{ path: globalPath, global: true }]
+    if (options.workspace) homes.push({ path: join(workspacePath, '.omt'), global: false })
+    const daemon = await spawnDaemon(join(root, 'runtime'), homes)
+    startedDaemon = daemon
+
+    const service = new OmtService({
+      runtimeDir: daemon.runtimeDir,
+      name: `oh-my-ticket-test-${process.pid}`,
+      // The fixture owns the daemon lifecycle (spawn/restart/stop); the
+      // service must never win a respawn race with a home-less daemon.
+      noSpawn: true,
+    })
+    connectedService = service
+    await service.ready()
+
+    const registry = service.homes()
+    const byPath = new Map(registry.map(home => [home.path ?? '', home.homeId]))
+    const globalHomeId = byPath.get(globalPath)
+    if (globalHomeId === undefined) throw new Error(`daemon did not report global home ${globalPath}: ${JSON.stringify(registry.map(h => h.path))}`)
+
+    let stopped = false
+    let currentDaemon = daemon
+    const spawnOver = async (): Promise<void> => {
+      const next = await spawnDaemon(daemon.runtimeDir, homes)
+      currentDaemon = next
     }
-  }
-  return {
-    service,
-    runtimeDir: daemon.runtimeDir,
-    root,
-    globalHome: { homeId: globalHomeId, path: globalPath },
-    ...(options.workspace
-      ? {
-          workspaceHome: (() => {
-            const wsId = byPath.get(join(workspacePath, '.omt'))
-            if (wsId === undefined) throw new Error('daemon did not report workspace home')
-            return { homeId: wsId, path: join(workspacePath, '.omt') }
-          })(),
-        }
-      : {}),
-    async restart(): Promise<void> {
-      await killDaemon()
-      await spawnOver()
-    },
-    /**
-     * Kill the daemon WITHOUT respawning or deleting anything: the window
-     * where the home directories are unowned (home-lock scenarios plant a
-     * foreign lock here, then `restart`).
-     */
-    async halt(): Promise<void> {
-      await killDaemon()
-    },
-    async stop(): Promise<void> {
-      if (stopped) return
-      stopped = true
-      try {
-        await service.close()
-      } catch {
-        /* already down */
-      }
-      try {
-        process.kill(currentPid, 'SIGTERM')
-      } catch {
-        /* already gone */
-      }
-      for (let attempt = 0; attempt < 50; attempt += 1) {
+    const killDaemon = async (): Promise<void> => {
+      await currentDaemon.stop('SIGKILL')
+    }
+    return {
+      service,
+      runtimeDir: daemon.runtimeDir,
+      root,
+      globalHome: { homeId: globalHomeId, path: globalPath },
+      ...(options.workspace
+        ? {
+            workspaceHome: (() => {
+              const wsId = byPath.get(join(workspacePath, '.omt'))
+              if (wsId === undefined) throw new Error('daemon did not report workspace home')
+              return { homeId: wsId, path: join(workspacePath, '.omt') }
+            })(),
+          }
+        : {}),
+      async restart(): Promise<void> {
+        await killDaemon()
+        await spawnOver()
+      },
+      /**
+       * Kill the daemon WITHOUT respawning or deleting anything: the window
+       * where the home directories are unowned (home-lock scenarios plant a
+       * foreign lock here, then `restart`).
+       */
+      async halt(): Promise<void> {
+        await killDaemon()
+      },
+      async stop(): Promise<void> {
+        if (stopped) return
+        stopped = true
         try {
-          process.kill(currentPid, 0)
-          await waitMs(20)
+          await service.close()
         } catch {
-          break
+          /* already down */
         }
-      }
-      rmSync(root, { recursive: true, force: true })
-    },
+        await currentDaemon.stop('SIGTERM')
+        rmSync(root, { recursive: true, force: true })
+      },
+    }
+  } catch (error) {
+    await connectedService?.close().catch(() => {})
+    await startedDaemon?.stop('SIGKILL')
+    rmSync(root, { recursive: true, force: true })
+    throw error
   }
 }
 

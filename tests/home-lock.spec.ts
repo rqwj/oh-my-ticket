@@ -21,11 +21,11 @@
  * DAEMON_OWNS_HOME), not a per-call error.
  */
 import { spawn } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { existsSync, mkdirSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_STALE_MS,
   acquireHomeLock,
@@ -38,6 +38,11 @@ import {
 import { OmtService } from '../src/host/service.ts'
 import { OmtError } from '../src/host/types.ts'
 import { daemonBinary, ensureDaemonBuilt, spawnDaemon } from './mocks/runtime-fixture.ts'
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...actual, writeFile: vi.fn(actual.writeFile) }
+})
 
 let root: string
 let home: string
@@ -214,6 +219,61 @@ describe('stale detection with injected clock', () => {
 })
 
 describe('heartbeat', () => {
+  it('release drains every pending heartbeat without recreating the lock or overwriting an immediate successor', async () => {
+    const lock = await acquireHomeLock(home, { heartbeatMs: 0 })
+    const { writeFile: originalWriteFile } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    const resumes: Array<() => void> = []
+    let writesReady!: () => void
+    const gates = Array.from({ length: 2 }, () => new Promise<void>(resolve => { resumes.push(resolve) }))
+    const ready = new Promise<void>(resolve => { writesReady = resolve })
+    let pendingWrites = 0
+    vi.mocked(writeFile).mockImplementation(async (path, ...args) => {
+      await originalWriteFile(path, ...args)
+      if (String(path).startsWith(`${homeLockPath(home)}.`)) {
+        const index = pendingWrites++
+        if (pendingWrites === 2) writesReady()
+        await gates[index]
+      }
+    })
+    const heartbeats = [lock.heartbeat(), lock.heartbeat()]
+    try {
+      await Promise.race([
+        ready,
+        ...heartbeats.map(heartbeat => heartbeat.then(() => {
+          throw new Error('heartbeat settled before both writes reached their gates')
+        })),
+      ])
+      let released = false
+      const releasing = lock.release().then(() => { released = true })
+      const releasingAgain = lock.release()
+      const removedSynchronously = !existsSync(homeLockPath(home))
+      await Promise.resolve()
+      const resolvedBeforeWritesDrained = released
+      const successor = await acquireHomeLock(home, { heartbeatMs: 0 })
+      try {
+        resumes[0]()
+        await Promise.race(heartbeats)
+        await Promise.resolve()
+        const resolvedWithOneWritePending = released
+        resumes[1]()
+        await Promise.all([...heartbeats, releasing, releasingAgain])
+        expect(removedSynchronously).toBe(true)
+        expect(resolvedBeforeWritesDrained).toBe(false)
+        expect(resolvedWithOneWritePending).toBe(false)
+        expect((await readHomeLock(home))?.token).toBe(successor.token)
+        expect(await readdir(home)).toEqual(['home.lock'])
+      } finally {
+        await successor.release()
+      }
+      expect(await readHomeLock(home)).toBeUndefined()
+    } finally {
+      for (const resume of resumes) resume()
+      await Promise.allSettled(heartbeats)
+      vi.mocked(writeFile).mockImplementation(originalWriteFile)
+      await lock.release()
+    }
+  })
+
   it('refreshes heartbeatAt while held (real short interval)', async () => {
     const lock = await acquireHomeLock(home, { heartbeatMs: 15 })
     try {
@@ -319,11 +379,7 @@ describe('integration: home ownership through the daemon surface', () => {
       expect(stderr).toContain('DAEMON_OWNS_HOME')
       expect((await readHomeLock(home))?.ownerKind).toBe('daemon')
     } finally {
-      try {
-        process.kill(first.pid, 'SIGTERM')
-      } catch {
-        /* already gone */
-      }
+      await first.stop('SIGTERM')
     }
   }, 30_000)
 
@@ -344,11 +400,7 @@ describe('integration: home ownership through the daemon surface', () => {
       expect(service.homes().length).toBeGreaterThan(0)
     } finally {
       await service.close()
-      try {
-        process.kill(daemon.pid, 'SIGTERM')
-      } catch {
-        /* already gone */
-      }
+      await daemon.stop('SIGTERM')
     }
   }, 30_000)
 
@@ -369,11 +421,7 @@ describe('integration: home ownership through the daemon surface', () => {
       expect(service.homes().length).toBeGreaterThan(0)
     } finally {
       await service.close()
-      try {
-        process.kill(daemon.pid, 'SIGTERM')
-      } catch {
-        /* already gone */
-      }
+      await daemon.stop('SIGTERM')
     }
   }, 30_000)
 })
