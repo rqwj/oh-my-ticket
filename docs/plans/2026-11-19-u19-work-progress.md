@@ -195,3 +195,12 @@ MCP 故障的具体原因可以在终端回放中看到，Agent 列表显示通�
 - 经 descriptor、内核可执行路径、runtime 参数及启动时间校验后，于 `2026-11-22T07:52:37.252335Z` 只对 daemon PID 15511 发送一次 SIGKILL。未手动重启或切换工作区，新 daemon PID 43219、generation=2 在 `07:52:43.266Z` 自动发布，约 6.0 秒；日志只有一次 STARTUP/READY，没有 BOOTSTRAP_TIMEOUT 或 DAEMON_OWNS_HOME。旧 PID 已不存在，桌面子进程只剩 43219（Ss），没有 Z。此为单次观测，不代表固定恢复时限。
 - 停止前快照逐项对照确认主控、原 Pi、父级、引用摘要、Run 认领投影完全相同；认领者哈希、startedAt、attempts 与 stalled 保持，27 个 execId 的集合不变。原主控已有 MCP 同样成功核对，确认父级为 `agent-exec-50649-1` 后调用 exec__stop，返回 stopped=true。最终 MCP 与独立 CLI 一致：Pi killed、active=false、killReason=user；工单 open；`RUN-0012` running，item pending、attempts=1、认领者清空；原主控 running、active=true，桌面已连接。
 - 持久脱敏结果在 `~/.omt-u19/20261120/evidence/pi-daemon-reaping-fix-20261122.json`，包含身份校验、前后快照、认领哈希、启动日志、子进程状态、部署哈希和审查限制。Claude worker 未操作。下一步建议补测桌面进程异常退出后重新打开，核对原主控/Pi 存活、PTY 接回与原 Pi 停止控制；在途写响应丢失仍是另一独立场景。
+
+## 桌面异常退出后原终端接回与子任务停止（2026-11-22，通过）
+
+- 使用 `781aa17` 的专用 U19 桌面。原主控 Agent 2（`agent-exec-50649-1` / `exec-68174-1`）经已有 MCP 新建 `TICKET-0014`「Pi 桌面异常退出后接回验收」，派发 Pi Agent 18（`agent-exec-70517-7` / `exec-70517-7`，`kimi-coding/k3`），关联 `RUN-0013`。已认领，item 为 running，startedAt=`2026-11-22T08:03:36.797Z`、attempts=0、stalled=false。
+- 从持久 daemon descriptor 解析 PID 43219，核对内核可执行路径、精确 runtime 参数、socket 可达及父进程关系；另核对其父进程为唯一的专用桌面、内核路径与启动时间未变。于 `2026-11-22T08:04:41.165461Z` 仅向桌面 PID 14817 发送一次 SIGKILL，未向进程组、daemon、主控或 Pi 发送信号。
+- 桌面关闭期间，ps 确认旧桌面已不存在，daemon PID 43219 被系统收养，主控 shim 68327 和 Pi shim 22427 仍存活。独立 CLI 快照确认 daemon、原主控、原 Pi、工单、Run 认领投影及全部 execId 集合与故障前一致。daemon 未重启，generation=2、startedAt=`2026-11-22T07:52:43.266Z` 保持。
+- 通过专用启动器重开桌面，新桌面 PID 55437。进入 Project A → Agents，选中原 Agent 2 后直接显示「已连接」，历史回放和原生输入均正常；未点恢复会话、退出主控或创建新主控。重开后的快照再次完全匹配故障前状态，两条执行的进程 PID、shim PID 及各自启动标识、主控会话引用摘要、Pi parent 和认领者哈希均保持；28 个 execId 的集合不变。
+- 原主控通过已有 MCP 成功查询原 Pi、工单和 Run，确认 parent 仍指向 `h_i1d3ut26xpgp` 下的自己，认领者、startedAt 和 attempts=0 保持，未发现重复派发。随后 `exec__stop` 返回 stopped=true。MCP 完成报告与独立 CLI 最终复查一致：Pi killed、active=false、killReason=user；`TICKET-0014` open；`RUN-0013` running，item pending、attempts=1、认领者清空；原主控 `exec-68174-1` running、active=true。桌面保持已连接，Agent 18 显示 killed。
+- 本轮仅增加验收记录，无生产代码修改；diff 检查通过。脱敏证据保存在 `~/.omt-u19/20261120/evidence/pi-desktop-crash-20261122.json`，含故障身份校验、桌面关闭期间的进程状态、四阶段快照与逐项对照。此结果覆盖单个桌面进程异常退出，不覆盖系统重启或故障瞬间的在途写入。Claude worker 继续暂缓。下一步建议用受控用例补验写入已落库但响应丢失时的重试行为，核对不会重复建单或派发。
