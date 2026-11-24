@@ -116,6 +116,17 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     start_inner(rpc, req, false)
 }
 
+fn preflight_resume(req: &LaunchRequest<'_>, resume_prevalidated: bool) -> Result<(), String> {
+    // U18 probes the interactive app-server session contract. Headless exec
+    // resume uses the provider's exec protocol and must not start app-server.
+    if req.harness == "codex" && req.mode.is_interactive() && !resume_prevalidated {
+        if let Some(reference) = req.resume_session {
+            crate::codex_session::probe(req.runtime_dir, req.home_path, reference)?;
+        }
+    }
+    Ok(())
+}
+
 fn start_inner(
     rpc: DaemonRpc<'_>,
     req: &LaunchRequest<'_>,
@@ -156,11 +167,7 @@ fn start_inner(
         // 调用方已读好放进来
         None => req.max_duration,
     };
-    if req.harness == "codex" && !resume_prevalidated {
-        if let Some(reference) = req.resume_session {
-            crate::codex_session::probe(runtime_dir, req.home_path, reference)?;
-        }
-    }
+    preflight_resume(req, resume_prevalidated)?;
     // Q-6：跨进程派发锁——并发计数与登记、spawn_shim、身份记录同在锁内；
     // wait_ready 之前释放（§39：锁不再覆盖 30s 就绪等待）
     let launch_lock = omt_harness::atomic_json::lock_exclusive(
@@ -1075,6 +1082,38 @@ mod policy_gate_tests {
         request.resume_session = Some("thread-ref");
         let err = start(&rpc, &request).unwrap_err();
         assert!(err.contains("Codex") && err.contains("预检"), "{err}");
+    }
+
+    #[test]
+    fn c5_codex_headless_resume_does_not_use_interactive_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("omt");
+        // Pin a missing fake binary: the interactive branch must fail through
+        // the actual probe, without discovering or starting an installed Codex.
+        harness::upsert_config(
+            tmp.path(),
+            "codex",
+            harness::HarnessUserConfig {
+                enabled: true,
+                binary: harness::BinarySource::Manual {
+                    path: tmp.path().join("missing-codex").display().to_string(),
+                },
+                extra_args: vec![],
+                env: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
+        request.harness = "codex";
+        request.resume_session = Some("c5-thread");
+        assert!(preflight_resume(&request, false).is_ok());
+        request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+        request.role = crate::agents::ExecRole::Master;
+        let error = preflight_resume(&request, false).unwrap_err();
+        assert!(error.contains("Codex"), "{error}");
+        assert!(preflight_resume(&request, true).is_ok());
+        request.resume_session = None;
+        assert!(preflight_resume(&request, false).is_ok());
     }
 
     #[test]

@@ -4777,3 +4777,19 @@ A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
 隔离限制：作者曾在检查前运行旧 local 投影测试，该夹具使用默认 Detected，可能触发已安装 harness 的 --version；没有进程身份记录，不能声称本轮全程未探测真实 CLI。发现后已改为临时缺失路径，并在完整回归前隔离另外两个 runtime CLI 夹具，仅保留测试专用假 pi 的探测。该旧夹具也存在于此前的全量回归，因此 §155／§156 的“没有运行真实 harness”不能作为零版本探测的证明。本轮未直接启动真实模型任务、GUI、默认或 U19 验收环境，也未做默认 Codex home 的 A5 元数据验收；不把修正后的夹具当作历史无探测证明。
 
 后续运行验证：C5 先补派发、失败、认领与续跑端到端测试，再由验收执行者在专用环境的一轮窗口内验证安装版本、同名用户配置、required 初始化失败、per-server approve、worker 无主控工具及首跑／续跑的实际工具调用。仅保留脱敏 argv 和错误分类，关注 `MCP tool call requires approval`、`required MCP servers failed to initialize` 及 actor 归属；若出现凭据明文、错误 master 身份或闸门提前开放，停止该轮并回退本单元提交，保持禁用。当前没有部署或 C5 真机通过声明。
+
+## §158 — 2026-11-24 U14A C5 自动化阶段完成，真机门禁保留
+
+基线 `4b3a19d`，继续 C5 的端到端自动化、审查、完整回归与本地提交。完整矩阵、A2／A6 样本行号、未实测形状、剩余 M1–M13 和运行验证顺序见 [C5 验证与交接](2026-11-24-codex-worker-c5-validation.md)。没有将本阶段写为 U14A／真实 worker 已完成，也没有修改主计划或所选开发计划正文。
+
+- **修复**：实际回归复现 Codex headless resume 误入 U18 交互 app-server 预检；先通过固定缺失假 binary 的真实 probe 路径观察 red，再把私有预检限定为 Interactive。交互预检、已预检和无引用路径仍保持。本轮其他生产逻辑不变。
+- **执行链**：真 daemon／CLI／shim、假 Codex 覆盖 7 类失败／重试、实际注入 MCP 认领汇报、transcript/tail、同会话续跑和用量差值。认证 self-child 只注入假 API key，验证精确继承 CODEX_HOME、剔除宿主会话 ID、沙箱配置 argv 及无凭据落档；等待与 kill/reap 有界。
+- **正式入口**：正式构建仍拒绝 worker；另从工作副本复制临时编译输入，只改 Codex worker 能力声明为 None，无产品 feature／环境后门。独立候选实际验证 CLI 派发、主控开关／白名单／工作区范围拒绝、服务端 parent 归属、同 agent 续跑及 80-token 差值，取得正向成功标记。候选不是正式开放或真实 Codex／GUI 验收。
+- **样本与因果验证**：只读 C0 的 18 个 jsonl，脱敏保留 119 行结构及原始 basename／行号，全部显式／auto 回放一致，无未解释 raw。未捕获的 reasoning、item.updated、其他 item、重试等形状继续标未实测。九项实际变异均被断言捕获，源码全部还原。
+- **审查**：三份独立简化检查，只合并等价的 ChildGuard。正式 `ce-code-review` complete／Ready to merge，run `20261124-161138-5de3d686`，八个独立上下文 0 actionable。认证目录的精确继承断言补强后定向复核通过，原 receipt 与 followup 分开保留。没有外部跨模型复试或跨模型通过声明。
+- **完整检查**：Rust workspace 两线程完整复验 **805 passed / 0 failed / 5 ignored**（64 个顶层结果，不重复计算认证子进程）；根 typecheck/build/build:daemon/test **454/454**，桌面 build/test **471/471**，最终 workspace all-targets Clippy -D warnings、fmt／diff 全部通过，无新增忽略项。
+- **首次失败保留**：默认并发完整 Rust 曾在既有 CLI 显式 home 凭据刷新测试返回 `home-not-scoped`；未改相关测试或授权实现。该例隔离 1/1、原文件默认并发 9/9、随后完整两线程复验通过。根因未确认，不冒称该偶发失败已修复。
+
+证据汇总 `/private/tmp/omt-c5-verification.json`，最终 Rust `/private/tmp/omt-c5-workspace-recheck.log`、候选正向 `/private/tmp/omt-c5-candidate-public-verified.log`、副本唯一差异与 binary SHA256 `/private/tmp/omt-c5-candidate-manifest.json`；审查 `/tmp/compound-engineering-501/ce-code-review/20261124-161138-5de3d686/`。凭据环境在验证启动器中按白名单剔除，所有执行夹具和策略调整仅使用临时目录；没有运行真实 harness、GUI 或默认／U19 验收环境，也未执行 A5 默认 home 元数据快照。
+
+README 已按当前能力标明 worker 准备完成但未开放，不把 U15 的独立验收写为已完成。接下来由专用验收 session 使用受控候选版完成 A5、M1–M13，记录实际版本、配置兼容性与未捕获形状的处理／接受结论；通过后才单独开放正式 worker，接管继续关闭。未部署、未推送，运行数据与候选二进制不进入提交。

@@ -70,6 +70,13 @@ run 机制支持把一批 ticket 交给模型批量执行，全程有状态机�
 
 在桌面端启用 Codex 后，可从工作区打开交互主控终端。主控能用 OMT 工具派发子 agent、读取执行输出并停止自己派发的任务。会话恢复会沿用同一 agent 的子任务归属。真实 Codex/Pi 的派发、恢复、停止和权限限额已通过 [U19 验收](docs/plans/2026-11-19-u19-work-progress.md)。Codex worker 和接管尚未开放；本轮不包含真实 Claude 验收。配置和故障处理见[运行手册](docs/runtime/operations.md#codex-主控验收)。
 
+| Harness | 当前执行支持 |
+|---|---|
+| Pi、OMP、OpenCode、Claude Code | 已有后台子 agent 支持；交互与接管以各 harness 的既有能力和独立验收记录为准 |
+| Codex CLI | 已开放交互主控；后台子 agent 的事件流、MCP 注入与假 harness 自动化已准备，真实验收前仍由后端拒绝；接管未开放 |
+
+Codex 不在默认派发白名单中。为它显式配置白名单也不会解除尚未验收的执行模式限制；worker 注入通过本次进程的 argv 完成，不写工作区配置文件。自动化范围、临时候选验证与待做真机门禁见 [C5 验证记录](docs/plans/2026-11-24-codex-worker-c5-validation.md)。
+
 ## 🤖 模型工具
 
 | 工具 | 用途 |

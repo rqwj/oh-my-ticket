@@ -903,6 +903,12 @@ impl DaemonChild {
     }
 }
 
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 fn daemon_like(ctx: &Ctx, home: PathBuf) -> DaemonChild {
     use std::process::Stdio;
     let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_omt-daemon"));
@@ -1004,4 +1010,819 @@ fn served_home(ctx: &Ctx) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+// ── C5: Codex worker preparation, with the public worker gate still closed ──
+// These positives deliberately enter at persisted LaunchSpec -> real exec-shim.
+// They exercise the daemon/MCP/executor contracts, not public launch authorization.
+// Canonical builds test public rejection; the capability contract below also
+// tests public launch/resume in a gate-only candidate. Real acceptance is separate.
+struct CodexChildGuard(std::process::Child);
+impl Drop for CodexChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct CodexRig {
+    _daemon: DaemonChild,
+    ctx: Ctx,
+    home_id: String,
+    agent_id: String,
+    run_id: Option<String>,
+}
+
+impl CodexRig {
+    fn new(body: &str, with_run: bool) -> Self {
+        let ctx = common_like_ctx("c5-codex");
+        let daemon = daemon_like(&ctx, ctx.home.clone());
+        wait_descriptor(&ctx.runtime_dir);
+        let home_id = served_home(&ctx);
+        let run_id = with_run.then(|| {
+            let ticket = create_chain(&ctx, &home_id);
+            let created = run_cli(&ctx, &["--home", &home_id, "run-create", &ticket]);
+            assert!(created.status.success(), "{:?}", created);
+            let value: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+            let id = value["run"]["runId"].as_str().unwrap().to_string();
+            let started = run_cli(
+                &ctx,
+                &["--home", &home_id, "run-control", &id, "--action", "start"],
+            );
+            assert!(started.status.success(), "{:?}", started);
+            id
+        });
+        let fake = write_script(ctx.dir.path(), "fake-codex", body);
+        omt_harness::harness::upsert_config(
+            &ctx.runtime_dir,
+            "codex",
+            omt_harness::harness::HarnessUserConfig {
+                enabled: true,
+                binary: omt_harness::harness::BinarySource::Manual {
+                    path: fake.display().to_string(),
+                },
+                extra_args: vec![],
+                env: [
+                    (
+                        "HOME".into(),
+                        ctx.dir.path().join("host-home").display().to_string(),
+                    ),
+                    (
+                        "CODEX_HOME".into(),
+                        ctx.dir.path().join("codex-home").display().to_string(),
+                    ),
+                    ("C5_HOME".into(), home_id.clone()),
+                    ("C5_RUN".into(), run_id.clone().unwrap_or_default()),
+                ]
+                .into(),
+            },
+        )
+        .unwrap();
+        let record = omt_exec::agents::register_agent(
+            &ctx.runtime_dir,
+            &home_id,
+            "codex",
+            Self::new_exec("exec-c5-first", run_id.clone()),
+        )
+        .unwrap();
+        let rig = Self {
+            ctx,
+            _daemon: daemon,
+            home_id,
+            agent_id: record.id,
+            run_id,
+        };
+        rig.write_spec("exec-c5-first", None);
+        rig
+    }
+
+    fn new_exec(id: &str, run_id: Option<String>) -> omt_exec::agents::NewExec {
+        omt_exec::agents::NewExec {
+            exec_id: id.into(),
+            node_id: None,
+            run_id,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        }
+    }
+
+    fn write_spec(&self, id: &str, resume: Option<&str>) {
+        let spec = omt_exec::spec::LaunchSpec {
+            schema_version: omt_exec::spec::SPEC_SCHEMA_VERSION,
+            home_id: self.home_id.clone(),
+            home_path: self.ctx.home.clone(),
+            agent_id: self.agent_id.clone(),
+            exec_id: id.into(),
+            harness: "codex".into(),
+            node_id: None,
+            run_id: self.run_id.clone(),
+            unattended: true,
+            model: None,
+            resume_session: resume.map(str::to_string),
+            prompt: "C5 fake worker".into(),
+            max_duration_secs: Some(15),
+            omt_path: omt(),
+            mode: omt_exec::spec::LaunchMode::Headless,
+            role: omt_exec::agents::ExecRole::Worker,
+        };
+        spec.write(&self.file(id, omt_exec::layout::ExecFile::Spec))
+            .unwrap();
+    }
+
+    fn file(&self, id: &str, kind: omt_exec::layout::ExecFile) -> PathBuf {
+        let dir = omt_exec::layout::agent_dir(&self.ctx.runtime_dir, &self.home_id, &self.agent_id)
+            .unwrap();
+        omt_exec::layout::exec_file(&dir, id, kind)
+    }
+
+    fn record(&self) -> omt_exec::agents::AgentRecord {
+        omt_exec::agents::get_agent(&self.ctx.runtime_dir, &self.home_id, &self.agent_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn run(&self, id: &str) -> omt_exec::agents::AgentRecord {
+        // Files keep the deadline independent of inherited pipe handles: a
+        // descendant holding stdout open must not block test cleanup on EOF.
+        let stdout = self.ctx.dir.path().join(format!("{id}-shim.stdout"));
+        let stderr = self.ctx.dir.path().join(format!("{id}-shim.stderr"));
+        let mut child = CodexChildGuard(
+            Command::new(omt())
+                .args([
+                    "--runtime-dir",
+                    self.ctx.runtime_dir.to_str().unwrap(),
+                    "exec-shim",
+                    &self.home_id,
+                    &self.agent_id,
+                    id,
+                ])
+                .env("OMT_HOME", &self.ctx.global_home)
+                .env("OMT_RUNTIME_DIR", &self.ctx.runtime_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "C5 shim {id} exceeded 20s");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            status.success(),
+            "{status}: stdout={} stderr={}",
+            std::fs::read_to_string(stdout).unwrap(),
+            std::fs::read_to_string(stderr).unwrap()
+        );
+        self.record()
+    }
+
+    fn events(&self, id: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.file(id, omt_exec::layout::ExecFile::Jsonl))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+// Constructed, sanitized C0-shaped events; no fixture claims to be a new real
+// capture. The MCP result below is obtained from the actual injected bridge.
+const CODEX_COMPLETED: &str = r#"
+echo '{"type":"thread.started","thread_id":"c5-thread"}'
+echo '{"type":"item.completed","item":{"id":"message","type":"agent_message","text":"CODEX-C5-DONE"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":20}}'
+"#;
+
+#[test]
+fn c5_codex_failure_matrix_through_real_shim_and_daemon() {
+    use omt_exec::agents::AgentRecordStatus::{Exited, Failed};
+    let cases = [
+        ("turn_failed", "echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"C5 model unavailable\"}}'\nexit 1", true, Failed, "model unavailable"),
+        ("unclaimed", "echo '{\"type\":\"thread.started\",\"thread_id\":\"c5-unclaimed\"}'\nexit 0", true, Failed, "未认领"),
+        ("silent_startup", "exit 1", false, Failed, "起动窗"),
+        ("stdin_then_stderr", "echo 'Reading additional input from stdin...' >&2\necho 'C5 provider authentication rejected' >&2\nexit 1", true, Failed, "authentication rejected"),
+        ("error_completed_nonzero", "echo '{\"type\":\"error\",\"message\":\"C5 exhausted retry\"}'\necho '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}'\nexit 1", true, Failed, "exhausted retry"),
+        ("error_nonzero", "echo '{\"type\":\"error\",\"message\":\"C5 stream disconnected\"}'\nexit 1", true, Failed, "stream disconnected"),
+        ("retry_success", "echo '{\"type\":\"error\",\"message\":\"C5 transient retry\"}'\necho '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}'\nexit 0", false, Exited, ""),
+    ];
+    for (name, body, with_run, expected_status, expected_detail) in cases {
+        let rig = CodexRig::new(body, with_run);
+        let record = rig.run("exec-c5-first");
+        assert_eq!(record.status, expected_status, "{name}: {record:?}");
+        let exec = &record.execs[0];
+        if expected_detail.is_empty() {
+            assert!(exec.failure_detail.is_none(), "{name}: {exec:?}");
+            assert_eq!(exec.exit_code, Some(0));
+        } else {
+            let detail = exec.failure_detail.as_deref().unwrap_or_default();
+            assert!(detail.contains(expected_detail), "{name}: {detail}");
+            if name != "unclaimed" {
+                assert!(!detail.contains("未认领"), "{name}: {detail}");
+            }
+            assert!(
+                !detail.contains("Reading additional input from stdin"),
+                "{name}: {detail}"
+            );
+        }
+    }
+}
+
+fn codex_claim_report_body() -> String {
+    format!(
+        r#"
+python3 - "$@" <<'PY'
+import json, os, select, subprocess, sys
+config = dict(arg.split('=', 1) for arg in sys.argv[1:] if arg.startswith('mcp_servers.omt-exec.'))
+prefix = 'mcp_servers.omt-exec.'
+assert config[prefix + 'required'] == 'true'
+assert json.loads(config[prefix + 'default_tools_approval_mode']) == 'approve'
+command = json.loads(config[prefix + 'command'])
+args = json.loads(config[prefix + 'args'])
+bridge = subprocess.Popen([command] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def call(id, method, params):
+    bridge.stdin.write(json.dumps(dict(jsonrpc='2.0', id=id, method=method, params=params)) + '\n')
+    bridge.stdin.flush()
+    while True:
+        assert select.select([bridge.stdout], [], [], 8)[0], 'MCP response timeout'
+        line = bridge.stdout.readline()
+        assert line, 'MCP bridge closed'
+        response = json.loads(line)
+        if response.get('id') == id:
+            assert 'error' not in response, response
+            return response['result']
+try:
+    call(1, 'initialize', dict(protocolVersion='2024-11-05', capabilities={{}}, clientInfo=dict(name='c5-fake-codex', version='0')))
+    tools = call(2, 'tools/list', {{}})['tools']
+    assert not any(t['name'].startswith(('harness__', 'exec__')) for t in tools)
+    home, run = os.environ['C5_HOME'], os.environ['C5_RUN']
+    print(json.dumps(dict(type='item.started', item=dict(id='mcp-claim', type='mcp_tool_call', server='omt-exec', tool='run__claim', arguments=dict(homeId=home, runId=run)))), flush=True)
+    claim = call(3, 'tools/call', dict(name='run__claim', arguments=dict(homeId=home, runId=run)))
+    assert not claim.get('isError'), claim
+    item = json.loads(claim['content'][0]['text'])
+    print(json.dumps(dict(type='item.started', item=dict(id='mcp-report', type='mcp_tool_call', server='omt-exec', tool='run__report', arguments=dict(homeId=home, runId=run)))), flush=True)
+    report = call(4, 'tools/call', dict(name='run__report', arguments=dict(homeId=home, runId=run, nodeId=item['item']['nodeId'], leaseToken=item['lease']['token'], outcome='done', note='C5 actual injected MCP')))
+    assert not report.get('isError'), report
+    print(json.dumps(dict(type='item.completed', item=dict(id='mcp-claim', type='mcp_tool_call', server='omt-exec', tool='run__claim', arguments=dict(homeId=home, runId=run), result=claim, status='completed'))))
+    print(json.dumps(dict(type='item.completed', item=dict(id='mcp-report', type='mcp_tool_call', server='omt-exec', tool='run__report', arguments=dict(homeId=home, runId=run), result=report, status='completed'))))
+finally:
+    bridge.stdin.close()
+    try:
+        bridge.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        bridge.kill()
+        bridge.wait()
+PY
+status=$?
+[ "$status" -eq 0 ] || exit "$status"
+{CODEX_COMPLETED}
+case " $* " in
+  *" resume c5-thread "*)
+    echo '{{"type":"turn.completed","usage":{{"input_tokens":160,"cached_input_tokens":70,"output_tokens":40}}}}'
+    ;;
+esac
+exit 0
+"#
+    )
+}
+
+#[test]
+fn c5_codex_injected_mcp_claim_report_transcript_and_usage() {
+    let body = codex_claim_report_body();
+    let rig = CodexRig::new(&body, true);
+    let record = rig.run("exec-c5-first");
+    assert_eq!(
+        record.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "{record:?}"
+    );
+    let exec = &record.execs[0];
+    assert_eq!(exec.exit_code, Some(0));
+    assert_eq!(exec.harness_session_id.as_deref(), Some("c5-thread"));
+    assert_eq!(exec.usage_tokens, Some(120));
+    assert_eq!(exec.usage_cumulative, Some(120));
+    assert_eq!(exec.usage_cost, None);
+    let events = rig.events("exec-c5-first");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "assistant_text" && e["text"] == "CODEX-C5-DONE"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "tool_call" && e.to_string().contains("run__claim")),
+        "{events:?}"
+    );
+    for id in ["mcp-claim", "mcp-report"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "tool_result" && e["toolId"] == id && e["isError"] == false),
+            "{events:?}"
+        );
+    }
+    let run = run_cli(
+        &rig.ctx,
+        &[
+            "--home",
+            &rig.home_id,
+            "run-get",
+            rig.run_id.as_deref().unwrap(),
+        ],
+    );
+    assert!(run.status.success(), "{:?}", run);
+    let run: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let item = &run["items"][0];
+    assert_eq!(item["state"], "done", "{run}");
+    assert!(
+        item["executorActor"]
+            .as_str()
+            .unwrap()
+            .ends_with("/exec:exec-c5-first"),
+        "{run}"
+    );
+    let tail = run_cli(&rig.ctx, &["exec", "tail", "exec-c5-first"]);
+    assert!(tail.status.success(), "{:?}", tail);
+    assert!(String::from_utf8_lossy(&tail.stdout).contains("CODEX-C5-DONE"));
+    let projected = omt_exec::executor::transcript_tail_from(
+        &rig.ctx.runtime_dir,
+        &rig.home_id,
+        "exec-c5-first",
+        None,
+    );
+    assert!(
+        projected.iter().any(|e| e["kind"] == "tool_result"),
+        "{projected:?}"
+    );
+    assert!(
+        !rig.ctx.home.join(".codex").exists(),
+        "worker injection is argv-only"
+    );
+}
+
+#[test]
+fn c5_codex_headless_resume_appends_exec_and_records_usage_delta() {
+    let body = format!(
+        r#"
+case " $* " in
+  *" resume c5-thread "*)
+    echo '{{"type":"thread.started","thread_id":"c5-thread"}}'
+    echo '{{"type":"turn.completed","usage":{{"input_tokens":160,"cached_input_tokens":70,"output_tokens":40}}}}'
+    ;;
+  *)
+    {CODEX_COMPLETED}
+    ;;
+esac
+exit 0
+"#
+    );
+    let rig = CodexRig::new(&body, false);
+    let first = rig.run("exec-c5-first");
+    assert_eq!(first.execs[0].usage_tokens, Some(120));
+    // This is the existing storage seam, not a positive public exec start.
+    omt_exec::agents::append_exec(
+        &rig.ctx.runtime_dir,
+        &rig.home_id,
+        &rig.agent_id,
+        "codex",
+        CodexRig::new_exec("exec-c5-resume", None),
+    )
+    .unwrap();
+    rig.write_spec("exec-c5-resume", Some("c5-thread"));
+    let resumed = rig.run("exec-c5-resume");
+    assert_eq!(resumed.id, first.id);
+    assert_eq!(resumed.execs.len(), 2);
+    assert_eq!(resumed.status, omt_exec::agents::AgentRecordStatus::Exited);
+    let exec = &resumed.execs[1];
+    assert_eq!(exec.harness_session_id, first.execs[0].harness_session_id);
+    assert_eq!(
+        exec.usage_tokens,
+        Some(80),
+        "thread cumulative 200 minus prior 120"
+    );
+    assert_eq!(exec.usage_cumulative, Some(200));
+    assert_eq!(exec.usage_cost, None);
+    assert!(
+        exec.binary_args
+            .windows(2)
+            .any(|w| w == ["resume", "c5-thread"]),
+        "{:?}",
+        exec.binary_args
+    );
+}
+
+#[test]
+fn c5_codex_public_cli_respects_declared_capability() {
+    let rig = CodexRig::new(&codex_claim_report_body(), true);
+    std::fs::create_dir_all(omt_exec::layout::exec_dir(&rig.ctx.runtime_dir)).unwrap();
+    std::fs::write(
+        omt_exec::layout::policy_file(&rig.ctx.runtime_dir),
+        r#"{"allowFromCli":true,"allowFromMcp":true,"harnesses":["codex"]}"#,
+    )
+    .unwrap();
+    let before = omt_exec::agents::list_agents(&rig.ctx.runtime_dir, &rig.home_id).unwrap();
+    let rejected = run_cli(
+        &rig.ctx,
+        &[
+            "--home",
+            &rig.home_id,
+            "exec",
+            "start",
+            "--harness",
+            "codex",
+            "--run",
+            rig.run_id.as_deref().unwrap(),
+            "--json",
+        ],
+    );
+    if omt_harness::harness::descriptor_of("codex")
+        .unwrap()
+        .worker_unsupported
+        .is_some()
+    {
+        assert!(!rejected.status.success(), "{:?}", rejected);
+        let error = format!(
+            "{}{}",
+            String::from_utf8_lossy(&rejected.stdout),
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert!(
+            error.contains("worker") && error.contains("Codex"),
+            "{error}"
+        );
+        let after = omt_exec::agents::list_agents(&rig.ctx.runtime_dir, &rig.home_id).unwrap();
+        assert_eq!(after.0.len(), before.0.len());
+        assert!(!rig
+            .file("exec-c5-first", omt_exec::layout::ExecFile::Jsonl)
+            .exists());
+        eprintln!("C5_PUBLIC_GATE_CLOSED: explicit whitelist cannot enable Codex worker");
+        return;
+    }
+    // Only an independently built, explicitly enabled candidate reaches this
+    // branch. There is no runtime feature or environment capability bypass.
+    // Its first non-master CLI dispatch must traverse the public launch path.
+    assert!(rejected.status.success(), "{:?}", rejected);
+    let started: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    let first_agent = started["agentId"].as_str().unwrap();
+    let first = wait_codex_settled(&rig, first_agent);
+    assert_eq!(
+        first.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "{first:?}"
+    );
+    assert_eq!(first.execs[0].usage_tokens, Some(120));
+    assert_eq!(
+        first.execs[0].harness_session_id.as_deref(),
+        Some("c5-thread")
+    );
+    assert!(first.parent.is_none());
+
+    // Whitelist, terminal switch and rail checks use the same validated master
+    // identity as the existing exec_master_dispatch integration tests.
+    let mut master_exec = CodexRig::new_exec("exec-c5-master", None);
+    master_exec.mode = omt_exec::agents::ExecMode::Interactive;
+    master_exec.role = omt_exec::agents::ExecRole::Master;
+    let master =
+        omt_exec::agents::register_agent(&rig.ctx.runtime_dir, &rig.home_id, "claude", master_exec)
+            .unwrap();
+    omt_exec::agents::update_exec(
+        &rig.ctx.runtime_dir,
+        &rig.home_id,
+        &master.id,
+        "exec-c5-master",
+        |exec| {
+            exec.shim_pid = Some(std::process::id());
+            exec.shim_start_id =
+                omt_exec::executor::process_start_identity(std::process::id()).ok();
+        },
+    )
+    .unwrap();
+    omt_exec::agents::update_agent_status(
+        &rig.ctx.runtime_dir,
+        &rig.home_id,
+        &master.id,
+        omt_exec::agents::AgentRecordStatus::Running,
+        omt_exec::agents::AgentAttachment::Live,
+    )
+    .unwrap();
+    let marker = format!("{}/{}/exec-c5-master", rig.home_id, master.id);
+    let master_cli = |extra: &[&str]| {
+        Command::new(omt())
+            .args([
+                "--runtime-dir",
+                rig.ctx.runtime_dir.to_str().unwrap(),
+                "--home",
+                &rig.home_id,
+                "exec",
+                "start",
+                "--harness",
+                "codex",
+                "--run",
+                rig.run_id.as_deref().unwrap(),
+                "--json",
+            ])
+            .args(extra)
+            .env("OMT_HOME", &rig.ctx.global_home)
+            .env("OMT_RUNTIME_DIR", &rig.ctx.runtime_dir)
+            .env("OMT_MASTER_EXEC", &marker)
+            .output()
+            .unwrap()
+    };
+    let assert_denied = |out: std::process::Output, field: &str| {
+        assert!(!out.status.success(), "{:?}", out);
+        let error = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(error.contains(field), "expected {field}: {error}");
+    };
+    assert_denied(master_cli(&[]), "terminalMasterDispatch");
+    std::fs::write(
+        omt_exec::layout::desktop_settings_file(&rig.ctx.runtime_dir),
+        r#"{"terminalMasterDispatch":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        omt_exec::layout::policy_file(&rig.ctx.runtime_dir),
+        r#"{"allowFromCli":true,"harnesses":["pi"]}"#,
+    )
+    .unwrap();
+    assert_denied(master_cli(&[]), "harnesses");
+    std::fs::write(
+        omt_exec::layout::policy_file(&rig.ctx.runtime_dir),
+        r#"{"allowFromCli":false,"harnesses":["codex"]}"#,
+    )
+    .unwrap();
+    omt_exec::rail::save(&rig.ctx.runtime_dir, &[]).unwrap();
+    assert_denied(master_cli(&[]), "railWorkspace");
+    omt_exec::rail::save(&rig.ctx.runtime_dir, std::slice::from_ref(&rig.ctx.home)).unwrap();
+
+    // A second pending run exercises public target-agent resume. OMT must use
+    // exec resume, preserve the parent, and account for the thread delta.
+    let ticket = create_chain(&rig.ctx, &rig.home_id);
+    let created = run_cli(&rig.ctx, &["--home", &rig.home_id, "run-create", &ticket]);
+    assert!(created.status.success(), "{:?}", created);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let second_run = created["run"]["runId"].as_str().unwrap();
+    let mut config = omt_harness::harness::load_configs(&rig.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    config.env.insert("C5_RUN".into(), second_run.into());
+    omt_harness::harness::upsert_config(&rig.ctx.runtime_dir, "codex", config).unwrap();
+    let master_launch = Command::new(omt())
+        .args([
+            "--runtime-dir",
+            rig.ctx.runtime_dir.to_str().unwrap(),
+            "--home",
+            &rig.home_id,
+            "exec",
+            "start",
+            "--harness",
+            "codex",
+            "--run",
+            second_run,
+            "--parent",
+            &rig.agent_id,
+            "--json",
+        ])
+        .env("OMT_HOME", &rig.ctx.global_home)
+        .env("OMT_RUNTIME_DIR", &rig.ctx.runtime_dir)
+        .env("OMT_MASTER_EXEC", &marker)
+        .output()
+        .unwrap();
+    assert!(master_launch.status.success(), "{:?}", master_launch);
+    let started: serde_json::Value = serde_json::from_slice(&master_launch.stdout).unwrap();
+    let child_id = started["agentId"].as_str().unwrap();
+    let child = wait_codex_settled(&rig, child_id);
+    assert_eq!(
+        child.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "{child:?}"
+    );
+    assert_eq!(
+        child.parent,
+        Some(omt_exec::agents::AgentParent {
+            home_id: rig.home_id.clone(),
+            agent_id: master.id.clone()
+        })
+    );
+
+    let ticket = create_chain(&rig.ctx, &rig.home_id);
+    let created = run_cli(&rig.ctx, &["--home", &rig.home_id, "run-create", &ticket]);
+    assert!(created.status.success(), "{:?}", created);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let third_run = created["run"]["runId"].as_str().unwrap();
+    let mut config = omt_harness::harness::load_configs(&rig.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    config.env.insert("C5_RUN".into(), third_run.into());
+    omt_harness::harness::upsert_config(&rig.ctx.runtime_dir, "codex", config).unwrap();
+    let resumed = Command::new(omt())
+        .args([
+            "--runtime-dir",
+            rig.ctx.runtime_dir.to_str().unwrap(),
+            "--home",
+            &rig.home_id,
+            "exec",
+            "start",
+            "--harness",
+            "codex",
+            "--run",
+            third_run,
+            "--agent",
+            child_id,
+            "--json",
+        ])
+        .env("OMT_HOME", &rig.ctx.global_home)
+        .env("OMT_RUNTIME_DIR", &rig.ctx.runtime_dir)
+        .env("OMT_MASTER_EXEC", &marker)
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{:?}", resumed);
+    let started: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(started["agentId"], child_id);
+    let resumed = wait_codex_settled(&rig, child_id);
+    assert_eq!(
+        resumed.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "{resumed:?}"
+    );
+    assert_eq!(resumed.execs.len(), 2);
+    assert_eq!(resumed.parent, child.parent);
+    let exec = &resumed.execs[1];
+    assert_eq!(exec.harness_session_id.as_deref(), Some("c5-thread"));
+    assert_eq!(exec.usage_tokens, Some(80));
+    assert!(exec
+        .binary_args
+        .windows(2)
+        .any(|pair| pair == ["resume", "c5-thread"]));
+    eprintln!("C5_PUBLIC_CANDIDATE_POSITIVE: CLI launch, injected MCP, parent/policy/rail and same-agent resume passed");
+}
+
+fn wait_codex_settled(rig: &CodexRig, agent_id: &str) -> omt_exec::agents::AgentRecord {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let record = omt_exec::agents::get_agent(&rig.ctx.runtime_dir, &rig.home_id, agent_id)
+            .unwrap()
+            .unwrap();
+        if !matches!(
+            record.status,
+            omt_exec::agents::AgentRecordStatus::Starting
+                | omt_exec::agents::AgentRecordStatus::Running
+        ) {
+            return record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "public CLI worker did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn c5_codex_spawn_shim_preserves_auth_env() {
+    const CHILD: &str = "OMT_C5_AUTH_ENV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let isolated = tempfile::tempdir().unwrap();
+        let witness = isolated.path().join("witness.json");
+        let mut child = CodexChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "c5_codex_spawn_shim_preserves_auth_env",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", isolated.path())
+                .env("CODEX_HOME", isolated.path().join("codex-home"))
+                .env("OMT_HOME", isolated.path().join("global-home"))
+                .env("OPENAI_API_KEY", "c5-fake-openai")
+                .env("CODEX_API_KEY", "c5-fake-codex")
+                .env("CODEX_THREAD_ID", "c5-host-thread")
+                .env(CHILD, &witness)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success(), "isolated auth test failed: {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("isolated auth test timed out");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(witness).unwrap()).unwrap();
+        assert_eq!(
+            evidence,
+            serde_json::json!({"auth":true,"authHomeInherited":true,"hostSessionRemoved":true,"argvPolicy":true})
+        );
+        return;
+    }
+    let body = format!(
+        r#"
+[ "$OPENAI_API_KEY" = c5-fake-openai ] || exit 71
+[ "$CODEX_API_KEY" = c5-fake-codex ] || exit 72
+[ -z "${{CODEX_THREAD_ID+x}}" ] || exit 73
+[ "$CODEX_HOME" = "$C5_EXPECTED_CODEX_HOME" ] || exit 74
+case " $* " in
+  *" shell_environment_policy.ignore_default_excludes=false "*) ;;
+  *) exit 75 ;;
+esac
+echo '{{"auth":true,"authHomeInherited":true,"hostSessionRemoved":true}}' > c5-auth-check.json
+{CODEX_COMPLETED}
+exit 0
+"#
+    );
+    let inherited_codex_home = std::env::var("CODEX_HOME").expect("controlled auth home");
+    let rig = CodexRig::new(&body, false);
+    let mut config = omt_harness::harness::load_configs(&rig.ctx.runtime_dir)
+        .remove("codex")
+        .unwrap();
+    // Exercise inheritance through spawn_shim, rather than repairing a removed
+    // CODEX_HOME with the fixture's per-harness environment override.
+    config.env.remove("CODEX_HOME");
+    config
+        .env
+        .insert("C5_EXPECTED_CODEX_HOME".into(), inherited_codex_home);
+    omt_harness::harness::upsert_config(&rig.ctx.runtime_dir, "codex", config).unwrap();
+    let id = "exec-c5-first";
+    omt_exec::launch::spawn_shim(
+        &omt(),
+        &rig.ctx.runtime_dir,
+        &rig.home_id,
+        &rig.agent_id,
+        id,
+        &rig.ctx.dir.path().join("shim.log"),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let record = loop {
+        let record = rig.record();
+        if !matches!(
+            record.status,
+            omt_exec::agents::AgentRecordStatus::Starting
+                | omt_exec::agents::AgentRecordStatus::Running
+        ) {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "fake shim did not settle");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        record.status,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        "{record:?}"
+    );
+    let witness: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(rig.ctx.home.join("c5-auth-check.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        witness,
+        serde_json::json!({"auth":true,"authHomeInherited":true,"hostSessionRemoved":true})
+    );
+    let argv = &record.execs[0].binary_args;
+    for expected in [
+        "exec",
+        "--json",
+        "--sandbox",
+        "workspace-write",
+        "sandbox_workspace_write.network_access=***",
+        "sandbox_workspace_write.writable_roots=***",
+        "approval_policy=***",
+        "shell_environment_policy.ignore_default_excludes=***",
+    ] {
+        assert!(
+            argv.iter().any(|arg| arg == expected),
+            "missing {expected}: {argv:?}"
+        );
+    }
+    let jsonl = std::fs::read_to_string(rig.file(id, omt_exec::layout::ExecFile::Jsonl)).unwrap();
+    let raw = std::fs::read_to_string(rig.file(id, omt_exec::layout::ExecFile::RawLog)).unwrap();
+    let stored = serde_json::to_string(&record).unwrap();
+    for secret in ["c5-fake-openai", "c5-fake-codex", "c5-host-thread"] {
+        assert!(!jsonl.contains(secret) && !raw.contains(secret) && !stored.contains(secret));
+    }
+    std::fs::write(
+        std::env::var_os(CHILD).unwrap(),
+        r#"{"auth":true,"authHomeInherited":true,"hostSessionRemoved":true,"argvPolicy":true}"#,
+    )
+    .unwrap();
 }
