@@ -315,6 +315,7 @@ interface UsageEvent {
   seq: number
   ts: string
   kind: 'usage'
+  scope?: 'message' | 'cumulative'
   tokens?: number | null
   cost?: number | null
 }

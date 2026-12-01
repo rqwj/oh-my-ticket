@@ -225,7 +225,7 @@ export interface Turn {
   /** 首尾事件 ts 差（毫秒；事件缺 ts 时为 null——有就显示没有就空着） */
   durationMs: number | null
   /** 轮末用量（事件携带时） */
-  usage: { tokens?: number | null; cost?: number | null } | null
+  usage: { tokens?: number | null; cost?: number | null; scope?: 'message' | 'cumulative' } | null
   /** 已收到 assistant_text（轮完成）——之后的事件开新轮 */
   answered: boolean
 }
@@ -344,7 +344,7 @@ export function groupTurns(events: TranscriptEvent[]): Turn[] {
         break
       }
       case 'usage':
-        current.usage = { tokens: event.tokens ?? null, cost: event.cost ?? null }
+        current.usage = { tokens: event.tokens ?? null, cost: event.cost ?? null, scope: event.scope }
         break
       case 'error':
         current.entries.push({ kind: 'error', text: `⚠ ${event.message}` })
@@ -551,7 +551,7 @@ export function TranscriptView({
             : '该执行已结束，无输出记录（历史尾部已尝试回载）'}
         </p>
       ) : viewMode === 'normal' ? (
-        <NormalTranscriptView events={events} live={live} />
+        <NormalTranscriptView events={events} live={live} harness={agent.harness} />
       ) : (
         <div className="t-scroll-wrap">
           <div className="t-scroll" ref={scrollRef} onScroll={handleScroll}>
@@ -586,7 +586,7 @@ export function TranscriptView({
 /** 普通视图（U-VIEW）：消息分组呈现。不做行级虚拟化——尾窗事件有界
  *（2000 条），分组后 DOM 规模可控；折叠交互对齐 dsh（thinking 与工具
  * 执行默认折叠、点击展开）。 */
-function NormalTranscriptView({ events, live }: { events: TranscriptEvent[]; live: boolean }) {
+function NormalTranscriptView({ events, live, harness }: { events: TranscriptEvent[]; live: boolean; harness: string }) {
   // events 是 store 尾窗的稳定数组引用（原地追加）——memo 依赖必须含
   // length 才能感知实时事件（raw 视图 effect 同款；首版漏了 → 运行中
   // 永不更新、结束后也不显示，实测抓到）
@@ -734,12 +734,12 @@ function NormalTranscriptView({ events, live }: { events: TranscriptEvent[]; liv
                     </div>
                   ) : null,
                 )}
-                {/* 本轮用量（icon ⚡ + 颜色，数据有就显示） */}
+                {/* Codex 的 cumulative 事件是会话累计，执行增量已另行归档。 */}
                 {turn.usage ? (
                   <div className="msg-row msg-usage">
                     <span className="msg-icon"><IconBolt /></span>
                     <span className="msg-text-body">
-                      本轮用量
+                      {harness === 'codex' && turn.usage.scope === 'cumulative' ? '会话累计用量' : '本轮用量'}
                       {turn.usage.tokens != null ? ` · ${turn.usage.tokens.toLocaleString()} tok` : ''}
                       {turn.usage.cost != null ? ` · $${turn.usage.cost.toFixed(4)}` : ''}
                     </span>

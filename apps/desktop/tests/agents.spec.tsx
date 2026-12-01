@@ -1327,6 +1327,44 @@ describe('U5 TranscriptView 自动跟随', () => {
     expect(screen.getByText(/■ exited/)).toBeTruthy()
   })
 
+  it.each(['running', 'exited'] as const)('C5-LIVE-01：Codex %s 续跑按会话累计标注事件用量，不冒充本次增量', async status => {
+    const { TranscriptView } = await import('../src/TranscriptView')
+    const agent = makeAgent('agent-codex-usage', 'exec-resumed', {
+      harness: 'codex',
+      status,
+      execs: [
+        { ...makeExec('exec-first'), usageTokens: 134756 },
+        { ...makeExec('exec-resumed'), usageTokens: 91283 },
+      ],
+    })
+    const events = [
+      { execId: 'exec-resumed', seq: 1, ts: '1', kind: 'assistant_text' as const, text: 'continued' },
+      { execId: 'exec-resumed', seq: 2, ts: '2', kind: 'usage' as const, scope: 'cumulative' as const, tokens: 226039, cost: null },
+    ]
+    render(<TranscriptView agent={agent} events={events} />)
+    expect(screen.getByText(`会话累计用量 · ${(226039).toLocaleString()} tok`)).toBeTruthy()
+    expect(screen.queryByText(/本轮用量/)).toBeNull()
+    expect(screen.queryByText(`会话累计用量 · ${(91283).toLocaleString()} tok`)).toBeNull()
+    expect(events[1].tokens).toBe(226039)
+  })
+
+  it.each([
+    ['codex', 'message'],
+    ['codex', undefined],
+    ['omp', 'cumulative'],
+    ['claude', 'cumulative'],
+  ] as const)('C5-LIVE-01：%s 的 %s 用量保留原标注', async (harness, scope) => {
+    const { TranscriptView } = await import('../src/TranscriptView')
+    const agent = makeAgent('agent-usage-boundary', 'exec-usage', { harness, status: 'exited' })
+    const events = [
+      { execId: 'exec-usage', seq: 1, ts: '1', kind: 'assistant_text' as const, text: 'answer' },
+      { execId: 'exec-usage', seq: 2, ts: '2', kind: 'usage' as const, scope, tokens: 42, cost: 0.01 },
+    ]
+    render(<TranscriptView agent={agent} events={events} />)
+    expect(screen.getByText('本轮用量 · 42 tok · $0.0100')).toBeTruthy()
+    expect(screen.queryByText(/会话累计用量/)).toBeNull()
+  })
+
   it('U14：awaitingCount > 0 渲染信任门提示条；0/null 不渲染', async () => {
     const { TranscriptView } = await import('../src/TranscriptView')
     const agent = makeAgent('agent-a9', 'exec-a9', { status: 'exited' })
