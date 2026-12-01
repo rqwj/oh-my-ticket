@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-**M1–M13 已通过；M3 使用用户批准的兼容副本，原样配置失败证据保留。M4 用量标签修复已在新候选中完成用户界面复验，C5-LIVE-01 已关闭。A5 后置元数据发现 98 项非例外变化，严格检查未通过；用户已决定不阻塞整体开发，转为独立复验待办 C5-FOLLOWUP-A5。8 个验收会话文件名均仅匹配隔离目录。A6 未捕获形状仍待用户明确接受。正式 worker／接管继续关闭。**
+**M1–M13 已通过；M3 使用用户批准的兼容副本，原样配置失败证据保留。M4 用量标签修复已在新候选中完成用户界面复验，C5-LIVE-01 已关闭。A5 后置元数据发现 98 项非例外变化，严格检查未通过；用户已决定不阻塞整体开发，转为独立复验待办 C5-FOLLOWUP-A5。8 个验收会话文件名均仅匹配隔离目录。A6 补采、审查和回归已完成，用户已接受剩余未实测限制，本轮 A6 收口。正式 worker／接管继续关闭。**
 
 - 正式 worker／接管闸门未改；本轮仅修改用量展示、回归测试与打包所需 API 依赖对齐，未推送或部署。
 - 首版候选源码是基线提交的独立副本，相对基线唯一代码差异是 `crates/omt-harness/src/harness.rs` 的 Codex `worker_unsupported` 改为 `None`。接管闸门仍关闭，没有增加运行时绕过开关。
@@ -207,9 +207,9 @@ TICKET-0007 的 exec `exec-92744-1`、RUN-0008 实际创建 c5-restricted.txt，
 - **收口标准**：形成可重复的对照结果，将变化分类为宿主、其他任务、验收进程或仍未知；若确认验收进程写入默认目录，再修复并增加相应隔离回归。若仍无法归因，保留未解决结论和具体剩余项。
 - **证据**：本记录保留统计和用户决策；本轮临时回执为 `default-codex-before.json`、`default-codex-after.json`、`default-codex-comparison.json`、`thread-isolation-check.json`、`default-codex-host-thread-correlation.json`。路径位于 `/private/tmp/c5.ga3tfs41/evidence/`，后续复验前检查是否仍存在；丢失时重新采集新基线，不冒称恢复了原证据。
 
-### A6 实际事件覆盖与待接受项
+### A6 实际事件覆盖、补采与用户接受
 
-`live-event-shape-inventory.json` 保存 0.171.0 的 11 份真实 headless raw 捕获、各类型计数及一基行号，不导出正文。下表相对路径以 `/private/tmp/c5.ga3tfs41/` 为根；旧 C0 的 0.166.0 文件／行号见 11 月 24 日验证记录。不同版本证据不混为当前版本实测。
+`live-event-shape-inventory.json` 现保存 0.171.0 的 **12 份**真实 headless raw 捕获、各类型计数和一基行号，不导出正文。下表路径以 `/private/tmp/c5.ga3tfs41/` 为根；旧 C0 的 0.166.0 溯源见 11 月 24 日验证记录，不混为当前版本实测。
 
 | 0.171.0 实际形状 | 首个文件:行号 |
 |---|---|
@@ -224,8 +224,38 @@ TICKET-0007 的 exec `exec-92744-1`、RUN-0008 实际创建 c5-restricted.txt，
 | `item.completed/error` | `r/agents/h_0ryzmexki3kn/agent-exec-39519-3/exec-39519-3.raw.log:3` |
 | `error` | `r/agents/h_0ryzmexki3kn/agent-exec-39519-3/exec-39519-3.raw.log:5` |
 | `turn.failed` | `r/agents/h_0ryzmexki3kn/agent-exec-39519-3/exec-39519-3.raw.log:6` |
+| `item.completed/reasoning` | `r/agents/h_0ryzmexki3kn/agent-exec-35634-1/exec-35634-1.raw.log:7` |
+| `item.started/file_change` | `r/agents/h_0ryzmexki3kn/agent-exec-35634-1/exec-35634-1.raw.log:10` |
+| `item.completed/file_change` | `r/agents/h_0ryzmexki3kn/agent-exec-35634-1/exec-35634-1.raw.log:11` |
+| `item.started/web_search` | `r/agents/h_0ryzmexki3kn/agent-exec-35634-1/exec-35634-1.raw.log:16` |
+| `item.completed/web_search` | `r/agents/h_0ryzmexki3kn/agent-exec-35634-1/exec-35634-1.raw.log:17` |
 
-本轮另捕获 8 行 stderr，stdout 没有非 JSON 行。0.171.0 尚未捕获 item.updated、reasoning item、agent_message／reasoning started、file_change、web_search／todo_list／collab_tool_call、未知／坏 JSON／非 JSON raw、error 后成功重试序列。旧 C0 已捕获 file_change started/completed、MCP 失败与固定 stdin／required 初始化 stderr；其余对应分支仍只有构造回归证据。没有 started 的 file_change 补配对、空文本边界亦没有真实捕获。保留这些条目为「未实测」，用户未接受前 A6 不关闭。
+本轮共捕获 9 行 stderr，stdout 没有非 JSON 行。新增补采为 `TICKET-0009`／`RUN-0010`／`agent-exec-35634-1`／`exec-35634-1`，从公开 operator CLI 发起（parent=null，不冒充主控派发），模型 gpt-6.2-sol，限时 300 秒；实际退出码 0、Run completed、item／工单 done。将工作区内文件通过真实 apply_patch 改为 A6_PATCH_NEW 并核对成功；解题答案 23；一次 RUN-9999 查询返回预期 NOT_FOUND，没有重试或创建该 Run；一次公开缓存搜索完成。
+
+为诱发缺失类型，仅暂时在隔离配置请求 high reasoning effort、detailed reasoning summaries 和 cached web search，OMT 沙箱、审批和网络限制参数不变。finally 核对原隔离配置逐字节恢复，没有改默认认证／配置，也未启用协作。任务回执 `a6-real-capture.json`。
+
+| 新补齐的分支 | 实际来源 | 映射与核对 |
+|---|---|---|
+| reasoning completed | exec-35634-1.raw.log:7、14 | 2 条 assistant_thinking；桌面 Agent 9 中已展开看到摘要正文。 |
+| file_change started／completed | 同文件:10、11 | apply_patch 的 tool_call／tool_result 按 ID 配对，文件实际更新；桌面输入与结果可见。 |
+| mcp_tool_call failed | 同文件:13 | status=failed、error=null，错误文本位于 result.content；统一 tool_result.isError=true，桌面显示 NOT_FOUND。 |
+| web_search started／completed | 同文件:16、17 | started 为已知噪声；completed 按现行设计保留一条 Raw 诊断，清洗后截 400 字符，非搜索结果卡片，不保证是完整 JSON。 |
+
+补采的 24 条 stdout 事件已作为结构投影保存于 `fixtures/harness/codex/0.171.0/a6-redacted.jsonl`。所有任意正文与 ID 替换，arguments／structured-content 字典清空，保留事件／item／action 类型、状态、空值、数值、数组结构及原始 basename／行号；不包含配置正文或认证。回放检查同时走 parse_line("codex") 和 parse_line_auto，断言真实思考、补丁 ID 配对、失败 MCP 错误位置和已解释的搜索 Raw。首版新增测试错误地把 Raw 当完整 JSON，在 400 字符处解析失败；按现有诊断策略修正预期，没有修改生产解析或放宽输出上限。该失败属于测试预期错误，不是产品缺陷。
+
+原生桌面 UI 已由本轮代理实际展开核对：Agent 9 exited，思考分组与正文、补丁结果、预期 MCP 错误均可见，工具分组分别为 4 与 3 次，累计用量 354,750。`a6-normalized-ui-verification.json` 保存统一事件流断言与界面观察；没有只凭进程启动判定 UI 通过。
+
+**剩余未实测范围**：item.updated；agent_message／reasoning 的 item.started；todo_list（worker 明确报告本会话未提供计划工具）；collab_tool_call（未启用协作）；没有 started 的 file_change completed；空文本边界；未知事件／坏 JSON／非 JSON stdout Raw；顶层 error 后同一次执行成功完成的序列。旧 C0 已有固定 stdin／required 初始化 stderr，当前版本未重新覆盖 required 初始化失败。这些仍使用构造测试或旧版本证据，不写成当前版本真机通过。实际解析不会为 completed-only file_change 合成 started，未配对的 tool_result 由 transcript 保留为诊断；这部分同样未获得真实样本。
+
+**用户决定**：用户在补采、桌面核对和剩余范围呈现后明确选择「记录剩余未实测限制，接受本轮 A6 验收」。本轮审查和回归已通过，按此记录 A6 为接受上述边界并收口；这不将未捕获事件改标为实测，也不代表已授权开放正式 worker 或接管。
+
+### A6 回放、审查与环境最终状态
+
+- **验证**：旧 C0 119 行与本轮 24 行共 143 行结构回放均通过；omt-harness 全部测试 **100 passed / 0 failed / 2 ignored**，两项忽略为既有本机 harness 探测测试，无新增忽略。`cargo fmt --all -- --check` 和 omt-harness all-targets Clippy -D warnings 通过。本轮仅增测试／fixture／记录，生产解析、桌面代码和能力闸门无变化，未重复运行无关 JS／全 workspace 套件。
+- **简化与审查**：三份独立简化检查完成，仅将既有字符串读取绑定复用一次，无断言削弱。正式 ce-code-review 五个独立本地上下文覆盖 correctness、testing、standards、adversarial 和 fixture privacy，complete／Ready to merge、0 actionable，回执 `20261201-191734-f22a315e`。跨模型未运行，未重试既有外部认证／代码外传审批边界。
+- **审查边界**：审查未读取原始 raw 捕获，真实来源与脱敏投影对应由本轮采集方核对；审查验证了 fixture 字符串仅含协议枚举、占位符、映射 ID 和来源 basename。回放测试存在三项可选加强：逐源 patch 输出字段、MCP 状态与 error 的逐项关联、reasoning 正文逐项断言；现有 adapter 单元测试已有精确映射检查，这些作为非阻塞 testing_gaps 保留，不冒称新增测试覆盖全部边界。
+- **环境**：通过原生 UI 在 C5 专用主控输入 `/exit`，界面显示正常退出；公开 CLI 确认原 `exec-33736-1` exited、exitCode=0、active=false、killReason=null。9 个 agent 的最新执行 active 数为 0，隔离配置原样恢复。专用桌面／runtime 保留供查阅，没有强制结束进程或删除证据。回执 `a6-final-environment-state.json`。
+- **本轮结论**：A6 按实测新增样本与用户明确接受的未实测限制收口；A5 继续以 C5-FOLLOWUP-A5 独立跟踪、不阻塞开发。正式 worker 开放与接管不包含在本轮操作中。
 
 ## 本轮准备与证据
 
@@ -281,6 +311,6 @@ bash '/private/tmp/omt-c5-build-9urqpqf6/Start C5.command'
 
 ## 当前下一步
 
-M1–M13 已完成。A5 按用户决定转为不阻塞整体开发的独立复验待办 C5-FOLLOWUP-A5，不再作为继续开发的前置条件；严格检查本身仍未通过。A6 未实测形状尚待用户明确接受或后续补采，不因 A5 延期决定一并关闭。
+C5 本轮开发与验收结论已记录：M1–M13 完成；A6 已补采、通过回放／审查，并由用户接受剩余未实测限制；A5 由用户允许延期独立调查、不阻塞整体开发，严格快照检查本身仍未通过。专用主控正常退出，无活动执行；桌面和隔离 runtime 保留供查看。
 
-后续开发可以推进；原计划的完整验收结论仍应区分「已实测通过」「用户允许延期」「未实测待处理」。正式 worker 能力开放继续作为单独变更处理，接管仍关闭。下一开发单元可按交接顺序准备 U15 的 pi／omp／opencode 主控 spike 清单，清单完成后由用户执行真实验收，再定案实现。
+下一步可以准备 U15 的 pi／omp／opencode 主控 spike 清单，按交接要求清单完成后交由用户执行真实验收，再定案实现。正式 Codex worker 能力开放仍需单独变更，接管继续关闭；本轮未推送或部署。

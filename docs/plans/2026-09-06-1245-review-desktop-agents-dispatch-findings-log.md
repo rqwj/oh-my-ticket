@@ -4801,3 +4801,13 @@ README 已按当前能力标明 worker 准备完成但未开放，不把 U15 的
 A5 前后快照发现 98 个非例外变化路径，auth.json／config.toml 元数据未变，8 个验收会话均只匹配隔离目录；其中 1 条变化路径已与当前宿主对话会话记录对应，其余未逐项归因。用户明确决定本项不阻塞整体开发，后续单独安排测试寻找原因，跟踪为 **C5-FOLLOWUP-A5（延期调查、开发非阻塞）**。保留原差异与未通过结论，不将延期等同通过，不停止其他任务或覆盖原证据。
 
 A6 未捕获形状仍待接受／补采，未包含在本次 A5 延期决定中。正式 Codex worker 能力开放与接管仍未变更。本轮仅更新交接／证据／待办文档，不改生产行为；下一步可以按原交接准备 U15 spike 清单。
+
+## §160 — 2026-12-01 U14A C5 A6 真实事件补采与验收接受
+
+用户要求继续处理 A6 后，本轮在现有隔离候选通过公开 CLI 派发 `TICKET-0009`／`RUN-0010`／`exec-35634-1`，模型 gpt-6.2-sol，退出码 0，工单／item done、Run completed。限时 300 秒；仅临时请求隔离 CLI 的详细思考摘要、高 reasoning effort 与缓存搜索，沙箱／审批边界未改，结束后配置逐字节恢复。
+
+真实补齐 reasoning completed 两条、file_change 开始／完成配对、web_search 开始／完成，以及 status=failed、error=null、错误在 result.content 的 MCP 结果。统一事件流与桌面 Agent 9 已实际核对思考正文、补丁结果和 NOT_FOUND；搜索按已有设计保留清洗后最多 400 字符的 Raw 诊断，非完整 JSON／搜索卡片。
+
+24 行脱敏结构投影保存在 `fixtures/harness/codex/0.171.0/a6-redacted.jsonl`，保留原始 basename／一基行号；任意文本与 ID 替换，MCP 参数／结构正文清空。与旧 C0 的 119 行一起回放：parse_line 与 parse_line_auto 一致，明确解释搜索 Raw，143 行通过。omt-harness **100 passed / 0 failed / 2 existing ignored**；全仓 fmt 与该 crate all-targets Clippy -D warnings 通过。三份简化检查完成，正式五上下文本地审查 complete／Ready to merge、0 actionable，回执 `20261201-191734-f22a315e`；三项可选回放断言加固见真机记录，现有 adapter 精确映射单元覆盖不变。未运行外部跨模型／认证重试。
+
+用户明确选择「记录剩余未实测限制，接受本轮 A6 验收」。item.updated、部分 started、未提供的计划／未启用的协作、completed-only patch、空文本、异常 Raw 和 error 后成功序列等继续标为未实测；接受不等同捕获。A6 按此边界收口，A5 继续按 §159 独立延期调查、不阻塞整体开发。原 Codex 主控经 /exit 正常退出，9 个 agent 最新执行 active=0；桌面／runtime 保留查看。正式 worker／接管闸门未变更，未推送或部署。完整样本索引、用户决定与证据见 [C5 真机记录](2026-12-01-codex-worker-c5-live-acceptance.md)。

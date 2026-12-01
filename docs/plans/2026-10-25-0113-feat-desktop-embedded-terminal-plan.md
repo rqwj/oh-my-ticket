@@ -1090,6 +1090,8 @@ CM6 证实需要时，本单元还调整 `apps/desktop/src/terminalKeymap.ts` �
 
 **Verification**：crate 测试通过；手工让主 agent 派发一个 codex 子 agent，查看只读 transcript；用不可用的模型派发，显示 failed 并写明错误。记录 codex 版本。
 
+**2026-12-01 验收结论**：Codex worker 的 headless 派发、失败模型与同 Run 重试、同会话续跑、只读 transcript、用户停止与后台存活、MCP 注入和受限操作均已在专用候选完成 M1–M13 验证；版本 0.171.0，M3 的真实配置采用用户批准的兼容副本，保留原样严格配置失败证据。A6 新增真实思考、补丁、搜索和 MCP 失败样本，143 行历史／当前结构回放及 omt-harness 100 项测试通过；未实测形状由用户明确接受并保留记录。A5 严格元数据检查未通过，用户决定转为不阻塞开发的独立复验待办 C5-FOLLOWUP-A5，不将延期标为通过。原主控正常退出、无活动执行，专用桌面／runtime 保留查阅。完整边界与证据见 [C5 真机验收记录](2026-12-01-codex-worker-c5-live-acceptance.md) 和 findings log §160。正式 worker 能力开放为后续单独变更，接管未开放；可以继续准备 U15 spike 清单。
+
 ### U15. pi / omp / opencode 主 agent 终端
 
 **Goal**：另外三个 harness 也能作为主 agent 运行在内嵌终端里，支持重连、恢复和接管。
