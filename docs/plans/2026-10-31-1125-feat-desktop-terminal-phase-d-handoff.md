@@ -4,6 +4,8 @@
 
 **2026-11-22 范围更新（用户指定）**：真实 Claude 验收先从当前 U19 排除，以真实 Codex 主控与 Pi 完成闭环，不再要求第二种真实 worker。保留既有 Claude 能力和自动化回归，本轮不启动真实 Claude，也不把排除项写为通过。历史进度按原日期保留，当前剩余项以 [U19 工作进度](2026-11-19-u19-work-progress.md#当前范围与剩余工作2026-11-22)为准。
 
+**2026-12-01 进度与用户决定**：U14A C3／C4／C5 自动化和 M1–M13 真机场景已完成（M3 为用户批准的兼容配置副本）；用量标签问题已修复并经用户界面复验。A5 默认 Codex home 的元数据差异已由用户决定转为不阻塞整体开发的独立复验待办 `C5-FOLLOWUP-A5`，不应再要求先查清该项才能继续开发；严格检查本身未通过。A6 的未实测事件仍单独跟踪，正式 worker／接管尚未开放。当前证据与独立待办见 [C5 真机验收记录](2026-12-01-codex-worker-c5-live-acceptance.md)。下一开发单元可先准备 U15 spike 清单，遵守下文“清单写完就停下”的边界。
+
 - 分支：继续现有 `feat/desktop-terminal-phase-d`；该分支原从 phase-c 的 `a7ea84e` 建立。B、C 的 PR 由用户另行处理，不要动这两个分支。保留当前未提交的 §146 评审与 C2 补充，不重建或覆盖它们。
 - 需求与设计：`docs/plans/2026-10-25-0113-feat-desktop-embedded-terminal-plan.md`，U14、U14A、U15 按单元标题查找。
 - 问题原文：`docs/plans/2026-09-06-1245-review-desktop-agents-dispatch-findings-log.md` 的台账。动手前先读对应行，本文只写取舍。

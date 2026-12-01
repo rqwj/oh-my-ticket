@@ -4793,3 +4793,11 @@ A2 只重放了 stdout。stderr 走另一条路，见 F-TERM-219。
 证据汇总 `/private/tmp/omt-c5-verification.json`，最终 Rust `/private/tmp/omt-c5-workspace-recheck.log`、候选正向 `/private/tmp/omt-c5-candidate-public-verified.log`、副本唯一差异与 binary SHA256 `/private/tmp/omt-c5-candidate-manifest.json`；审查 `/tmp/compound-engineering-501/ce-code-review/20261124-161138-5de3d686/`。凭据环境在验证启动器中按白名单剔除，所有执行夹具和策略调整仅使用临时目录；没有运行真实 harness、GUI 或默认／U19 验收环境，也未执行 A5 默认 home 元数据快照。
 
 README 已按当前能力标明 worker 准备完成但未开放，不把 U15 的独立验收写为已完成。接下来由专用验收 session 使用受控候选版完成 A5、M1–M13，记录实际版本、配置兼容性与未捕获形状的处理／接受结论；通过后才单独开放正式 worker，接管继续关闭。未部署、未推送，运行数据与候选二进制不进入提交。
+
+## §159 — 2026-12-01 U14A C5 真机验证与 A5 独立待办
+
+专用隔离候选的 M1–M13 已完成；M3 原样真实配置在严格模式初始化失败，用户批准去掉未知 feature 的兼容副本后实际派发通过，失败证据保留。M4 发现的累计用量标签 P2 已由 `c27144e` 修复，桌面 477/477、德语区域回归 6/6、独立审查和用户历史记录显示复验通过；打包依赖对齐见 `0060c17`。真机证据及边界见 [C5 真机验收记录](2026-12-01-codex-worker-c5-live-acceptance.md)。
+
+A5 前后快照发现 98 个非例外变化路径，auth.json／config.toml 元数据未变，8 个验收会话均只匹配隔离目录；其中 1 条变化路径已与当前宿主对话会话记录对应，其余未逐项归因。用户明确决定本项不阻塞整体开发，后续单独安排测试寻找原因，跟踪为 **C5-FOLLOWUP-A5（延期调查、开发非阻塞）**。保留原差异与未通过结论，不将延期等同通过，不停止其他任务或覆盖原证据。
+
+A6 未捕获形状仍待接受／补采，未包含在本次 A5 延期决定中。正式 Codex worker 能力开放与接管仍未变更。本轮仅更新交接／证据／待办文档，不改生产行为；下一步可以按原交接准备 U15 spike 清单。
