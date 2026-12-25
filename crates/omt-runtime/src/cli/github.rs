@@ -65,15 +65,15 @@ pub(super) fn parse(globals: &GlobalArgs, argv: &[String]) -> CliResult<Value> {
             "--ticket" => "nodeId",
             "--code-dir" => "codeDir",
             "--confirm" => "confirm",
-            "--stdin" if !stdin && action == "localize" => {
+            "--stdin" if !stdin && matches!(action.as_str(), "localize" | "plan") => {
                 stdin = true;
                 continue;
             }
             _ if !token.starts_with('-') => {
-                let key = if matches!(action.as_str(), "configure" | "disable") {
-                    "repository"
-                } else {
-                    "reference"
+                let key = match action.as_str() {
+                    "configure" | "disable" | "inbox" => "repository",
+                    "run" | "discard" | "status" | "stop" => "previewId",
+                    _ => "reference",
                 };
                 if request.get(key).is_some() {
                     return Err(usage_err("github: 参数重复"));
@@ -95,6 +95,12 @@ pub(super) fn parse(globals: &GlobalArgs, argv: &[String]) -> CliResult<Value> {
                     .filter(|value| !value.starts_with("--"))
                     .ok_or_else(|| usage_err("github: 缺少参数值"))?)
             };
+    }
+    if action == "plan" {
+        if !stdin {
+            return Err(usage_err("github plan: 使用 --stdin 输入派工范围 JSON"));
+        }
+        request["spec"] = stdin_json()?;
     }
     if action == "localize" {
         if !stdin {

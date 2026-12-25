@@ -684,6 +684,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
         "github/link",
         "github/sync",
         "github/plan",
+        "github/discard",
         "github/confirm",
         "github/attempt",
     ];
@@ -701,7 +702,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
         assert_eq!(entry["since"], "v1", "seed entries all land in v1");
         seen.insert(action.to_string(), class.to_string());
     }
-    assert_eq!(entries.len(), 33, "seed matrix covers all v1 methods");
+    assert_eq!(entries.len(), 34, "seed matrix covers all v1 methods");
 
     for action in expected_agent {
         assert_eq!(seen[*action], "agent_available", "{action}");
@@ -715,7 +716,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     for action in expected_human {
         assert_eq!(seen[*action], "human_administrative", "{action}");
     }
-    assert_eq!(seen.len(), 33, "no duplicate actions in the matrix");
+    assert_eq!(seen.len(), 34, "no duplicate actions in the matrix");
 
     // GitHub actions remain disjoint from administrative and agent actions.
     let reg = registry();
@@ -770,6 +771,11 @@ fn every_documented_method_has_params_and_result_defs() {
         ("github/link", "GitHubLinkParams", "GitHubLinkResult"),
         ("github/sync", "GitHubSyncParams", "GitHubSyncResult"),
         ("github/plan", "GitHubPlanParams", "GitHubPlanResult"),
+        (
+            "github/discard",
+            "GitHubDiscardParams",
+            "GitHubDiscardResult",
+        ),
         (
             "github/confirm",
             "GitHubConfirmParams",

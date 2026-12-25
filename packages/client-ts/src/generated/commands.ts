@@ -1152,6 +1152,26 @@ export interface GitHubPlanResult {
   [k: string]: unknown;
 }
 /**
+ * Method github/discard. Revoke an unspent local plan without touching an existing attempt.
+ */
+
+/**
+ * Method github/discard. Revoke an unspent local plan without touching an existing attempt.
+ */
+export interface GitHubDiscardParams {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  previewId: string;
+  [k: string]: unknown;
+}
+
+export interface GitHubDiscardResult {
+  discarded: boolean;
+  [k: string]: unknown;
+}
+/**
  * Method github/confirm. Consume once, atomically with a dedicated Run and Ticket. A replay returns created=false.
  */
 

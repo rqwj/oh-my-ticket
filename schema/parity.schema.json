@@ -74,6 +74,7 @@
           { "action": "github/link", "classification": "local_operator", "summary": "Create, link, refresh or detach one Ticket.", "since": "v1" },
           { "action": "github/sync", "classification": "local_operator", "summary": "Record a complete ready inbox or revoke stale snapshots on explicit refresh.", "since": "v1" },
           { "action": "github/plan", "classification": "local_operator", "summary": "Preview one bounded Pi assignment without launching it.", "since": "v1" },
+          { "action": "github/discard", "classification": "local_operator", "summary": "Discard one unspent local plan.", "since": "v1" },
           { "action": "github/confirm", "classification": "local_operator", "summary": "Consume one local approval and reserve a single-member Run.", "since": "v1" },
           { "action": "github/attempt", "classification": "local_operator", "summary": "Check, stop or advance a dedicated execution with fenced evidence.", "since": "v1" }
         ]

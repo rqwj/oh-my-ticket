@@ -752,6 +752,20 @@
       },
       "required": ["preview"]
     },
+    "GitHubDiscardParams": {
+      "type": "object",
+      "description": "Method github/discard. Revoke an unspent local plan without touching an existing attempt.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}
+      },
+      "required": ["homeId", "previewId"]
+    },
+    "GitHubDiscardResult": {
+      "type": "object",
+      "properties": {"discarded": {"type": "boolean"}},
+      "required": ["discarded"]
+    },
     "GitHubConfirmParams": {
       "type": "object",
       "description": "Method github/confirm. Consume once, atomically with a dedicated Run and Ticket. A replay returns created=false.",

@@ -68,6 +68,13 @@ GITHUB (explicit --home PATH|ID, local operator only, reads via gh on github.com
   github accept --ticket TICKET_ID --confirm RECEIPT
   github unlink --ticket TICKET_ID [--confirm]
   github localize --ticket TICKET_ID --stdin [--confirm]   (JSON title and body)
+  github inbox OWNER/REPO            (manual read of open Issues labeled omt:ready)
+  github plan OWNER/REPO#42 --stdin  (or: plan --ticket TICKET_ID --stdin)
+      JSON: goal, paths, check, maxDurationSec and optional model. Pi, patch only.
+  github discard PREVIEW_ID
+  github run PREVIEW_ID --confirm
+  github status PREVIEW_ID
+  github stop PREVIEW_ID --confirm
 
 LOCAL TOOLS (no daemon round-trip for reads; launches obey <runtime-dir>/exec/policy.json):
   harness list

@@ -54,6 +54,19 @@ fn pending(ctx: &Ctx) -> Result<Pending> {
     Ok(book)
 }
 
+pub(in crate::dispatch) fn discard(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    let id = require_str(params, "previewId")?;
+    valid_id(id)?;
+    let mut book = pending(ctx)?;
+    let count = book.items.len();
+    book.items.retain(|p| p.preview_id != id);
+    let discarded = book.items.len() < count;
+    if discarded {
+        store::set_meta(ctx.storage.conn(), PREVIEWS, &encode(&book)?)?;
+    }
+    Ok(json!({"discarded":discarded}))
+}
+
 fn active(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(read_meta(ctx.storage.conn(), ACTIVE)?.unwrap_or_default())
 }

@@ -98,6 +98,7 @@ pub(crate) fn ensure_execution_supported(
     use crate::spec::LaunchMode;
     use harness::HarnessExecution;
     let execution = match (mode, role) {
+        (LaunchMode::GitHub, _) => return Err("请从本地 GitHub 预览确认派工".into()),
         (LaunchMode::Interactive { .. }, ExecRole::Master) => HarnessExecution::InteractiveMaster,
         (LaunchMode::Interactive { .. }, ExecRole::Takeover) => {
             HarnessExecution::InteractiveTakeover
@@ -736,6 +737,29 @@ pub fn spawn_shim(
     exec_id: &str,
     log_path: &Path,
 ) -> Result<u32, String> {
+    spawn_shim_inner(
+        omt_bin,
+        runtime_dir,
+        home_id,
+        agent_id,
+        exec_id,
+        log_path,
+        None,
+    )
+}
+
+/// The proof crosses one anonymous pipe. Block the receiving shim until its
+/// kernel identity has been persisted, so a failed registration cannot launch.
+pub(crate) fn spawn_shim_inner(
+    omt_bin: &Path,
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+    log_path: &Path,
+    proof: Option<&str>,
+) -> Result<u32, String> {
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -745,6 +769,31 @@ pub fn spawn_shim(
         .map_err(|e| format!("open shim log: {e}"))?;
     let log_err = log.try_clone().map_err(|e| format!("dup shim log: {e}"))?;
     let mut cmd = Command::new(omt_bin);
+    if proof.is_some() {
+        // The detached GitHub controller needs local config and the logged-in
+        // gh profile, never CI tokens, model keys or arbitrary shell options.
+        cmd.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "OMT_HOME",
+            "GH_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "NVM_DIR",
+            "NPM_CONFIG_PREFIX",
+            "npm_config_prefix",
+            "PNPM_HOME",
+            "BUN_INSTALL",
+            "XDG_DATA_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
     cmd.arg("--runtime-dir")
         .arg(runtime_dir)
         .args(["exec-shim", home_id, agent_id, exec_id])
@@ -755,7 +804,11 @@ pub fn spawn_shim(
         .env_remove("OMT_MASTER_EXEC")
         .env_remove("OMT_EXEC_ID")
         .env_remove(crate::codex_master::TOKEN_ENV)
-        .stdin(Stdio::null())
+        .stdin(if proof.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(log)
         .stderr(log_err);
     // F-TERM-139：宿主 harness 的会话类环境变量不下传——桌面端若从运行着
@@ -781,10 +834,29 @@ pub fn spawn_shim(
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn exec-shim: {e}"))?;
     let pid = child.id();
+    let registered = if let Some(proof) = proof {
+        let input = child.stdin.take();
+        record_shim_identity(
+            runtime_dir,
+            home_id,
+            agent_id,
+            exec_id,
+            pid,
+            &crate::executor::process_start_identity,
+        )
+        .and_then(|_| {
+            input
+                .ok_or_else(|| "派工确认管道不可用".to_string())?
+                .write_all(proof.as_bytes())
+                .map_err(|_| "派工确认管道中断".to_string())
+        })
+    } else {
+        Ok(())
+    };
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(pid)
+    registered.map(|()| pid)
 }
 
 /// F-EXEC-2：⑧ 身份落档失败时终止刚拉起的 shim（与 spawn 失败同一语义）。

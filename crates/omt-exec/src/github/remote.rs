@@ -523,7 +523,21 @@ fn gh_command(program: &std::ffi::OsStr, path: &str) -> Command {
 }
 
 fn get(path: &str) -> Result<Response, RemoteError> {
-    run(gh_command("gh".as_ref(), path), TIMEOUT)
+    // Finder often omits Homebrew from PATH. Preserve an explicitly
+    // configured PATH first and never resolve gh from a relative directory.
+    let existing = std::env::var("PATH").unwrap_or_default();
+    let augmented = omt_harness::harness::augmented_path();
+    let search = existing
+        .split(':')
+        .chain(augmented.split(':'))
+        .filter(|s| std::path::Path::new(s).is_absolute())
+        .collect::<Vec<_>>()
+        .join(":");
+    let gh =
+        omt_harness::harness::which_binary_in(&search, "gh").ok_or(RemoteError::Unavailable)?;
+    let mut command = gh_command(gh.as_os_str(), path);
+    command.env("PATH", search);
+    run(command, TIMEOUT)
 }
 
 fn run(mut cmd: Command, limit: Duration) -> Result<Response, RemoteError> {

@@ -32,6 +32,8 @@ pub fn ordinary_path(path: &str) -> bool {
             || !component
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || component.starts_with("credentials.")
+            || component.starts_with("secrets.")
             || matches!(
                 component,
                 "node_modules"
@@ -39,6 +41,15 @@ pub fn ordinary_path(path: &str) -> bool {
                     | "id_rsa"
                     | "id_dsa"
                     | "id_ed25519"
+                    | "id_ed25519_sk"
+                    | "id_ecdsa"
+                    | "id_ecdsa_sk"
+                    | "id_xmss"
+                    | "token.txt"
+                    | "token.json"
+                    | "tokens.json"
+                    | "auth.yaml"
+                    | "auth.toml"
                     | "credentials"
                     | "credentials.json"
                     | "auth.json"
@@ -49,9 +60,19 @@ pub fn ordinary_path(path: &str) -> bool {
     }) {
         return false;
     }
-    ![".key", ".p12", ".pfx", ".pem", ".env", ".crt", ".keystore"]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
+    ![
+        ".key",
+        ".p12",
+        ".pfx",
+        ".pem",
+        ".p8",
+        ".jks",
+        ".env",
+        ".crt",
+        ".keystore",
+    ]
+    .iter()
+    .any(|suffix| path.ends_with(suffix))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -220,5 +241,34 @@ impl Attempt {
     pub fn deadline_ms(&self) -> i64 {
         self.created_at_ms
             .saturating_add((self.preview.spec.max_duration_sec as i64).saturating_mul(1000))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_keys_and_common_credential_filenames_are_outside_a_proposal() {
+        for p in [
+            "src/id_ECDSA",
+            "s/credentials.ini",
+            "s/secrets.toml",
+            "DEPLOY.p8",
+            "backup/token.txt",
+            "ci/.ssh/keys",
+            "auth.json",
+            "cert.jks",
+            "abc/.env.local",
+        ] {
+            assert!(!ordinary_path(p), "{p}");
+        }
+        for p in [
+            "src/auth.ts",
+            "src/token.rs",
+            "config.example.toml",
+            "tests/auth.sh",
+        ] {
+            assert!(ordinary_path(p), "{p}");
+        }
     }
 }

@@ -60,7 +60,7 @@ fn every_schema_action_routes_to_a_handler() {
         actions.len(),
         // U5 (R6): +1 for home/declare — bump this LOUDLY whenever the
         // canonical matrix grows so parity additions never slip in silently.
-        33,
+        34,
         "canonical matrix size including local GitHub operators"
     );
 
@@ -190,6 +190,12 @@ fn every_schema_action_routes_to_a_handler() {
         ),
         (
             "github/plan",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/discard",
             "local_operator",
             json!({ "homeId": agent_cred["homes"][0] }),
             "agent",

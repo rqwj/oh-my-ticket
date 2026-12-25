@@ -1,5 +1,7 @@
 //! Shared CLI and desktop controller. Network data is transient. Only a
 //! normalized IssueSource can enter the daemon, even when creating a ticket.
+mod dispatch;
+mod observe;
 use super::remote::{self, IssuePreview, RemoteError};
 use crate::{daemon_link::DaemonLink, local, policy::LaunchOrigin};
 use omt_domain::error::{Problem, Result};
@@ -31,6 +33,10 @@ fn validate(args: &Value) -> Result<&str> {
     let action = required(args, "action")?;
     let allowed: &[&str] = match action {
         "state" => &[],
+        "inbox" => &["repository"],
+        "plan" => &["reference", "nodeId", "spec"],
+        "run" | "stop" => &["previewId", "confirm"],
+        "status" | "discard" => &["previewId"],
         "configure" => &["repository", "codeDir", "parentId", "confirm"],
         "disable" => &["repository", "confirm"],
         "preview" => &["reference", "nodeId", "parentId"],
@@ -59,10 +65,17 @@ fn validate(args: &Value) -> Result<&str> {
             }
             continue;
         }
+        if key == "spec" {
+            dispatch::spec(args)?;
+            continue;
+        }
         let s = required(args, key)?;
         match key.as_str() {
             "nodeId" | "parentId" if !id_matches_pattern(s) => {
                 return Err(invalid("无效的工单 ID"))
+            }
+            "previewId" if s.len() != 24 || !omt_domain::github::dispatch::hex(s) => {
+                return Err(invalid("无效的派工编号"))
             }
             "homeId" if !s.starts_with("h_") || s.contains('/') => {
                 return Err(invalid("无效的工作区 ID"))
@@ -80,18 +93,34 @@ fn validate(args: &Value) -> Result<&str> {
     if matches!(action, "create" | "accept" | "attach") {
         required(args, "confirm")?;
     }
+    if matches!(action, "stop" | "run") && args["confirm"] != true {
+        return Err(invalid("本操作需要显式确认 --confirm"));
+    }
+    if action == "plan"
+        && (args.get("nodeId").is_some() == args.get("reference").is_some()
+            || !args["spec"].is_object())
+    {
+        return Err(invalid(
+            "请给出一个 Issue 引用或已关联的票号，以及本地派工范围",
+        ));
+    }
+    if matches!(action, "run" | "stop" | "status" | "discard") {
+        required(args, "previewId")?;
+    }
     Ok(action)
 }
 
 pub(super) struct Session {
     pub(super) home_id: String,
+    path: PathBuf,
+    kind: String,
     link: DaemonLink,
 }
 
 impl Session {
     fn open(ctx: &local::Ctx, args: &Value) -> Result<Self> {
         let user_home = std::env::var_os("HOME").map(PathBuf::from);
-        let (home_id, path, _) =
+        let (home_id, path, kind) =
             local::resolve_home(ctx, LaunchOrigin::Cli, args, user_home.as_deref(), None)?;
         if args.get("homeId").is_some() && args["homeId"] != home_id {
             return Err(conflict("工作区 ID 已变化"));
@@ -104,7 +133,12 @@ impl Session {
             Some(&home_id),
         )
         .map_err(|e| Problem::new("IO", e))?;
-        Ok(Self { home_id, link })
+        Ok(Self {
+            home_id,
+            path,
+            kind,
+            link,
+        })
     }
     pub(super) fn rpc(&mut self, method: &str, mut params: Value) -> Result<Value> {
         params["homeId"] = json!(self.home_id);
@@ -240,7 +274,7 @@ fn changes(binding: &Value, source: &IssueSource) -> Vec<&'static str> {
 
 // Select by stored identity before refreshing a ticket. For a pasted new
 // repository name, verify that name resolves to a configured ID first.
-fn fetch_issue(args: &Value, state: &Value) -> Result<IssuePreview> {
+fn fetch_issue(session: &mut Session, args: &Value, state: &Value) -> Result<IssuePreview> {
     let (repo, number, expected) = if let Some(reference) = args["reference"].as_str() {
         let loc = parse_issue_ref(reference).map_err(|e| invalid(&e))?;
         let candidates = projects(state)?;
@@ -299,7 +333,8 @@ fn fetch_issue(args: &Value, state: &Value) -> Result<IssuePreview> {
         };
         (repo, source.number, Some(source))
     };
-    let preview = remote::issue(&repo, number).map_err(remote_error)?;
+    let project = by_id(state, &repo.repository_id)?;
+    let preview = session.read_issue(state, &project, &repo, number)?;
     if expected
         .as_ref()
         .is_some_and(|s| !s.same_identity(&preview.source))
@@ -311,7 +346,7 @@ fn fetch_issue(args: &Value, state: &Value) -> Result<IssuePreview> {
 
 impl Session {
     fn link(&mut self, args: &Value, state: &Value) -> Result<Value> {
-        let issue = fetch_issue(args, state)?;
+        let issue = fetch_issue(self, args, state)?;
         let source = &issue.source;
         let project = by_id(state, &source.repository_id)?;
         if !project.enabled || !project.matches(source) {
@@ -382,7 +417,7 @@ impl Session {
 }
 
 /// Entry point for the native desktop and the top-level CLI only. Remote
-/// text is returned to the initiating UI as data; no action starts a worker.
+/// text is returned to the initiating UI as data. Only a confirmed run may start a worker.
 pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
     if ["OMT_EXEC_ID", "OMT_MASTER_EXEC"]
         .iter()
@@ -392,9 +427,20 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
     }
     let action = validate(&args)?;
     let mut session = Session::open(ctx, &args)?;
-    let state = session.rpc("github/state", json!({}))?;
+    let mut query = json!({});
+    if let Some(id) = args.get("previewId") {
+        query["previewId"] = id.clone();
+        if action == "discard" {
+            return session.rpc("github/discard", query);
+        }
+    }
+    let state = session.rpc("github/state", query)?;
     match action {
         "state" => Ok(state),
+        "inbox" => session.inbox(&args, &state),
+        "plan" => session.plan(ctx, &args, &state),
+        "run" => session.run(ctx, &args, &state),
+        "stop" | "status" => session.status(ctx, &state, action == "stop"),
         "configure" | "disable" => session.configure(&args, &state, action == "configure"),
         "unlink" | "localize" => session.offline(&args, &state),
         _ => session.link(&args, &state),

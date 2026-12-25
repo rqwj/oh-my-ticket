@@ -306,6 +306,12 @@ fn run_inner(
     if spec.home_id != home_id || spec.agent_id != agent_id || spec.exec_id != exec_id {
         return Err("spec 与命令行参数不一致".into());
     }
+    if spec.mode == crate::spec::LaunchMode::GitHub || exec_id.starts_with("exec-gh-") {
+        if spec.mode != crate::spec::LaunchMode::GitHub || !exec_id.starts_with("exec-gh-") {
+            return Err("GitHub 派工类型不一致".into());
+        }
+        return crate::github::managed::run(runtime_dir, &spec, opts.stop, keepalive);
+    }
     // Codex's authenticated supervisor resolves its plan exactly once, after
     // login-shell startup, and applies that same snapshot to both children.
     let plan = if spec.harness == "codex" && spec.mode.is_interactive() {

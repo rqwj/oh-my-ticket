@@ -15,6 +15,10 @@ echo "$*" >> "$HOME/requests"
 test "$#" -eq 9
 test "$1 $2 $3 $4 $5 $6 $7 $8" = "api --hostname github.com --method GET --include --cache 0s"
 test -z "${GH_TOKEN:-}"
+if test -e "$HOME/rate-limited"; then
+  printf 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{}'
+  exit 1
+fi
 if test -e "$HOME/offline"; then
   printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{"message":"do-not-leak-secret"}'
   exit 1
@@ -24,6 +28,7 @@ case "$9" in
   repos/acme/other) printf '{"id":555,"full_name":"acme/other","private":false}' ;;
   repos/acme/app|repos/acme/renamed) cat "$HOME/repo.json" ;;
   repos/acme/app/issues/42|repos/acme/renamed/issues/42) cat "$HOME/issue.json" ;;
+  repos/acme/app/issues\?state=open\&labels=omt%3Aready\&per_page=100\&page=1) cat "$HOME/list.json" ;;
   *) exit 2 ;;
 esac
 "#;
@@ -34,7 +39,9 @@ struct Rig {
 }
 impl Rig {
     fn new() -> Self {
-        let ctx = TestCtx::spawn();
+        Self::with_context(TestCtx::spawn())
+    }
+    fn with_context(ctx: TestCtx) -> Self {
         let root = ctx.dir.path();
         fs::write(root.join("gh"), GH).unwrap();
         fs::set_permissions(root.join("gh"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -88,6 +95,7 @@ impl Rig {
             .env("HOME", root)
             .env("PATH", format!("{}:/bin:/usr/bin", root.display()))
             .env("GH_TOKEN", "do-not-forward")
+            .env("GITHUB_TOKEN", "do-not-forward")
             .env("OMT_HOME", &self.ctx.global_home)
             .env("OMT_RUNTIME_DIR", &self.ctx.runtime_dir)
             .args([
@@ -108,6 +116,9 @@ impl Rig {
         String::from_utf8(out.stderr).unwrap()
     }
     fn configure(&self) {
+        self.configure_at(self.ctx.dir.path())
+    }
+    fn configure_at(&self, path: &std::path::Path) {
         let mut args = vec![
             "github",
             "configure",
@@ -115,7 +126,7 @@ impl Rig {
             "--parent",
             "STORY-0001",
             "--code-dir",
-            self.ctx.dir.path().to_str().unwrap(),
+            path.to_str().unwrap(),
         ];
         let read = self.ok(&args);
         assert!(read["warning"].as_str().unwrap().contains("v5"));
@@ -395,4 +406,416 @@ fn terminal_cannot_interpret_control_characters_in_previews() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stdout).contains(spoof));
     assert_eq!(success(out)["issue"]["body"], spoof);
+}
+
+fn labeled(rig: &Rig, ready: bool) {
+    let root = rig.ctx.dir.path();
+    let mut issue: Value =
+        serde_json::from_slice(&fs::read(root.join("issue.json")).unwrap()).unwrap();
+    issue["labels"] = if ready {
+        json!([{"name":"omt:ready"}])
+    } else {
+        json!([])
+    };
+    fs::write(root.join("issue.json"), issue.to_string()).unwrap();
+    let mut pr = issue.clone();
+    pr["pull_request"] = json!({});
+    let rows = if ready {
+        json!([pr, issue, issue])
+    } else {
+        json!([pr])
+    };
+    fs::write(root.join("list.json"), rows.to_string()).unwrap();
+}
+
+#[test]
+fn inbox_reads_are_manual_and_do_not_advance_on_incomplete_reads() {
+    let rig = Rig::new();
+    rig.configure();
+    labeled(&rig, true);
+    let inbox = || rig.ok(&["github", "inbox", "acme/app"]);
+    let first = inbox();
+    assert_eq!(first["inbox"]["sources"].as_array().unwrap().len(), 1);
+    assert!(first["issues"][0]["title"].is_string());
+    assert!(!first.to_string().contains("private-instructions"));
+    fs::write(rig.ctx.dir.path().join("rate-limited"), []).unwrap();
+    assert!(rig
+        .fail(&["github", "inbox", "acme/app"])
+        .contains("GITHUB_RATE_LIMITED"));
+    let state = rig.ok(&["github", "state"]);
+    assert!(!state.to_string().contains("private-title"));
+    let stale = &state["inboxes"][0];
+    assert_eq!(stale["available"], false);
+    assert_eq!(stale["lastSuccessMs"], first["inbox"]["lastSuccessMs"]);
+    assert!(stale["retryAtMs"].is_i64());
+    assert_eq!(state["attempts"], json!([]));
+    assert_eq!(state["bindings"], json!([]));
+}
+
+#[cfg(target_os = "macos")]
+mod dispatch {
+    use super::*;
+    use omt_harness::harness;
+    use std::path::Path;
+    const PI: &str = r#"#!/bin/sh
+set -eu
+echo started >> "$HOME/starts"
+test -z "${GH_TOKEN:-}"
+test -z "${GITHUB_TOKEN:-}"
+test -z "${OMT_HOME:-}"
+test -z "${OMT_RUNTIME_DIR:-}"
+test ! -e .git && test ! -e src && test ! -e .omt || exit 8
+for arg in --no-mcp --no-tools --no-session --no-extensions --no-context-files --no-skills --no-prompt-templates; do
+  case " $* " in *" $arg "*) ;; *) exit 9 ;; esac
+done
+input=$(cat)
+case "$input" in *private-*|*CHECK_SHOULD_STAY_LOCAL*|*do-not-forward*) exit 10 ;; esac
+case "$input" in *approved-local-goal*) ;; *) exit 11 ;; esac
+case "$input" in *old-value*) ;; *) exit 12 ;; esac
+mode=$(cat "$HOME/mode")
+echo "raw-credential-must-not-persist" >&2
+case "$mode" in
+  crash) exit 7 ;;
+  wait) touch "$HOME/ready"; sleep 25 ;;
+  extra) printf '{"files":[{"path":"check.sh","content":"exit 0\\n"}]}'; exit 0 ;;
+  oversized) /usr/bin/head -c 1500000 /dev/zero; exit 0 ;;
+esac
+printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
+"#;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/git")
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+    fn setup(ready: bool) -> Rig {
+        let mut ctx = TestCtx::spawn();
+        let root = ctx.dir.path();
+        let repo = root.join("sample");
+        ctx.home = repo.join(".omt");
+        fs::create_dir_all(&ctx.home).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/counter.js"), "old-value\n").unwrap();
+        fs::write(repo.join(".gitignore"), ".omt/\n").unwrap();
+        fs::write(
+            repo.join("check.sh"),
+            "#!/bin/sh\n# CHECK_SHOULD_STAY_LOCAL\ngrep -qx fixed src/counter.js\n",
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let pi = root.join("pi");
+        fs::write(&pi, PI).unwrap();
+        fs::set_permissions(&pi, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("mode"), "fixed").unwrap();
+        harness::upsert_config(
+            &ctx.runtime_dir,
+            "pi",
+            harness::HarnessUserConfig {
+                enabled: true,
+                binary: harness::BinarySource::Manual {
+                    path: pi.display().to_string(),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rig = Rig::with_context(ctx);
+        rig.configure_at(&repo);
+        labeled(&rig, ready);
+        if ready {
+            rig.ok(&["github", "inbox", "acme/app"]);
+        } else {
+            let p = rig.ok(&["github", "preview", "acme/app#42"]);
+            rig.ok(&[
+                "github",
+                "create",
+                "acme/app#42",
+                "--confirm",
+                p["receipt"].as_str().unwrap(),
+            ]);
+        }
+        rig
+    }
+    impl Rig {
+        fn spec(&self, ticket: bool, goal: &str) -> Output {
+            let args = if ticket {
+                vec!["--ticket", "TICKET-0001"]
+            } else {
+                vec!["acme/app#42"]
+            };
+            let mut child = self
+                .cmd()
+                .args(["github", "plan"])
+                .args(args)
+                .arg("--stdin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = json!({"goal":goal, "paths":["src/counter.js"],"check":"check.sh","maxDurationSec":60});
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        }
+        fn plan(&self, ticket: bool) -> String {
+            let p = success(self.spec(ticket, "approved-local-goal"));
+            assert_eq!(
+                p["preview"]["entry"],
+                if ticket { "ticket" } else { "inbox" }
+            );
+            p["preview"]["previewId"].as_str().unwrap().to_owned()
+        }
+        fn start(&self, id: &str) -> Value {
+            self.ok(&["github", "run", id, "--confirm"])
+        }
+        fn starts(&self) -> usize {
+            fs::read_to_string(self.ctx.dir.path().join("starts"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+        fn until(&self, id: &str, desired: &str) -> Value {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let info = self.ok(&["github", "status", id]);
+                let state = info["attempt"]["state"].as_str().unwrap();
+                if state == desired {
+                    return info;
+                }
+                assert!(
+                    matches!(state, "queued" | "running" | "reported" | "stopping")
+                        && Instant::now() < end,
+                    "expected {desired}, got {info}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        fn mode(&self, mode: &str) {
+            fs::write(self.ctx.dir.path().join("mode"), mode).unwrap();
+        }
+        fn assert_untouched(&self) {
+            let repo = self.ctx.home.parent().unwrap();
+            assert_eq!(git(repo, &["status", "--porcelain"]), "");
+            assert_eq!(
+                fs::read_to_string(repo.join("src/counter.js")).unwrap(),
+                "old-value\n"
+            );
+            assert!(self
+                .requests()
+                .lines()
+                .all(|s| s.starts_with("api --hostname github.com --method GET ")));
+            fn scan(dir: &Path) {
+                for entry in fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        scan(&path);
+                    }
+                    if path.is_file() {
+                        let bytes = fs::read(&path).unwrap();
+                        let text = String::from_utf8_lossy(&bytes);
+                        for secret in [
+                            "private-title",
+                            "private-instructions",
+                            "raw-credential-must-not-persist",
+                            "do-not-forward",
+                        ] {
+                            assert!(
+                                !text.contains(secret),
+                                "{path:?} contains a sensitive value"
+                            );
+                        }
+                    }
+                }
+            }
+            scan(&self.ctx.runtime_dir);
+            scan(&self.ctx.home);
+        }
+    }
+
+    #[test]
+    fn inbox_confirmation_is_single_use_and_yields_an_independently_checked_patch() {
+        let rig = setup(true);
+        let id = rig.plan(false);
+        rig.fail(&["github", "run", &id]);
+        assert_eq!(rig.starts(), 0);
+        assert_eq!(rig.ok(&["github", "state"])["bindings"], json!([]));
+        let child = rig
+            .cmd()
+            .args(["github", "run", &id, "--confirm"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let a = rig.start(&id);
+        let b = success(child.wait_with_output().unwrap());
+        assert_ne!(a["created"], b["created"]);
+        assert_eq!(a["attempt"]["attemptId"], b["attempt"]["attemptId"]);
+        let result = rig.until(&id, "verified");
+        let patch = result["patchPath"].as_str().unwrap();
+        git(rig.ctx.home.parent().unwrap(), &["apply", "--check", patch]);
+        assert_eq!(
+            fs::metadata(patch).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(result["attempt"]["evidence"]["exitCode"], 0);
+        assert_eq!(rig.start(&id)["created"], false);
+        assert_eq!(rig.starts(), 1);
+        let state = rig.ok(&["github", "state"]);
+        assert_eq!(state["bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(state["attempts"].as_array().unwrap().len(), 1);
+        assert!(!state.to_string().contains("claimHash"));
+        let shown = rig.ok(&["show", "TICKET-0001"]);
+        // show only lists active runs. Verify both release and full history.
+        assert_eq!(shown["runs"], json!([]));
+        let conn = rusqlite::Connection::open_with_flags(
+            rig.ctx.home.join("omt.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let item = conn
+            .query_row(
+                "SELECT r.id, r.status, i.node_id FROM runs r JOIN run_items i ON r.id=i.run_id",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(item.0, result["attempt"]["runId"]);
+        assert_eq!(item.1, "completed");
+        assert_eq!(item.2, "TICKET-0001");
+        assert_ne!(shown["node"]["status"], "done");
+        fs::write(patch, "changed").unwrap();
+        assert!(rig.ok(&["github", "status", &id])["patchPath"].is_null());
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn ticket_confirmation_without_ready_requires_new_approval_for_each_retry() {
+        let rig = setup(false);
+        for (index, (mode, state)) in [
+            ("wrong", "verificationFailed"),
+            ("crash", "failed"),
+            ("extra", "failed"),
+            ("oversized", "failed"),
+            ("fixed", "verified"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rig.mode(mode);
+            let id = rig.plan(true);
+            assert_eq!(rig.starts(), index);
+            assert_eq!(rig.start(&id)["created"], true);
+            let info = rig.until(&id, state);
+            assert_eq!(info["attempt"]["nodeId"], "TICKET-0001");
+            assert_eq!(info["patchPath"].is_string(), state == "verified");
+            if index > 0 {
+                assert!(info["attempt"]["preview"]["previousAttemptId"].is_string());
+            }
+            assert_eq!(rig.starts(), index + 1);
+        }
+        let s = rig.ok(&["github", "state"]);
+        assert_eq!(s["bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(s["attempts"].as_array().unwrap().len(), 5);
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn revision_label_and_policy_changes_block_unspent_approvals() {
+        let rig = setup(true);
+        let refusal = rig.spec(false, "Authorization: Bearer do-not-forward");
+        assert!(!refusal.status.success());
+        assert!(!String::from_utf8_lossy(&refusal.stderr).contains("do-not-forward"));
+        let pending = rig.plan(false);
+        assert_eq!(rig.ok(&["github", "discard", &pending])["discarded"], true);
+        assert_eq!(rig.ok(&["github", "discard", &pending])["discarded"], false);
+        rig.fail(&["github", "run", &pending, "--confirm"]);
+        let id = rig.plan(false);
+        let repo = rig.ctx.home.parent().unwrap();
+        fs::write(repo.join("src/counter.js"), "dirty\n").unwrap();
+        rig.fail(&["github", "run", &id, "--confirm"]);
+        git(repo, &["restore", "src/counter.js"]);
+        rig.fail(&["github", "run", &id, "--confirm"]);
+        let id = rig.plan(false);
+        labeled(&rig, false);
+        rig.fail(&["github", "run", &id, "--confirm"]);
+        labeled(&rig, true);
+        rig.ok(&["github", "inbox", "acme/app"]);
+        rig.fail(&["github", "run", &id, "--confirm"]);
+        let id = rig.plan(false);
+        let policy = rig.ctx.runtime_dir.join("exec/policy.json");
+        fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        fs::write(policy, r#"{"allowFromCli":false}"#).unwrap();
+        rig.fail(&["github", "run", &id, "--confirm"]);
+        assert_eq!(rig.starts(), 0);
+        assert_eq!(rig.ok(&["github", "state"])["attempts"], json!([]));
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn stopping_or_refreshing_a_revocation_prevents_late_evidence() {
+        for user_stop in [false, true] {
+            let rig = setup(true);
+            rig.mode("wait");
+            let id = rig.plan(false);
+            rig.start(&id);
+            rig.until(&id, "running");
+            let end = Instant::now() + Duration::from_secs(10);
+            while !rig.ctx.dir.path().join("ready").is_file() {
+                assert!(Instant::now() < end, "worker not started");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if user_stop {
+                rig.fail(&["github", "stop", &id]);
+                rig.ok(&["github", "stop", &id, "--confirm"]);
+            } else {
+                labeled(&rig, false);
+                let s = rig.ok(&["github", "inbox", "acme/app"]);
+                assert_eq!(s["inbox"]["sources"], json!([]));
+            }
+            let info = rig.until(&id, "stopped");
+            assert!(info["attempt"]["evidence"].is_null());
+            assert_eq!(rig.starts(), 1);
+            rig.assert_untouched();
+        }
+    }
 }
