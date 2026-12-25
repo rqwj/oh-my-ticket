@@ -171,6 +171,54 @@ describe('credential renewal', () => {
     expect(fx.connections).toBe(2)
   })
 
+  it('keeps each home and listener live across reconnect and out-of-order disposal', async () => {
+    const fx = await fixture({ reconnect: { initialDelayMs: 1, maxDelayMs: 1 } })
+    let cursor = 0
+    fx.accept = (r, reply, _reject, socket) => {
+      if (r.method === 'events/resume') return reply({ cursor: r.params.cursor, events: [] })
+      // Send before the reply so awaiting the call is a deterministic barrier.
+      cursor++
+      for (const homeId of ['A', 'B', 'unknown']) {
+        socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'omt/event', params: { homeId, cursor } }) + '\n')
+      }
+      reply('ok')
+    }
+    const first: number[] = []
+    const second: number[] = []
+    const other: number[] = []
+    const off = fx.client.events('A', e => first.push(e.cursor))
+    const offB = fx.client.events('B', e => other.push(e.cursor))
+    const offSecond = fx.client.events('A', e => second.push(e.cursor))
+    await fx.client.call('node/list')
+    expect([first, second, other]).toEqual([[1], [1], [1]])
+    off()
+    off()
+    await fx.client.forceReconnect()
+    await fx.client.call('node/list')
+    offSecond()
+    await fx.client.call('node/list')
+    offB()
+    await fx.client.call('node/list')
+    expect([first, second, other]).toEqual([[1], [1, 2], [1, 2, 3]])
+  })
+
+  it('does not deliver a page or request another after unsubscribing during replay', async () => {
+    const fx = await fixture()
+    const pending = deferred<Reply>()
+    fx.accept = (r, reply) => {
+      if (r.method === 'events/resume') pending.resolve(reply)
+      else reply('ok')
+    }
+    const received: number[] = []
+    const off = fx.client.events('A', event => received.push(event.cursor))
+    const reply = await pending.promise
+    off()
+    reply({ cursor: 500, events: Array.from({ length: 500 }, (_, i) => ({ homeId: 'A', cursor: i + 1 })) })
+    await fx.client.call('node/list')
+    expect(received).toEqual([])
+    expect(fx.calls.filter(r => r.method === 'events/resume')).toHaveLength(1)
+  })
+
   it('keeps subscription notifications flowing across renewal', async () => {
     const fx = await fixture()
     const subscribed = deferred<Socket>()

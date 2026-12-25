@@ -143,9 +143,13 @@ export class OmtClient {
   private closedByCaller = false
   private reconnecting = false
   private reconnectAttempt = 0
-  /** Active events() subscriptions replayed from their cursor after a
-   *  reconnect completes. */
-  private readonly resubscribers = new Set<() => void>()
+  /** Each events() call owns its cursor, including listeners on the same home. */
+  private readonly subscriptions = new Set<{
+    homeId: string
+    notify: (event: EventEnvelope) => void
+    resume: () => void
+    dispose: () => void
+  }>()
 
   constructor(options: ClientOptions = {}) {
     this.options = options
@@ -288,9 +292,12 @@ export class OmtClient {
     this.transport = await Transport.connect(descriptor.endpoint, {
       requestTimeoutMs: this.options.requestTimeoutMs,
       onNotification: (method, params) => {
-        // Stable routing lambda: events() swaps `notificationBridge` under
-        // it, so subscriptions attach without reconnecting.
-        this.notificationBridge?.(method, params)
+        if (method !== 'omt/event') return
+        const event = params as EventEnvelope
+        // A listener may subscribe or dispose while handling this frame.
+        for (const sub of [...this.subscriptions]) {
+          if (event?.homeId === sub.homeId) sub.notify(event)
+        }
       },
       onClose: () => {
         this.handshakeResult = null
@@ -342,9 +349,9 @@ export class OmtClient {
                 /* a broken listener must not break reconnection */
               }
             }
-            for (const resubscribe of [...this.resubscribers]) {
+            for (const sub of [...this.subscriptions]) {
               try {
-                resubscribe()
+                sub.resume()
               } catch {
                 /* a broken listener must not block the others */
               }
@@ -512,7 +519,6 @@ export class OmtClient {
     if (!this.transport) {
       throw new Error('client not connected; call connect() first')
     }
-    const transport = this.transport
     let lastCursor = options.since ?? 0
     let disposed = false
     let resuming = false
@@ -535,7 +541,8 @@ export class OmtClient {
     }
 
     const resume = async (): Promise<void> => {
-      if (disposed || resuming) {
+      if (disposed) return
+      if (resuming) {
         pendingTail = true
         return
       }
@@ -546,14 +553,16 @@ export class OmtClient {
             'events/resume',
             { homeId, cursor: lastCursor, limit: 500 },
           )
+          if (disposed) return
           for (const envelope of page.events ?? []) deliver(envelope)
+          if (disposed) return
           const nextCursor = typeof page.cursor === 'number' ? Math.max(page.cursor, lastCursor) : lastCursor
           if ((page.events?.length ?? 0) === 0 && nextCursor === lastCursor) break
           lastCursor = nextCursor
           if ((page.events?.length ?? 0) < 500) break
         }
       } catch (error) {
-        options.onError?.(error instanceof Error ? error : new Error(String(error)))
+        if (!disposed) options.onError?.(error instanceof Error ? error : new Error(String(error)))
       } finally {
         resuming = false
         if (pendingTail && !disposed) {
@@ -563,37 +572,22 @@ export class OmtClient {
       }
     }
 
-    const notificationHandler = (method: string, params: unknown): void => {
-      if (method !== 'omt/event') return
-      const envelope = params as EventEnvelope
-      if (!envelope || envelope.homeId !== homeId) return
-      deliver(envelope)
-      void resume()
+    const subscription = {
+      homeId,
+      notify: (event: EventEnvelope) => {
+        deliver(event)
+        void resume()
+      },
+      resume: () => { void resume() },
+      dispose: () => {
+        disposed = true
+        this.subscriptions.delete(subscription)
+      },
     }
-
-    const previousNotificationHandler = this.notificationBridge
-    this.notificationBridge = notificationHandler
-    // U5c: after an automatic reconnect, replaying resume() re-pages from
-    // lastCursor (no gap) AND re-attaches the live server subscription the
-    // dead connection used to hold.
-    const resubscribe = (): void => {
-      if (!disposed && this.transport !== null) void resume()
-    }
-    this.resubscribers.add(resubscribe)
+    this.subscriptions.add(subscription)
     void resume()
-
-    return () => {
-      disposed = true
-      this.resubscribers.delete(resubscribe)
-      if (this.notificationBridge === notificationHandler) {
-        this.notificationBridge = previousNotificationHandler
-      }
-      void transport
-    }
+    return subscription.dispose
   }
-
-  /** Single-notification bridge wired at connect(); see events(). */
-  private notificationBridge: ((method: string, params: unknown) => void) | null = null
 
   /**
    * Drop the live connection so the reconnect loop performs a FRESH
@@ -624,7 +618,7 @@ export class OmtClient {
    *  Stops the automatic reconnect loop. */
   close(): void {
     this.closedByCaller = true
-    this.resubscribers.clear()
+    for (const sub of this.subscriptions) sub.dispose()
     this.handshakeResult = null
     this.transport?.end()
     this.transport = null
