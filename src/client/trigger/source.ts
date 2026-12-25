@@ -91,6 +91,7 @@ export interface RpcCaller {
 export type RpcResultLike = { ok: true; value: unknown } | { ok: false; error: { message: string } }
 
 interface GetResult {
+  readonly executionRestricted?: boolean
   readonly node: { id: string; type: NodeSummary['type']; title: string; status: NodeSummary['status']; archived: boolean; priority: number; path: string }
   readonly parent?: NodeSummary
   readonly children: readonly NodeSummary[]
@@ -233,7 +234,9 @@ export function createTicketSource(
           // Serialization failure blocks the send (contract) — surface why.
           throw new Error(t('serialize.failed', { ref, message: result.error.message }))
         }
-        const { node, parent, children, body } = result.value as GetResult
+        const data = result.value as GetResult
+        if (data.executionRestricted) throw new Error(t('doc.executionRestricted'))
+        const { node, parent, children, body } = data
         // The reference survived into a submitted message — it is related to
         // this session's upcoming turn.
         onSerialized?.(sessionId, { id: node.id, type: node.type, title: node.title, status: node.status, archived: node.archived, priority: node.priority })

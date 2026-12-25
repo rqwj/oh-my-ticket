@@ -79,6 +79,16 @@ describe('/omt execute endpoint', () => {
     await fixture.stop()
   })
 
+  it('refuses a same-id fallback when the originating workspace has disappeared', async () => {
+    const result = await handler('execute', { id: epicId, sessionId: 's1', expectedHome: fixture.workspaceHome!.path })
+    expect(result.ok).toBe(false)
+    const detail = await handler('get', { id: epicId })
+    expect(detail.value.running).toBeUndefined()
+    expect(detail.value.node.status).toBe('open')
+    const accepted = await handler('execute', { id: epicId, sessionId: 's1', expectedHome: fixture.globalHome.path })
+    expect(accepted.ok).toBe(true)
+  })
+
   it('execute sets in_progress and records the session; get reports it', async () => {
     const result = await handler('execute', { id: epicId, sessionId: 's1' })
     expect(result.ok).toBe(true)

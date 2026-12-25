@@ -31,7 +31,7 @@ export interface DocPanelProps extends RunBindings {
   /** Composer actions from the session kit (used by the Execute button). */
   readonly inputActions?: InputActionsLike
   /** Execute RPC: in_progress + running mark + broadcast (instant refresh). */
-  readonly executeTicket: (id: string, sessionId?: string) => void
+  readonly executeTicket: (id: string, sessionId?: string) => Promise<boolean>
   readonly useDoc: Selector<DocState>
   readonly closeDoc: () => void
   readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global') => void
@@ -84,15 +84,15 @@ function RelationChip({ node, onSelect, t }: { node: NodeSummary; onSelect: (id:
 }
 
 /** Run link chip (TICKET-0068): one per non-terminal run holding this ticket. */
-function RunLinkChip({ link, onOpen, t, disabled }: { link: DocRunLink; disabled: boolean; onOpen: (id: string) => void; t: Translate }) {
+function RunLinkChip({ link, onOpen, t, blockedReason }: { link: DocRunLink; blockedReason?: string; onOpen: (id: string) => void; t: Translate }) {
   const awaiting = link.itemState === 'awaiting_confirmation'
   return (
     <button
       type="button"
       className={`${css.chip} ${awaiting ? css.chipAwaiting : ''}`}
-      disabled={disabled}
+      disabled={blockedReason !== undefined}
       onClick={() => onOpen(link.id)}
-      title={disabled ? t('doc.globalRunUnavailable') : awaiting ? t('doc.awaitingConfirmation') : link.id}
+      title={blockedReason ?? (awaiting ? t('doc.awaitingConfirmation') : link.id)}
     >
       <span className={`omt-dot omt-itemstate-${link.itemState}`} />
       {link.title ?? link.id} {link.progress.done}/{link.progress.total}
@@ -136,12 +136,15 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
   const [bodySavePending, setBodySavePending] = useState(false)
   const [bodySaveError, setBodySaveError] = useState('')
   const bodySaveRequestRef = useRef(0)
+  const [execution, setExecution] = useState<'idle' | 'pending' | 'failed'>('idle')
+  const claim = useRef<symbol>()
   const editing = useRef(props.setBodyEditing)
   editing.current = props.setBodyEditing
   useLayoutEffect(() => {
     editing.current(false)
     return () => {
       bodySaveRequestRef.current += 1
+      claim.current = undefined
       editing.current(false)
     }
   }, [])
@@ -199,7 +202,9 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
   // archived nodes stay sealed as before.
   const locked = node.archived || doc.data.running !== undefined
   const appendDisabled = locked || editingBody
-  const scopedRunUnsupported = doc.data.scope === 'global' && props.sessionId !== undefined
+  const blockedReason = doc.data.executionRestricted
+    ? t('doc.executionRestricted')
+    : doc.data.scope === 'global' && props.sessionId !== undefined ? t('doc.globalRunUnavailable') : undefined
   const lockReason = node.archived ? undefined : t('doc.locked')
   const appendBlockReason = editingBody
     ? `${t('doc.saveBody')} / ${t('doc.cancelEdit')}`
@@ -300,24 +305,41 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           <span className={css.relationLabel}>{t('doc.runs')}</span>
           <div className={css.chipRow}>
             {doc.data.runs.map(link => (
-              <RunLinkChip key={link.id} link={link} disabled={scopedRunUnsupported} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
+              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
             ))}
           </div>
         </div>
       )}
 
+      {doc.data.executionRestricted && <p className={css.errorDetail}>{blockedReason}</p>}
+      {execution === 'failed' && <p className={css.errorDetail} role="alert">{t('doc.executeFailed')}</p>}
       <div className={css.actions}>
         <button
           type="button"
           className={css.actionPrimary}
-          disabled={props.inputActions === undefined || locked || scopedRunUnsupported}
-          title={scopedRunUnsupported ? t('doc.globalRunUnavailable') : node.archived ? t('doc.executeArchived') : locked ? lockReason : t('doc.executeTitle')}
-          onClick={() => {
-            // Execute first: status/running mark + SSE broadcast refresh the
-            // panel immediately; the conversation submit follows.
-            props.executeTicket(node.id, props.sessionId)
-            props.inputActions?.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
-            props.inputActions?.submit()
+          disabled={!props.inputActions || !props.sessionId || locked || blockedReason !== undefined || execution === 'pending'}
+          title={blockedReason ?? (node.archived ? t('doc.executeArchived') : locked ? lockReason : t('doc.executeTitle'))}
+          onClick={async () => {
+            const { sessionId, inputActions } = props
+            if (!sessionId || !inputActions || claim.current) return
+            const request = Symbol()
+            claim.current = request
+            setExecution('pending')
+            try {
+              const accepted = await props.executeTicket(node.id, sessionId)
+              if (claim.current !== request) return
+              if (!accepted) {
+                setExecution('failed')
+                return
+              }
+              inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
+              inputActions.submit()
+              setExecution('idle')
+            } catch {
+              if (claim.current === request) setExecution('failed')
+            } finally {
+              if (claim.current === request) claim.current = undefined
+            }
           }}
         >
           {t('doc.execute')}
@@ -325,8 +347,8 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
         <button
           type="button"
           className={css.action}
-          disabled={node.archived || scopedRunUnsupported}
-          title={scopedRunUnsupported ? t('doc.globalRunUnavailable') : node.archived ? t('run.joinArchived') : t('run.joinTitle')}
+          disabled={node.archived || blockedReason !== undefined}
+          title={blockedReason ?? (node.archived ? t('run.joinArchived') : t('run.joinTitle'))}
           onClick={() => props.joinRun(node.id, props.sessionId)}
         >
           {t('run.join')}

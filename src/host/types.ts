@@ -259,6 +259,7 @@ export const RUN_REPORT_OUTCOMES = ['done', 'failed', 'blocked', 'skipped'] as c
 export type RunReportOutcome = (typeof RUN_REPORT_OUTCOMES)[number]
 
 export interface ShowResult {
+  readonly executionRestricted?: boolean
   readonly node: OmtNode
   readonly body: string
   readonly parent?: OmtNode

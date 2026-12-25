@@ -31,6 +31,8 @@ export interface NodeSummary {
 }
 
 export interface DocData {
+  /** Returned by the daemon for tickets excluded from ordinary execution. */
+  readonly executionRestricted?: boolean
   /** OMT home of the owning core (absolute path copy). */
   readonly home?: string
   /** Owning home kind, used to qualify later mutations when ids collide. */

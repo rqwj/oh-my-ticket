@@ -517,11 +517,29 @@ export class OmtController {
     }
   }
 
-  /** Execute button: status + running mark server-side, then SSE refreshes us. */
-  executeTicket = async (id: string, sessionId?: string): Promise<void> => {
-    if (sessionId === undefined) return
-    await this.rpc.call('/omt', 'execute', { sessionId, id })
-    await this.afterMutation(id, sessionId)
+  /** Only an acknowledged claim for the still-visible document can trigger a send. */
+  executeTicket = async (id: string, sessionId?: string): Promise<boolean> => {
+    const doc = this.doc.getSnapshot()
+    if (!sessionId || !this.isStaged(sessionId) || doc.status !== 'ready' || doc.sessionId !== sessionId
+      || doc.data.node.id !== id || doc.data.scope === 'global' || doc.data.executionRestricted
+      || doc.data.node.archived || doc.data.running || !doc.data.home) return false
+
+    const session = this.sessionRevision
+    const selection = this.selectRevision
+    const result = await this.rpc.call('/omt', 'execute', { sessionId, id, expectedHome: doc.data.home })
+      .catch(() => undefined)
+    if (!result?.ok || (result.value as NodeSummary | undefined)?.id !== id) return false
+
+    // The claim itself may have refreshed the running mark through SSE.
+    const current = this.doc.getSnapshot()
+    if (session !== this.sessionRevision || selection !== this.selectRevision
+      || current.status !== 'ready' || current.sessionId !== sessionId || current.data.node.id !== id
+      || current.data.home !== doc.data.home || current.data.scope !== doc.data.scope
+      || current.data.executionRestricted || current.data.node.archived
+      || (current.data.running && current.data.running.sessionId !== sessionId)) return false
+    void this.refreshTree(sessionId)
+    void this.refreshDocument()
+    return true
   }
 
   rename = async (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {

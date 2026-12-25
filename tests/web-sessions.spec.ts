@@ -41,6 +41,58 @@ afterEach(() => {
 })
 
 describe('DSH Web workspace changes', () => {
+  it.each(['accepted', 'denied', 'offline', 'same-id', 'session', 'closed', 'disposed', 'wrong-id'])(
+    'only hands a confirmed execution for the current document to the composer (%s)', async outcome => {
+      const ack = deferred()
+      const { controller, calls } = setup(method => {
+        if (method !== 'execute') return
+        if (outcome === 'offline') return Promise.reject(new Error('transport detail'))
+        return ack.result
+      })
+      controller.noteSession('A')
+      await controller.select(id, 'A', 'workspace')
+      const result = controller.executeTicket(id, 'A')
+      expect(calls.at(-1)).toEqual({ method: 'execute', args: { id, sessionId: 'A', expectedHome: '/sample' } })
+      if (outcome === 'session') {
+        controller.noteSession('B')
+        controller.noteSession('A')
+      }
+      if (outcome === 'same-id') await controller.select(id, 'A', 'workspace')
+      if (outcome === 'closed') controller.closeDoc()
+      if (outcome === 'disposed') controller.dispose()
+      ack.resolve(outcome === 'denied'
+        ? { ok: false, error: { message: 'denied' } }
+        : ok({ id: outcome === 'wrong-id' ? 'TICKET-9999' : id }))
+      expect(await result).toBe(outcome === 'accepted')
+      controller.dispose()
+    },
+  )
+
+  it('discards an ordinary execution reply if a restriction arrives while waiting', async () => {
+    const ack = deferred()
+    const { controller } = setup(method => method === 'execute' ? ack.result : undefined)
+    controller.noteSession('A')
+    await controller.select(id, 'A', 'workspace')
+    const result = controller.executeTicket(id, 'A')
+    const current = controller.doc.getSnapshot()
+    if (current.status !== 'ready') throw new Error('document not ready')
+    controller.doc.set({ ...current, data: { ...current.data, executionRestricted: true } })
+    ack.resolve(ok({ id }))
+    expect(await result).toBe(false)
+    controller.dispose()
+  })
+
+  it('does not request execution of a restricted document even with a composer', async () => {
+    const { controller, calls } = setup(method => method === 'get'
+      ? Promise.resolve(ok({ home: '/sample', scope: 'workspace', node: { id }, executionRestricted: true }))
+      : undefined)
+    controller.noteSession('A')
+    await controller.select(id, 'A', 'workspace')
+    expect(await controller.executeTicket(id, 'A')).toBe(false)
+    expect(calls.some(call => call.method === 'execute')).toBe(false)
+    controller.dispose()
+  })
+
   it('reads only the main view and supports older snapshots', () => {
     expect(mainSession({ current: 'legacy' })).toBe('legacy')
     expect(mainSession({ byId: {} })).toBeUndefined()

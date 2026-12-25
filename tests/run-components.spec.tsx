@@ -7,7 +7,7 @@
  * awaiting_confirmation badge. Rendered with react-dom under jsdom; CSS
  * modules are stubbed by vitest so queries go by text/role.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement, useSyncExternalStore, type ReactElement } from 'react'
 import { act } from 'react-dom/test-utils'
 import { createRoot, type Root } from 'react-dom/client'
@@ -654,7 +654,11 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }
   }
 
-  function renderDoc(data?: DocData, saveBodyOverride?: DocPanelProps['saveBody']) {
+  function renderDoc(
+    data?: DocData,
+    saveBodyOverride?: DocPanelProps['saveBody'],
+    composer?: Pick<DocPanelProps, 'executeTicket' | 'inputActions'>,
+  ) {
     const { bindings, spies } = makeBindings()
     const doc = createSnapshotStore({ status: 'ready', sessionId: 's1', data: data ?? docData() } as any)
     const savedBodies: { id: string; body: string; sessionId: string | undefined }[] = []
@@ -665,7 +669,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     const sessions = createSnapshotStore(stage('s1'))
     const container = render(createElement(DocOverlay, {
       useSessions: useStore(sessions),
-      executeTicket: () => {},
+      executeTicket: async () => true,
+      ...composer,
       useDoc: useStore(doc),
       closeDoc: () => {},
       setStatus: () => {},
@@ -685,6 +690,49 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }))
     return { container, spies, doc, savedBodies, bodyEditing, appended, selected, stage, sessions }
   }
+
+  function withComposer(data?: DocData) {
+    let answer!: (accepted: boolean) => void
+    const reply = new Promise<boolean>(resolve => { answer = resolve })
+    const inputActions = { setDraft: vi.fn(), submit: vi.fn() }
+    const executeTicket = vi.fn(() => reply)
+    const { container, doc } = renderDoc(data, undefined, { inputActions, executeTicket })
+    const execute = byText(container, zh['doc.execute']) as HTMLButtonElement
+    return { container, doc, execute, executeTicket, inputActions, answer }
+  }
+
+  it('sends a single reference only after a positive execution reply', async () => {
+    const { execute, inputActions, executeTicket, answer } = withComposer()
+    click(execute)
+    click(execute)
+    expect(executeTicket).toHaveBeenCalledTimes(1)
+    expect(inputActions.setDraft).not.toHaveBeenCalled()
+    expect(inputActions.submit).not.toHaveBeenCalled()
+    await act(async () => answer(true))
+    expect(inputActions.setDraft).toHaveBeenCalledWith('@TICKET-0001 ' + zh['doc.executeDraft'])
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['denied', 'closed', 'same-id-other-home'])('drops an execution reply when %s', async reason => {
+    const { execute, inputActions, doc, answer } = withComposer()
+    click(execute)
+    if (reason === 'closed') act(() => doc.set({ status: 'idle' }))
+    if (reason === 'same-id-other-home') {
+      act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ home: '/other' }) }))
+    }
+    await act(async () => answer(reason !== 'denied'))
+    expect(inputActions.setDraft).not.toHaveBeenCalled()
+    expect(inputActions.submit).not.toHaveBeenCalled()
+  })
+
+  it('explains a restricted ticket and blocks both execution and run actions', () => {
+    const { execute, executeTicket, container } = withComposer(docData({ executionRestricted: true }))
+    expect(execute.disabled).toBe(true)
+    expect((byText(container, zh['run.join']) as HTMLButtonElement).disabled).toBe(true)
+    expect(container.textContent).toContain(zh['doc.executionRestricted'])
+    click(execute)
+    expect(executeTicket).not.toHaveBeenCalled()
+  })
 
   it('keeps the close button while loading and retries in the original global home', () => {
     const { container, doc, selected } = renderDoc()
