@@ -790,6 +790,99 @@ fn complete_inbox_only_no_auto_dispatch_and_revocations_are_per_entry() {
 }
 
 #[test]
+fn stale_complete_response_cannot_cancel_another_readers_rate_limit() {
+    let ctx = TestCtx::spawn();
+    let (_proc, ep, mut reader, _, p) = setup(&ctx);
+    let mut observer = Client::new(&ep, "desktop");
+    let prior = reader.sync(&p, &[issue()]);
+    let stale = sync(&p, "complete", &[]);
+    let mut limited = sync(&p, "unavailable", &[]);
+    let deadline = prior["lastSuccessMs"].as_i64().unwrap() + 120_000;
+    limited["retryAtMs"] = deadline.into();
+    let paused = observer.call("github/sync", limited.clone())["inbox"].clone();
+    assert_eq!(paused["available"], false);
+    limited["retryAtMs"] = (deadline - 50_000).into();
+    assert_eq!(
+        reader.call("github/sync", limited)["inbox"]["retryAtMs"],
+        deadline
+    );
+    let response = reader.request("github/sync", stale);
+    let inbox = reader.call("github/state", json!({}))["inboxes"][0].clone();
+    assert_eq!(inbox["available"], false);
+    assert_eq!(inbox, paused);
+    assert!(matches!(response, Err(RpcError::Problem {code, ..}) if code == "CONFLICT"));
+}
+
+#[test]
+fn late_inbox_snapshot_cannot_revoke_a_new_unlabelled_ticket_dispatch() {
+    let ctx = TestCtx::spawn();
+    let (_proc, ep, mut dispatcher, _, p) = setup(&ctx);
+    let mut reader = Client::new(&ep, "desktop");
+    let inbox = reader.sync(&p, &[issue()]);
+    let pending = reader.plan(&p, &issue(), None);
+    // The filtered listing is empty and the reader saw no bindings to recheck.
+    let before = reader.call("github/state", json!({}));
+    assert_eq!(before["bindings"], json!([]));
+    let late = sync(&before["projects"][0], "complete", &[]);
+
+    let mut bare = issue();
+    bare["number"] = 43.into();
+    bare["issueId"] = "883".into();
+    bare["ready"] = false.into();
+    let node = dispatcher.call("github/link", create(&p, &bare))["nodeId"].clone();
+    let plan = dispatcher.plan(&p, &bare, Some(&node));
+    let attempt = dispatcher.approve(&plan);
+    dispatcher.advance(step(&attempt, "claim"), "running");
+
+    let result = reader.request("github/sync", late);
+    assert_eq!(reader.lookup(&attempt)["state"], "running");
+    assert!(matches!(result, Err(RpcError::Problem { code, .. }) if code == "CONFLICT"));
+    let state = reader.call("github/state", json!({"previewId":pending["previewId"]}));
+    assert_eq!(state["inboxes"], json!([inbox]));
+    assert_eq!(state["preview"], pending);
+
+    // An explicit observation keeps the unlabelled ticket running until closure.
+    assert_eq!(
+        reader.sync(&p, std::slice::from_ref(&bare))["sources"],
+        json!([])
+    );
+    assert_eq!(reader.lookup(&attempt)["state"], "running");
+    reader.refused("github/confirm", confirm(&pending));
+    bare["open"] = false.into();
+    reader.sync(&p, &[bare]);
+    assert_eq!(reader.lookup(&attempt)["state"], "stopping");
+    dispatcher.advance(step(&attempt, "stopped"), "stopped");
+}
+
+#[test]
+fn complete_snapshot_checks_live_links_only_in_the_refreshed_repository() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, parent, p) = setup(&ctx);
+    let node = c.call("github/link", create(&p, &issue()))["nodeId"].clone();
+    let other = c.configure(
+        &ctx.dir.path().canonicalize().unwrap(),
+        &parent,
+        "99",
+        "acme/other",
+    );
+    c.sync(&other, &[]);
+
+    let mut reused = issue();
+    reused["issueId"] = "883".into();
+    let mut moved = issue();
+    moved["number"] = 43.into();
+    c.refused("github/sync", sync(&p, "complete", &[reused, moved]));
+
+    let detail = c.detail(&node);
+    c.call(
+        "github/link",
+        json!({"action":"unlink","projectRevision":p["revision"],"source":issue(),
+            "nodeId":node,"expectedRevision":detail["node"]["revision"]}),
+    );
+    c.sync(&p, &[]);
+}
+
+#[test]
 fn approval_has_one_consumer_and_one_managed_item_across_clients() {
     let ctx = TestCtx::spawn();
     let (_proc, ep, mut c, parent, p) = setup(&ctx);
@@ -1233,7 +1326,9 @@ fn desktop_only_compensates_its_own_unclaimed_launch_with_the_matching_proof() {
                 cli.advance(json!({"attemptId":id,"action":"unknown"}), "unknown");
             }
             _ => {
-                cli.sync(&p, &[]);
+                let mut closed = issue();
+                closed["open"] = false.into();
+                cli.sync(&p, &[closed]);
                 assert_eq!(cli.lookup(&a)["state"], "stopping");
                 cli.sync(&p, &[issue()]);
             }
@@ -1460,7 +1555,7 @@ fn targeted_status_and_stop_ignore_unrelated_broken_bindings_but_full_state_does
     other["issueId"] = "883".into();
     other["number"] = 43.into();
     let other_node = c.call("github/link", create(&project, &other))["nodeId"].clone();
-    c.sync(&project, &[issue()]);
+    c.sync(&project, &[issue(), other.clone()]);
     let preview = c.plan(&project, &issue(), None);
     let attempt = c.approve(&preview);
     let pending = c.plan(&project, &other, Some(&other_node));

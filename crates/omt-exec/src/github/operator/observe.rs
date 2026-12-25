@@ -2,15 +2,9 @@
 //! A partial page, a disappearing binding or an offline response is never
 //! a new successful inbox snapshot, and remote text never enters the RPC.
 use super::*;
+pub(super) use remote::now_ms;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
-pub(super) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 fn backoff(state: &Value, project: &Project) -> Result<()> {
     let inbox = state["inboxes"]
         .as_array()
@@ -113,11 +107,11 @@ fn read_snapshot(
     state: &Value,
     project: &Project,
 ) -> std::result::Result<(Vec<IssueSource>, Vec<Value>), RemoteError> {
-    let start = Instant::now();
     let repo = &project.repository;
+    let (read, listed) = remote::InboxRead::begin(repo)?;
     let mut by_number = BTreeMap::new();
     let mut titles = vec![];
-    for row in remote::inbox(repo)? {
+    for row in listed {
         if !project.matches(&row.source) {
             return Err(RemoteError::IdentityChanged);
         }
@@ -126,30 +120,29 @@ fn read_snapshot(
     }
     // Bound tickets need not have the label. A missing listing alone cannot
     // distinguish a closed issue, removed label, transfer or revoked access.
+    let mut missing = BTreeMap::new();
     for binding in state["bindings"].as_array().into_iter().flatten() {
         if binding["detached"] != false || binding["source"]["repositoryId"] != repo.repository_id {
             continue;
         }
         let old = known_source(binding).map_err(|_| RemoteError::Incomplete)?;
-        if let Some(current) = by_number.get(&old.number) {
+        if let Some(current) = by_number
+            .get(&old.number)
+            .or_else(|| missing.get(&old.number))
+        {
             if !current.same_identity(&old) {
                 return Err(RemoteError::IdentityChanged);
             }
         } else {
-            if start.elapsed() >= Duration::from_secs(120) {
-                return Err(RemoteError::Timeout);
-            }
-            let issue = remote::issue(repo, old.number)?;
-            if !project.matches(&issue.source) || !issue.source.same_identity(&old) {
-                return Err(RemoteError::IdentityChanged);
-            }
-            // A ready item omitted from the filtered listing signals a
-            // concurrent change. Retry a complete read instead of advancing.
-            if issue.source.ready && issue.source.open {
-                return Err(RemoteError::Incomplete);
-            }
-            by_number.insert(old.number, issue.source);
+            missing.insert(old.number, old);
         }
+    }
+    let missing: Vec<_> = missing.into_values().collect();
+    for source in read.finish(&missing)? {
+        if !project.matches(&source) {
+            return Err(RemoteError::IdentityChanged);
+        }
+        by_number.insert(source.number, source);
     }
     Ok((by_number.into_values().collect(), titles))
 }

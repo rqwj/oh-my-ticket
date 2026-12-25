@@ -15,7 +15,7 @@ echo "$*" >> "$HOME/requests"
 test "$#" -eq 9
 test "$1 $2 $3 $4 $5 $6 $7 $8" = "api --hostname github.com --method GET --include --cache 0s"
 test -z "${GH_TOKEN:-}"
-if test -e "$HOME/rate-limited"; then
+if test -e "$HOME/rate-limited" || test -e "$HOME/rate-limited-${9##*/}"; then
   printf 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{}'
   exit 1
 fi
@@ -33,6 +33,11 @@ case "$9" in
   repos/acme/app|repos/acme/renamed) cat "$HOME/repo.json" ;;
   repos/acme/app/issues/42|repos/acme/renamed/issues/42) cat "$HOME/issue.json" ;;
   repos/acme/app/issues/43) cat "$HOME/pr.json" ;;
+  repos/acme/app/issues/[0-9]*)
+    cat "$HOME/${9##*/}.json"
+    if test -f "$HOME/repo-after-${9##*/}.json"; then
+      mv "$HOME/repo-after-${9##*/}.json" "$HOME/repo.json"
+    fi ;;
   repos/acme/app/issues\?state=open\&labels=omt%3Aready\&per_page=100\&page=1) cat "$HOME/list.json" ;;
   *) exit 2 ;;
 esac
@@ -649,6 +654,18 @@ fn inbox_reads_are_manual_and_do_not_advance_on_incomplete_reads() {
     assert_eq!(first["inbox"]["sources"].as_array().unwrap().len(), 1);
     assert!(first["issues"][0]["title"].is_string());
     assert!(!first.to_string().contains("private-instructions"));
+    // An empty listing has no per-issue visibility check to fall back on.
+    let root = rig.ctx.dir.path();
+    fs::write(root.join("list.json"), "[]").unwrap();
+    fs::write(
+        root.join("repo.json"),
+        r#"{"id":1,"full_name":"acme/app","private":false}"#,
+    )
+    .unwrap();
+    assert!(rig
+        .fail(&["github", "inbox", "acme/app"])
+        .contains("GITHUB_IDENTITY_CHANGED"));
+    rig.fixture("acme/app", 1, "private-instructions");
     fs::write(rig.ctx.dir.path().join("rate-limited"), []).unwrap();
     assert!(rig
         .fail(&["github", "inbox", "acme/app"])
@@ -661,6 +678,102 @@ fn inbox_reads_are_manual_and_do_not_advance_on_incomplete_reads() {
     assert!(stale["retryAtMs"].is_i64());
     assert_eq!(state["attempts"], json!([]));
     assert_eq!(state["bindings"], json!([]));
+}
+
+#[test]
+fn inbox_checks_each_missing_link_once_and_rechecks_the_repository_before_publishing() {
+    let rig = Rig::new();
+    rig.configure();
+    labeled(&rig, true);
+    let root = rig.ctx.dir.path();
+    let link = |n| {
+        let reference = format!("acme/app#{n}");
+        let preview = rig.ok(&["github", "preview", &reference]);
+        rig.ok(&[
+            "github",
+            "create",
+            &reference,
+            "--confirm",
+            preview["receipt"].as_str().unwrap(),
+        ]);
+    };
+    link(42);
+    let mut issue: Value =
+        serde_json::from_slice(&fs::read(root.join("issue.json")).unwrap()).unwrap();
+    issue["labels"] = json!([]);
+    for n in 44..=46 {
+        issue["number"] = json!(n);
+        issue["id"] = json!(n + 200);
+        issue["html_url"] = json!(format!("https://github.com/acme/app/issues/{n}"));
+        let file = root.join(format!("{n}.json"));
+        fs::write(&file, issue.to_string()).unwrap();
+        link(n);
+        if n == 44 {
+            let mut closed = issue.clone();
+            closed["state"] = json!("closed");
+            fs::write(&file, closed.to_string()).unwrap();
+        }
+    }
+    let inbox = ["github", "inbox", "acme/app"];
+    let before = rig.requests().len();
+    let first = rig.ok(&inbox);
+    assert_eq!(first["inbox"]["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(first["issues"].as_array().unwrap().len(), 1);
+    let requests = rig.requests();
+    let paths: Vec<_> = requests[before..]
+        .lines()
+        .map(|s| s.split_whitespace().last().unwrap())
+        .collect();
+    assert_eq!(paths.len(), 6, "{paths:?}");
+    assert_eq!(paths[0], "repos/acme/app");
+    assert!(paths[1].starts_with("repos/acme/app/issues?"));
+    let mut fetched = paths[2..5].to_vec();
+    fetched.sort_unstable();
+    assert_eq!(
+        fetched,
+        [
+            "repos/acme/app/issues/44",
+            "repos/acme/app/issues/45",
+            "repos/acme/app/issues/46"
+        ]
+    );
+    assert_eq!(paths[5], "repos/acme/app");
+
+    let unavailable = |reason: &str| {
+        assert!(rig.fail(&inbox).contains(reason));
+        let state = rig.ok(&["github", "state"]);
+        let stale = &state["inboxes"][0];
+        assert_eq!(stale["available"], false);
+        assert_eq!(stale["lastSuccessMs"], first["inbox"]["lastSuccessMs"]);
+        assert_eq!(stale["sources"], first["inbox"]["sources"]);
+        assert!(!state.to_string().contains("private-title"));
+    };
+    for (id, private) in [(1, false), (2, true)] {
+        fs::write(
+            root.join("repo-after-46.json"),
+            json!({"id":id,"full_name":"acme/app","private":private}).to_string(),
+        )
+        .unwrap();
+        unavailable("GITHUB_IDENTITY_CHANGED");
+        rig.fixture("acme/app", 1, "private-instructions");
+    }
+    let file = root.join("46.json");
+    for (key, value, error) in [
+        ("id", json!(9), "GITHUB_IDENTITY_CHANGED"),
+        ("labels", json!([{"name":"omt:ready"}]), "GITHUB_INCOMPLETE"),
+        ("pull_request", json!(null), "GITHUB_PULL_REQUEST"),
+    ] {
+        let mut changed = issue.clone();
+        changed[key] = value;
+        fs::write(&file, changed.to_string()).unwrap();
+        unavailable(error);
+    }
+    fs::write(&file, issue.to_string()).unwrap();
+    fs::write(root.join("rate-limited-46"), []).unwrap();
+    unavailable("GITHUB_RATE_LIMITED");
+    let requests = rig.requests();
+    unavailable("GITHUB_RATE_LIMITED");
+    assert_eq!(rig.requests(), requests);
 }
 
 #[cfg(target_os = "macos")]

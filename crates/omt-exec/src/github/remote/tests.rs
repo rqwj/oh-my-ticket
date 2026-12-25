@@ -349,6 +349,47 @@ fn rate_limit_deadlines_use_delay_then_reset_then_a_minute() {
 }
 
 #[test]
+fn missing_issue_workers_stop_on_failure_and_keep_the_longest_backoff() {
+    let missing = vec![preview(row(42)).unwrap().source; 50];
+    let calls = AtomicUsize::new(0);
+    let end = Instant::now() + Duration::from_secs(5);
+    let limited = |seconds| RemoteError::RateLimited {
+        retry_after_seconds: Some(seconds),
+        reset_at: None,
+    };
+    let result = fetch_missing(&missing, |_| {
+        let index = calls.fetch_add(1, Ordering::SeqCst);
+        // Hold the first requests until the pool fills. No new request may
+        // start after these failures, regardless of worker completion order.
+        while calls.load(Ordering::SeqCst) < ISSUE_WORKERS {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+        Err(match index {
+            0 => limited(5),
+            1 => RemoteError::Timeout,
+            2 => limited(60),
+            _ => RemoteError::Incomplete,
+        })
+    });
+    assert_eq!(result, Err(limited(60)));
+    assert_eq!(calls.load(Ordering::SeqCst), ISSUE_WORKERS);
+}
+
+#[test]
+fn expired_inbox_deadline_covers_missing_issues_and_final_repository_check() {
+    let expired = Instant::now();
+    let known = [preview(row(42)).unwrap().source];
+    for missing in [&known[..], &[]] {
+        let read = InboxRead {
+            repo: repo(),
+            deadline: expired,
+        };
+        assert_eq!(read.finish(missing), Err(RemoteError::Timeout));
+    }
+}
+
+#[test]
 fn command_is_fixed_read_only_noninteractive_and_uncached() {
     let cmd = gh_command("gh".as_ref(), ISSUE);
     assert_eq!(cmd.get_program(), "gh");
@@ -392,16 +433,25 @@ fn subprocess_drains_stdout_and_aborts_on_timeout_and_size_limit() {
             .stderr(Stdio::null());
         cmd
     }
-    let ok = run(stub("/usr/bin/printf", &["HTTP/2 200 OK\n\n[]"]), TIMEOUT).unwrap();
+    let ok = run(
+        stub("/usr/bin/printf", &["HTTP/2 200 OK\n\n[]"]),
+        Instant::now() + TIMEOUT,
+    )
+    .unwrap();
     assert_eq!(ok.body, "[]");
     let start = Instant::now();
+    let deadline = start + Duration::from_millis(50);
     assert_eq!(
-        run(stub("/bin/sleep", &["10"]), Duration::from_millis(50)).err(),
+        run(stub("/bin/sleep", &["10"]), deadline).err(),
         Some(RemoteError::Timeout)
     );
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(
-        run(stub("/usr/bin/yes", &[]), TIMEOUT).err(),
+        run(stub("/usr/bin/printf", &["HTTP/2 200 OK\n\n[]"]), deadline).err(),
+        Some(RemoteError::Timeout)
+    );
+    assert_eq!(
+        run(stub("/usr/bin/yes", &[]), Instant::now() + TIMEOUT).err(),
         Some(RemoteError::TooLarge)
     );
 }

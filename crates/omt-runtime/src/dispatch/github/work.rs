@@ -275,6 +275,11 @@ pub(in crate::dispatch) fn sync(ctx: &mut Ctx, params: &Value) -> Result<Value> 
     let now = ctx.now_ms();
     match mode {
         "complete" => {
+            // This fetch may have started before another client or the shim
+            // observed a rate limit. Only a post-deadline read may resume.
+            if inbox.retry_at_ms.is_some_and(|until| until > now) {
+                return Err(conflict("GitHub 仍在限流，请在重试时间后刷新"));
+            }
             inbox.available = true;
             inbox.last_success_ms = Some(now);
             inbox.retry_at_ms = None;
@@ -302,6 +307,18 @@ pub(in crate::dispatch) fn sync(ctx: &mut Ctx, params: &Value) -> Result<Value> 
         _ => return Err(invalid_input("mode", "invalid observation mode")),
     }
     store::in_transaction(conn, |tx| {
+        // A ticket linked during pagination may be absent from the filtered
+        // listing. Require the reader to have checked every current link
+        // before treating omissions as revocations.
+        if mode == "complete"
+            && links::list(tx)?
+                .into_iter()
+                .filter(|b| !b.detached)
+                .filter_map(|b| b.source)
+                .any(|s| s.repository_id == id && by_number.get(&s.number) != Some(&s.issue_id))
+        {
+            return Err(conflict("收件箱缺少已关联工单的来源，请重新刷新"));
+        }
         revoke(
             ctx,
             |p| {

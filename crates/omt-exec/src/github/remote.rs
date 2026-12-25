@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use omt_domain::github::{validate_repository, IssueSource, Repository};
@@ -18,6 +19,8 @@ const MAX_PAGES: usize = 100;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_INBOX: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const INBOX_TIMEOUT: Duration = Duration::from_secs(120);
+const ISSUE_WORKERS: usize = 4;
 
 /// Untrusted, transient display data. Only `source` is suitable for storage.
 #[derive(Clone, Serialize)]
@@ -54,6 +57,13 @@ pub enum RemoteError {
     IdentityChanged,
     PullRequest,
     Incomplete,
+}
+
+pub(super) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl RemoteError {
@@ -124,7 +134,8 @@ pub fn issue(repo: &Repository, number: u64) -> Result<IssuePreview, RemoteError
 }
 
 pub fn inbox(repo: &Repository) -> Result<Vec<IssuePreview>, RemoteError> {
-    Client(get).inbox(repo)
+    let deadline = Instant::now() + INBOX_TIMEOUT;
+    Client(|path: &str| get_until(path, deadline)).inbox(repo)
 }
 
 struct Client<F>(F);
@@ -183,6 +194,17 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
             return Err(RemoteError::InvalidInput);
         }
         let repo = self.current(repo)?;
+        self.numbered_issue(&repo, number)
+    }
+
+    fn numbered_issue(
+        &mut self,
+        repo: &Repository,
+        number: u64,
+    ) -> Result<IssuePreview, RemoteError> {
+        if number == 0 {
+            return Err(RemoteError::InvalidInput);
+        }
         let res =
             (self.0)(&format!("repos/{}/issues/{number}", repo.full_name)).map_err(
                 |e| match e {
@@ -194,20 +216,20 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
         if row.number != number {
             return Err(RemoteError::IdentityChanged);
         }
-        row.preview(&repo)
+        row.preview(repo)
     }
 
     fn inbox(&mut self, repo: &Repository) -> Result<Vec<IssuePreview>, RemoteError> {
-        let start = Instant::now();
         let repo = self.current(repo)?;
+        self.listed(&repo)
+    }
+
+    fn listed(&mut self, repo: &Repository) -> Result<Vec<IssuePreview>, RemoteError> {
         let mut last = None;
         let mut bytes = 0;
         let mut by_id = BTreeMap::new();
         let mut numbers = BTreeMap::new();
         for page in 1..=MAX_PAGES {
-            if start.elapsed() >= Duration::from_secs(120) {
-                return Err(RemoteError::Timeout);
-            }
             let path = format!(
                 "repos/{}/issues?state=open&labels=omt%3Aready&per_page={PAGE_SIZE}&page={page}",
                 repo.full_name
@@ -217,7 +239,7 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
             if bytes > MAX_INBOX {
                 return Err(RemoteError::TooLarge);
             }
-            let more = pagination(&repo, res.link.as_deref(), page, &mut last)?;
+            let more = pagination(repo, res.link.as_deref(), page, &mut last)?;
             let rows: Vec<ApiIssue> = res.json()?;
             if rows.len() > PAGE_SIZE || (rows.is_empty() && (more || page != 1)) {
                 return Err(RemoteError::Incomplete);
@@ -226,7 +248,7 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
                 if row.pull_request {
                     continue;
                 }
-                let preview = row.preview(&repo)?;
+                let preview = row.preview(repo)?;
                 let source = &preview.source;
                 let id = source.issue_id.clone();
                 if numbers
@@ -250,6 +272,95 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
         }
         Err(RemoteError::Incomplete)
     }
+}
+
+/// An inbox read pins the canonical repository and one budget across the
+/// listing, the linked issues it omitted, and the final metadata check.
+pub(super) struct InboxRead {
+    repo: Repository,
+    deadline: Instant,
+}
+
+impl InboxRead {
+    pub(super) fn begin(expected: &Repository) -> Result<(Self, Vec<IssuePreview>), RemoteError> {
+        let deadline = Instant::now() + INBOX_TIMEOUT;
+        let mut client = Client(|path: &str| get_until(path, deadline));
+        let repo = client.current(expected)?;
+        if repo.private != expected.private {
+            return Err(RemoteError::IdentityChanged);
+        }
+        let listed = client.listed(&repo)?;
+        Ok((Self { repo, deadline }, listed))
+    }
+
+    pub(super) fn finish(self, missing: &[IssueSource]) -> Result<Vec<IssueSource>, RemoteError> {
+        let get = |path: &str| get_until(path, self.deadline);
+        let rows = fetch_missing(missing, |old| {
+            let source = Client(get).numbered_issue(&self.repo, old.number)?.source;
+            if !source.same_identity(old) {
+                return Err(RemoteError::IdentityChanged);
+            }
+            // An open, ready issue absent from the listing means the read raced a change.
+            if source.ready && source.open {
+                return Err(RemoteError::Incomplete);
+            }
+            Ok(source)
+        })?;
+        if Client(get).current(&self.repo)? != self.repo {
+            return Err(RemoteError::IdentityChanged);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(RemoteError::Timeout);
+        }
+        Ok(rows)
+    }
+}
+
+fn fetch_missing(
+    missing: &[IssueSource],
+    fetch: impl Fn(&IssueSource) -> Result<IssueSource, RemoteError> + Sync,
+) -> Result<Vec<IssueSource>, RemoteError> {
+    if missing.len() <= 1 {
+        return missing.iter().map(fetch).collect();
+    }
+    let next = AtomicUsize::new(0);
+    // Stop assigning new GETs on any failure. In-flight requests share the deadline.
+    let stop = || next.store(missing.len(), Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut failures = Vec::new();
+        for _ in 0..missing.len().min(ISSUE_WORKERS) {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                let mut rows = Vec::new();
+                while let Some(old) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    rows.push(fetch(old).inspect_err(|_| stop())?);
+                }
+                Ok(rows)
+            });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(_) => {
+                    stop();
+                    failures.push(RemoteError::Unavailable);
+                    break;
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(missing.len());
+        for worker in workers {
+            match worker.join().unwrap_or(Err(RemoteError::Unavailable)) {
+                Ok(done) => rows.extend(done),
+                Err(err) => failures.push(err),
+            }
+        }
+        // Compare Retry-After and reset times against the same clock after
+        // all workers finish. A sibling failure cannot shorten the backoff.
+        let now = now_ms();
+        failures
+            .into_iter()
+            .max_by_key(|err| err.retry_at_ms(now))
+            .map_or(Ok(rows), Err)
+    })
 }
 
 #[derive(Deserialize)]
@@ -551,6 +662,13 @@ fn gh_command(program: &std::ffi::OsStr, path: &str) -> Command {
 }
 
 fn get(path: &str) -> Result<Response, RemoteError> {
+    get_until(path, Instant::now() + TIMEOUT)
+}
+
+fn get_until(path: &str, deadline: Instant) -> Result<Response, RemoteError> {
+    if Instant::now() >= deadline {
+        return Err(RemoteError::Timeout);
+    }
     // Finder often omits Homebrew from PATH. Preserve an explicitly
     // configured PATH first and never resolve gh from a relative directory.
     let existing = std::env::var("PATH").unwrap_or_default();
@@ -565,11 +683,13 @@ fn get(path: &str) -> Result<Response, RemoteError> {
         omt_harness::harness::which_binary_in(&search, "gh").ok_or(RemoteError::Unavailable)?;
     let mut command = gh_command(gh.as_os_str(), path);
     command.env("PATH", search);
-    run(command, TIMEOUT)
+    run(command, deadline.min(Instant::now() + TIMEOUT))
 }
 
-fn run(mut cmd: Command, limit: Duration) -> Result<Response, RemoteError> {
-    let start = Instant::now();
+fn run(mut cmd: Command, deadline: Instant) -> Result<Response, RemoteError> {
+    if Instant::now() >= deadline {
+        return Err(RemoteError::Timeout);
+    }
     let mut child = cmd.spawn().map_err(|_| RemoteError::Unavailable)?;
     let mut collect = || {
         let stdout = child.stdout.take().ok_or(RemoteError::Unavailable)?;
@@ -582,7 +702,7 @@ fn run(mut cmd: Command, limit: Duration) -> Result<Response, RemoteError> {
             })
             .map_err(|_| RemoteError::Unavailable)?;
         let output = rx
-            .recv_timeout(limit.saturating_sub(start.elapsed()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| RemoteError::Timeout)?
             .map_err(|_| RemoteError::Unavailable)?;
         if output.len() > MAX_RESPONSE {
@@ -593,10 +713,11 @@ fn run(mut cmd: Command, limit: Duration) -> Result<Response, RemoteError> {
             if let Some(status) = child.try_wait().map_err(|_| RemoteError::Unavailable)? {
                 return Ok((output, status.code()));
             }
-            if start.elapsed() >= limit {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(RemoteError::Timeout);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10).min(remaining));
         }
     };
     let (output, exit) = collect().inspect_err(|_| {
@@ -605,7 +726,11 @@ fn run(mut cmd: Command, limit: Duration) -> Result<Response, RemoteError> {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.wait();
     })?;
-    Response::parse(output, exit)
+    let response = Response::parse(output, exit)?;
+    if Instant::now() >= deadline {
+        return Err(RemoteError::Timeout);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
