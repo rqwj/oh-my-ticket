@@ -649,7 +649,7 @@
     },
     "GitHubLinkParams": {
       "type": "object",
-      "description": "Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.",
+      "description": "Method github/link. Create forbids nodeId. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.",
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "projectRevision": {"type": "string", "minLength": 1},
@@ -662,7 +662,18 @@
         "title": {"type": "string", "minLength": 1},
         "body": {"type": "string", "minLength": 1}
       },
-      "required": ["homeId", "projectRevision", "action"]
+      "required": ["homeId", "projectRevision", "action", "source"],
+      "if": {"properties": {"action": {"const": "localize"}}},
+      "then": {
+        "required": ["nodeId", "expectedRevision", "title", "body", "expectedFileSha256"],
+        "properties": {"title": {"pattern": "\\S"}, "body": {"pattern": "\\S"}}
+      },
+      "else": {
+        "properties": {"title": false, "body": false, "expectedFileSha256": false},
+        "if": {"properties": {"action": {"const": "create"}}},
+        "then": {"not": {"required": ["nodeId"]}},
+        "else": {"required": ["nodeId", "expectedRevision"]}
+      }
     },
     "GitHubLinkResult": {
       "type": "object",
@@ -699,7 +710,7 @@
     },
     "GitHubSyncParams": {
       "type": "object",
-      "description": "Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.",
+      "description": "Method github/sync. Only a complete paginated read advances lastSuccessMs. Include the sources array even for an empty snapshot. Observe requires at least one source, including bound items missing from the ready set. Unavailable may omit sources.",
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "repositoryId": {"type": "string", "pattern": "^[1-9][0-9]*$"},
@@ -708,7 +719,14 @@
         "sources": {"type": "array", "items": {"$ref": "#/$defs/GitHubIssueSource"}},
         "retryAtMs": {"type": "integer", "minimum": 0}
       },
-      "required": ["homeId", "repositoryId", "projectRevision", "mode"]
+      "required": ["homeId", "repositoryId", "projectRevision", "mode"],
+      "if": {"properties": {"mode": {"enum": ["complete", "observe"]}}},
+      "then": {
+        "required": ["sources"],
+        "properties": {"sources": {"maxItems": 10000}},
+        "if": {"properties": {"mode": {"const": "observe"}}},
+        "then": {"properties": {"sources": {"minItems": 1}}}
+      }
     },
     "GitHubSyncResult": {
       "type": "object",
@@ -730,7 +748,9 @@
         "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"}
       },
-      "required": ["homeId", "projectRevision", "entry", "spec", "source", "base", "policyHash"]
+      "required": ["homeId", "projectRevision", "entry", "spec", "source", "base", "policyHash"],
+      "if": {"properties": {"entry": {"const": "ticket"}}},
+      "then": {"required": ["nodeId"]}
     },
     "GitHubPreview": {
       "type": "object",
@@ -828,7 +848,7 @@
     },
     "GitHubAttemptParams": {
       "type": "object",
-      "description": "Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.",
+      "description": "Method github/attempt. Stop revokes acceptance. All actions except stop and unknown require a process-local proof that never reaches a renderer or persisted record. Claim, report and verify require source, base and policyHash. Report requires candidateHash and verify requires evidence.",
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "attemptId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
@@ -841,7 +861,25 @@
         "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
         "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       },
-      "required": ["homeId", "attemptId", "action"]
+      "required": ["homeId", "attemptId", "action"],
+      "if": {"properties": {"action": {"not": {"enum": ["stop", "unknown"]}}}},
+      "then": {
+        "required": ["proof"],
+        "allOf": [
+          {
+            "if": {"properties": {"action": {"enum": ["claim", "report", "verify"]}}},
+            "then": {"required": ["source", "base", "policyHash"]}
+          },
+          {
+            "if": {"properties": {"action": {"const": "report"}}},
+            "then": {"required": ["candidateHash"]}
+          },
+          {
+            "if": {"properties": {"action": {"const": "verify"}}},
+            "then": {"required": ["evidence"]}
+          }
+        ]
+      }
     },
     "GitHubAttemptResult": {
       "type": "object",

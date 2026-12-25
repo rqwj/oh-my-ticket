@@ -1072,11 +1072,11 @@ export interface GitHubConfigureResult {
   [k: string]: unknown;
 }
 /**
- * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
+ * Method github/link. Create forbids nodeId. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
  */
 
 /**
- * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
+ * Method github/link. Create forbids nodeId. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
  */
 export interface GitHubLinkParams {
   /**
@@ -1085,7 +1085,7 @@ export interface GitHubLinkParams {
   homeId: string;
   projectRevision: string;
   action: "create" | "attach" | "accept" | "unlink" | "localize";
-  source?: GitHubIssueSource;
+  source: GitHubIssueSource;
   /**
    * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
    */
@@ -1116,11 +1116,11 @@ export interface GitHubLinkResult {
   [k: string]: unknown;
 }
 /**
- * Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.
+ * Method github/sync. Only a complete paginated read advances lastSuccessMs. Include the sources array even for an empty snapshot. Observe requires at least one source, including bound items missing from the ready set. Unavailable may omit sources.
  */
 
 /**
- * Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.
+ * Method github/sync. Only a complete paginated read advances lastSuccessMs. Include the sources array even for an empty snapshot. Observe requires at least one source, including bound items missing from the ready set. Unavailable may omit sources.
  */
 export interface GitHubSyncParams {
   /**
@@ -1214,11 +1214,11 @@ export interface GitHubConfirmResult {
   [k: string]: unknown;
 }
 /**
- * Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.
+ * Method github/attempt. Stop revokes acceptance. All actions except stop and unknown require a process-local proof that never reaches a renderer or persisted record. Claim, report and verify require source, base and policyHash. Report requires candidateHash and verify requires evidence.
  */
 
 /**
- * Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.
+ * Method github/attempt. Stop revokes acceptance. All actions except stop and unknown require a process-local proof that never reaches a renderer or persisted record. Claim, report and verify require source, base and policyHash. Report requires candidateHash and verify requires evidence.
  */
 export interface GitHubAttemptParams {
   /**
