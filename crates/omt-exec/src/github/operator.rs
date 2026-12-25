@@ -29,7 +29,7 @@ fn required<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 // Reject unknown keys instead of ever forwarding a renderer request to the daemon.
-fn validate(args: &Value) -> Result<&str> {
+pub fn validate_request(args: &Value) -> Result<&str> {
     let action = required(args, "action")?;
     let allowed: &[&str] = match action {
         "state" => &[],
@@ -115,6 +115,7 @@ pub(super) struct Session {
     path: PathBuf,
     kind: String,
     link: DaemonLink,
+    origin: LaunchOrigin,
 }
 
 impl Session {
@@ -125,9 +126,14 @@ impl Session {
         if args.get("homeId").is_some() && args["homeId"] != home_id {
             return Err(conflict("工作区 ID 已变化"));
         }
+        let origin = if args.get("homeId").is_some() {
+            LaunchOrigin::Desktop
+        } else {
+            LaunchOrigin::Cli
+        };
         let link = DaemonLink::connect(
             &ctx.runtime_dir,
-            "cli",
+            origin.as_str(),
             ctx.daemon_bin.as_deref(),
             &path,
             Some(&home_id),
@@ -137,6 +143,7 @@ impl Session {
             home_id,
             path,
             kind,
+            origin,
             link,
         })
     }
@@ -425,7 +432,7 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
     {
         return Err(Problem::new("FORBIDDEN", "GitHub 操作需要本机用户发起"));
     }
-    let action = validate(&args)?;
+    let action = validate_request(&args)?;
     let mut session = Session::open(ctx, &args)?;
     let mut query = json!({});
     if let Some(id) = args.get("previewId") {

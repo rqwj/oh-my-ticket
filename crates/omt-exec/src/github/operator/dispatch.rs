@@ -111,7 +111,7 @@ impl Session {
         {
             return Err(conflict("派工回执不匹配，请按编号核对状态"));
         }
-        if managed::start(ctx, &self.path, &a, &proof).is_err() {
+        if managed::start(ctx, &self.path, &a, &proof, self.origin).is_err() {
             let outcome = self.rpc(
                 "github/attempt",
                 json!({"attemptId":id,"action":"failed","reason":"launchFailed","proof":proof}),

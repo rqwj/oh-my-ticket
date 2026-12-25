@@ -176,7 +176,13 @@ pub(super) fn verified_path(rt: &Path, a: &Attempt) -> Option<PathBuf> {
     (hash(&bytes) == *expected).then_some(path)
 }
 
-pub(super) fn start(ctx: &local::Ctx, home: &Path, a: &Attempt, proof: &str) -> Result<(), String> {
+pub(super) fn start(
+    ctx: &local::Ctx,
+    home: &Path,
+    a: &Attempt,
+    proof: &str,
+    origin: LaunchOrigin,
+) -> Result<(), String> {
     let rt = &ctx.runtime_dir;
     let dir = layout::agent_dir(rt, &a.home_id, &a.agent_id)?;
     let spec = LaunchSpec {
@@ -204,7 +210,7 @@ pub(super) fn start(ctx: &local::Ctx, home: &Path, a: &Attempt, proof: &str) -> 
         binary_path: None,
         binary_args: vec![],
         model: spec.model.clone(),
-        launched_by: Some(LaunchOrigin::Cli),
+        launched_by: Some(origin),
         parent: None,
         mode: ExecMode::Headless,
         role: ExecRole::Worker,

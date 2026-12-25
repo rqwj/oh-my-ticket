@@ -213,9 +213,30 @@ pub async fn omt_call(
     method: String,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if method.starts_with("github/") {
+        return Err("请使用本地 GitHub 操作入口".into());
+    }
     let shared = shared.inner().clone();
     shared
         .with_session_async(move |session| session.call(&method, params))
+        .await
+}
+
+// A network read never holds the shared RPC mutex. Local controls use an
+// independent task and stay reachable during a slow paginated inbox read.
+#[tauri::command(async)]
+pub async fn github_operator(
+    shared: State<'_, SharedSession>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    shared
+        .inner()
+        .in_blocking_scope(move |scope| {
+            let request = scope.with_session(|session| {
+                crate::github::Request::for_home(&session.handshake_homes()?, params)
+            })?;
+            request.execute(&daemon::runtime_dir())
+        })
         .await
 }
 

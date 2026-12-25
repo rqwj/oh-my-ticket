@@ -153,10 +153,17 @@ pub(in crate::dispatch) fn advance(ctx: &mut Ctx, params: &Value) -> Result<Valu
         return Ok(json!({"attempt":r.attempt}));
     }
     let proof = opt_str(params, "proof").unwrap_or_default();
+    // A desktop holding the original, unspent proof may compensate its
+    // own failed registration. Worker reports must come from the CLI shim.
+    let registration_failure = phase == Phase::Queued
+        && action == "failed"
+        && r.owner.is_none()
+        && ctx.auth.kind == auth::ClientKind::Desktop
+        && ctx.auth.principal_id == r.attempt.approved_by;
     if phase.terminal()
         || !digest(proof)
         || sha256_hex(proof) != r.claim_hash
-        || ctx.auth.kind != auth::ClientKind::Cli
+        || (ctx.auth.kind != auth::ClientKind::Cli && !registration_failure)
         || r.owner
             .as_ref()
             .is_some_and(|s| s != &ctx.auth.principal_id)

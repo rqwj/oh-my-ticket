@@ -702,3 +702,27 @@ fn lost_ack_or_restart_never_resends_approved_work() {
     );
     c.advance(step(&a, "stopped"), "stopped");
 }
+
+#[test]
+fn desktop_only_compensates_its_own_unclaimed_launch_with_the_matching_proof() {
+    let ctx = TestCtx::spawn();
+    let (_proc, ep, mut cli, _, p) = setup(&ctx);
+    let mut desk = Client::new(&ep, "desktop");
+    cli.sync(&p, &[issue()]);
+    let preview = desk.plan(&p, &issue(), None);
+    let a = desk.approve(&preview);
+    assert_eq!(a["approvedBy"], desk.credential["principalId"]);
+    desk.refused("github/attempt", step(&a, "claim"));
+    let mut failed = step(&a, "failed");
+    failed["reason"] = "launchFailed".into();
+    let mut spoofed = failed.clone();
+    spoofed["proof"] = "1".repeat(64).into();
+    desk.refused("github/attempt", spoofed);
+    desk.advance(failed, "failed");
+    let p2 = cli.plan(&p, &issue(), None);
+    let a2 = cli.approve(&p2);
+    desk.refused("github/attempt", step(&a2, "failed"));
+    cli.advance(step(&a2, "claim"), "running");
+    desk.refused("github/attempt", step(&a2, "failed"));
+    cli.advance(step(&a2, "failed"), "failed");
+}
