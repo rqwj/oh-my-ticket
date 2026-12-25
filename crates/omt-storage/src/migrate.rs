@@ -36,6 +36,21 @@ pub enum DetectedVersion {
 /// Read-only version detection over an ALREADY-OPEN connection.
 pub fn detect_version(conn: &Connection) -> Result<DetectedVersion> {
     let user_version = store::get_user_version(conn)?;
+    if user_version == crate::github::VERSION && crate::github::known_schema(conn) {
+        return Ok(DetectedVersion::Current);
+    }
+    // Never treat a partially restored, downgraded v5 store as unguarded v4.
+    if user_version < crate::github::VERSION
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'github_bindings')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(store::sql_err("github version fence"))?
+    {
+        return Ok(DetectedVersion::TooNew(crate::github::VERSION));
+    }
     if user_version > 0 {
         return Ok(classify(user_version));
     }
@@ -244,11 +259,14 @@ pub fn migrate_to_current(
 ) -> Result<MigrationReport> {
     let detected = detect_version(conn)?;
     match detected {
-        DetectedVersion::Current => Ok(MigrationReport {
-            from: KNOWN_SCHEMA_VERSION,
-            to: KNOWN_SCHEMA_VERSION,
-            steps: vec![],
-        }),
+        DetectedVersion::Current => {
+            let version = store::get_user_version(conn)?.max(KNOWN_SCHEMA_VERSION);
+            Ok(MigrationReport {
+                from: version,
+                to: version,
+                steps: vec![],
+            })
+        }
         DetectedVersion::TooNew(found) => Err(Problem::with_details(
             error::SCHEMA_TOO_NEW,
             format!("refusing to touch schema v{found} newer than known v{KNOWN_SCHEMA_VERSION}"),

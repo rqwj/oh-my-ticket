@@ -949,7 +949,8 @@ pub fn rebuild(
         }
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         reset_counters(conn, &ids)?;
-        set_meta(conn, "schema_version", &KNOWN_SCHEMA_VERSION.to_string())?;
+        let version = get_user_version(conn)?.max(KNOWN_SCHEMA_VERSION);
+        set_meta(conn, "schema_version", &version.to_string())?;
         let _ = now_iso;
         Ok(())
     })();

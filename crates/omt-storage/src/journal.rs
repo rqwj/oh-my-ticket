@@ -365,6 +365,11 @@ pub enum DbChange {
         key: String,
         value: String,
     },
+    GithubBinding {
+        node_id: String,
+        previous: Option<String>,
+        binding: Option<Box<crate::github::Binding>>,
+    },
     CounterBump {
         prefix: String,
     },
@@ -715,6 +720,8 @@ impl Storage {
             return Err(canceled_problem(&mutation.command_id, "before-journal"));
         }
 
+        let prepared = crate::github::prepare(self, mutation)?;
+        let mutation = prepared.as_ref();
         // Phase PREPARED — durable BEFORE any file is touched.
         self.journal_insert(mutation)?;
 
@@ -1028,6 +1035,13 @@ pub(crate) fn apply_db_changes(tx: &Connection, changes: &[DbChange]) -> Result<
             DbChange::MetaSet { key, value } => {
                 store::set_meta(tx, key, value)?;
             }
+            DbChange::GithubBinding {
+                node_id,
+                previous,
+                binding,
+            } => {
+                crate::github::apply_change(tx, node_id, previous.as_deref(), binding.as_deref())?;
+            }
             DbChange::CounterBump { prefix } => {
                 store::bump_counter(tx, prefix)?;
             }
@@ -1166,7 +1180,7 @@ impl Storage {
                     },
                 ));
             };
-            let parsed = markdown::parse_node_file(&existing)?;
+            let parsed = crate::github::parse_for_rewrite(&self.conn, &existing)?;
             let new_body = markdown::replace_children_block(&parsed.body, &block);
             let parent_content = serialize_from_row(parent_node, None, &new_body);
             plan.push_file(FileOp::Write {
@@ -1251,7 +1265,7 @@ impl Storage {
                 },
             ));
         };
-        let parsed = markdown::parse_node_file(raw_existing)?;
+        let parsed = crate::github::parse_for_rewrite(&self.conn, raw_existing)?;
         let mut body = parsed.body;
         if let Some(replacement) = &replace_body {
             body = replacement.clone();
@@ -1356,7 +1370,7 @@ impl Storage {
                 },
             ));
         };
-        let parsed = markdown::parse_node_file(raw_existing)?;
+        let parsed = crate::github::parse_for_rewrite(&self.conn, raw_existing)?;
         let mut root_after = moved_before.clone();
         root_after.path = new_path.clone();
         root_after.updated_at = now.clone();
@@ -1385,7 +1399,7 @@ impl Storage {
                             },
                         )
                     })?;
-                let parsed_old = markdown::parse_node_file(&raw)?;
+                let parsed_old = crate::github::parse_for_rewrite(&self.conn, &raw)?;
                 let content = serialize_from_row(
                     old_parent_node,
                     None,
@@ -1406,7 +1420,7 @@ impl Storage {
                     d.insert("path".into(), new_parent.path.clone().into());
                 })
             })?;
-            let parsed_new = markdown::parse_node_file(&raw)?;
+            let parsed_new = crate::github::parse_for_rewrite(&self.conn, &raw)?;
             let content = serialize_from_row(
                 new_parent,
                 None,

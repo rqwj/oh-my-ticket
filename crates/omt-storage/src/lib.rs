@@ -17,6 +17,7 @@ pub mod backup;
 pub mod clock;
 pub mod fault;
 pub mod files;
+pub mod github;
 pub mod home_lock;
 pub mod invariants;
 pub mod journal;

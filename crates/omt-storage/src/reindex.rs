@@ -22,6 +22,7 @@
 
 use crate::clock::MillisClock;
 use crate::files::{sha256_hex, DiskFiles};
+use crate::github;
 use crate::outbox;
 use crate::store;
 use crate::{Problem, Result};
@@ -31,6 +32,7 @@ use omt_domain::types::NodeRow;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One stray-file import candidate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -87,6 +89,14 @@ pub struct ReindexPlan {
     pub moves: Vec<MoveAction>,
     pub conflicts: Vec<Conflict>,
     pub quarantines: Vec<QuarantineSnapshot>,
+    /// Ticket id -> marker digest for reservations missing from this index.
+    /// Includes both new imports and previously indexed files from a checkout.
+    #[serde(
+        default,
+        rename = "githubMarkers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub github_markers: BTreeMap<String, String>,
 }
 
 impl ReindexPlan {
@@ -95,6 +105,7 @@ impl ReindexPlan {
             && self.moves.is_empty()
             && self.conflicts.is_empty()
             && self.quarantines.is_empty()
+            && self.github_markers.is_empty()
     }
 }
 
@@ -125,12 +136,41 @@ fn canonical_move_target(node: &NodeRow) -> String {
 pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
     let mut plan = ReindexPlan::default();
     let nodes = store::list_nodes(conn, None, None)?;
+    let bindings: BTreeMap<_, _> = github::list(conn)?
+        .into_iter()
+        .map(|b| (b.node_id.clone(), b))
+        .collect();
+    let (mut issues, mut locations): (BTreeSet<_>, BTreeSet<_>) = bindings
+        .values()
+        .map(|b| {
+            let (issue, loc) = b.keys();
+            (issue.to_string(), loc.to_string())
+        })
+        .unzip();
+    let mut ids: BTreeSet<_> = nodes.iter().map(|n| n.id.clone()).collect();
+    let mut marked_ids: BTreeSet<_> = bindings.keys().cloned().collect();
+    let marker_conflict = |path: &str| Conflict {
+        kind: "github-binding".into(),
+        detail: format!("missing, malformed or conflicting GitHub marker in {path}"),
+    };
+    let mut recover = |plan: &mut ReindexPlan, path: &str, marker: github::Binding| {
+        let (issue, location) = marker.keys();
+        if !marked_ids.insert(marker.node_id.clone())
+            || !issues.insert(issue.into())
+            || !locations.insert(location.into())
+        {
+            plan.conflicts.push(marker_conflict(path));
+        } else {
+            plan.github_markers
+                .insert(marker.node_id.clone(), marker.marker_hash());
+        }
+    };
 
     let mut claimed_paths: std::collections::BTreeSet<String> = Default::default();
     let mut target_dirs: std::collections::BTreeMap<String, String> = Default::default();
 
     for node in &nodes {
-        if files.read_optional(&node.path)?.is_none() {
+        let Some(text) = files.read_optional(&node.path)? else {
             // Missing active member → quarantine candidate with FULL identity.
             let body = last_known_body(conn, &node.id);
             plan.quarantines.push(QuarantineSnapshot {
@@ -147,6 +187,17 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
                 reason: "markdown-missing".to_string(),
             });
             continue;
+        };
+        match (bindings.get(&node.id), github::marker_from(&text)) {
+            (Some(binding), Ok(marker)) if binding.matches(marker.as_ref()) => (),
+            (None, Ok(None)) => (),
+            (None, Ok(Some(marker)))
+                if marker.node_id == node.id
+                    && node.node_type == omt_domain::types::NodeType::Ticket =>
+            {
+                recover(&mut plan, &node.path, marker);
+            }
+            _ => plan.conflicts.push(marker_conflict(&node.path)),
         }
         claimed_paths.insert(node.path.clone());
         let target = canonical_move_target(node);
@@ -175,9 +226,9 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
             continue;
         }
         // A quarantined candidate's path must NOT be re-imported as a stray.
-        let id = files
-            .read_optional(&rel_path)?
-            .and_then(|text| markdown::parse_node_file(&text).ok())
+        let text = files.read_optional(&rel_path)?.unwrap_or_default();
+        let id = markdown::parse_node_file(&text)
+            .ok()
             .and_then(|parsed| parsed.attrs.id)
             .filter(|id| {
                 !plan
@@ -185,6 +236,17 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
                     .iter()
                     .any(|q| q.id == *id && q.path == rel_path)
             });
+        // Seeded from all reservations, including quarantined rows, so a
+        // copied file cannot silently resurrect a deleted Ticket.
+        let duplicate_id = id.as_ref().is_some_and(|id| !ids.insert(id.clone()));
+        match github::marker_from(&text) {
+            Ok(Some(marker)) if !duplicate_id => recover(&mut plan, &rel_path, marker),
+            Ok(None)
+                if !id.as_ref().is_some_and(|id| {
+                    bindings.contains_key(id) || plan.github_markers.contains_key(id)
+                }) => {}
+            _ => plan.conflicts.push(marker_conflict(&rel_path)),
+        };
         plan.imports.push(ImportCandidate { path: rel_path, id });
     }
 
@@ -214,6 +276,10 @@ pub fn execute(
     }
 
     // ── drift gates BEFORE any write: observed state must match the plan ──
+    // This also catches new marker collisions on files outside the plan.
+    if dry_run(conn, files)? != *plan {
+        return Err(drift_problem("reindex input changed since dry-run"));
+    }
     for action in &plan.moves {
         if files.read_optional(&action.from)?.is_none() {
             return Err(drift_problem(&format!(
@@ -247,6 +313,24 @@ pub fn execute(
 
     let mut executed = ExecutedReindex::default();
     let home_id = store::get_home_id(conn)?;
+
+    // Existing tickets may have acquired markers via a checkout. New files
+    // are reserved below in the transaction that imports their node row.
+    if !plan.github_markers.is_empty() {
+        store::in_transaction(conn, |tx| {
+            for (id, hash) in &plan.github_markers {
+                let Some(node) = store::get_node(tx, id)? else {
+                    continue;
+                };
+                let binding = github::marker_from(&files.read(&node.path)?)?
+                    .filter(|b| b.node_id == *id && b.marker_hash() == *hash)
+                    .ok_or_else(|| drift_problem("GitHub marker changed during reindex"))?;
+                github::enable_in_tx(tx)?;
+                github::insert(tx, &binding)?;
+            }
+            Ok(())
+        })?;
+    }
 
     // ── moves: rename directory, then update the row ──
     for action in &plan.moves {
@@ -403,9 +487,25 @@ pub fn execute(
                 .clone()
                 .unwrap_or_else(|| now_iso.clone()),
         };
-        store::insert_node(conn, &node, 1)?;
+        let marker = github::marker_from(&text)?;
+        if marker.as_ref().map(github::Binding::marker_hash).as_ref()
+            != plan.github_markers.get(&id)
+            || import.id.as_deref() != Some(&id)
+        {
+            return Err(drift_problem(
+                "ticket or GitHub marker changed during reindex",
+            ));
+        }
         let indexed_body = markdown::strip_children_block(&parsed.body);
-        store::index_node(conn, &id, &node.title, &indexed_body)?;
+        store::in_transaction(conn, |tx| {
+            if let Some(binding) = &marker {
+                github::enable_in_tx(tx)?;
+                github::insert(tx, binding)?;
+            }
+            store::insert_node(tx, &node, 1)?;
+            store::index_node(tx, &id, &node.title, &indexed_body)?;
+            store::reset_counters(tx, std::slice::from_ref(&id))
+        })?;
         executed.imported += 1;
     }
 

@@ -1354,9 +1354,10 @@ fn offline_doctor(globals: &GlobalArgs, args: &[String]) -> CliResult<()> {
     };
     let outcome = (|| -> Result<serde_json::Value> {
         // Too-new schema cohort (fail closed upstream, reported here).
-        let user_version = omt_storage::store::get_user_version(storage.conn())?;
-        cohorts["schemaTooNew"] =
-            serde_json::json!(user_version > omt_storage::store::KNOWN_SCHEMA_VERSION);
+        cohorts["schemaTooNew"] = serde_json::json!(matches!(
+            omt_storage::migrate::detect_version(storage.conn())?,
+            omt_storage::migrate::DetectedVersion::TooNew(_)
+        ));
 
         // Orphan recovery dirs: non-empty `.omt/recovery/<commandId>/`.
         let recovery_root = home.join(omt_storage::RECOVERY_ROOT);
