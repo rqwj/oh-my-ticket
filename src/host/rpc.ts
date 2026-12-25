@@ -12,7 +12,7 @@
  *   search      { query?, limit? }                 → NodeSummary[] (@-trigger candidates)
  *   get         { id }                             → { node, parent?, children, body, runs }
  *   update      { id, ...changes }                 → NodeSummary
- *   execute     { id, sessionId }                  → NodeSummary (claim + running mark)
+ *   execute     { id, sessionId, expectedHome? }                  → NodeSummary (claim + running mark)
  *   recent      { sessionId }                      → NodeSummary[]
  *   reindex     {}                                 → { nodes, edges, skipped }
  *   run-list    {}                                 → { runs: RunSummary[] } (progress/stalled/grouping flags)
@@ -89,7 +89,11 @@ const updatePayloadSchema = z.object({
 const reindexPayloadSchema = z.object({ ...sessionField }).strict()
 const skillsPayloadSchema = z.object({ ...sessionField }).strict()
 const recentPayloadSchema = z.object({ sessionId: z.string().min(1) }).strict()
-const executePayloadSchema = z.object({ id: z.string().min(1), sessionId: z.string().min(1) }).strict()
+const executePayloadSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  expectedHome: z.string().min(1).optional(),
+}).strict()
 const createPayloadSchema = z.object({
   type: z.enum(['epic', 'story', 'substory', 'ticket', 'subticket']),
   title: z.string().min(1),
@@ -437,6 +441,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             ...(result.home.path !== undefined ? { home: result.home.path } : {}),
             ...(result.home.kind !== undefined ? { scope: result.home.kind } : {}),
             ...(runningInfo !== undefined ? { running: runningInfo } : {}),
+            ...(result.executionRestricted === true ? { executionRestricted: true } : {}),
             node: result.node,
             ...(result.parent != null ? { parent: summarize(result.parent) } : {}),
             children: result.children.map(summarize),
@@ -510,6 +515,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           // holding this ticket, with this session as the recorded executor.
           const { node, home } = await service.executeNode(parsed.data.id, {
             cwd: cwdOf(parsed.data.sessionId),
+            expectedHome: parsed.data.expectedHome,
             sessionId: parsed.data.sessionId,
           })
           running?.start(

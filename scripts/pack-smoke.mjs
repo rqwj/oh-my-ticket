@@ -18,7 +18,7 @@
  * Exits non-zero on any failed assertion. Run: node scripts/pack-smoke.mjs
  */
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -221,6 +221,14 @@ function rootInvariants() {
   })
   rmSync(packEnv.npm_config_cache, { recursive: true, force: true })
   const files = JSON.parse(packList)[0].files.map(f => f.path)
+  for (const file of ['lib/index.js', 'lib/client.js', 'lib/client.js.map']) {
+    const included = files.includes(file)
+    check(`root tarball includes ${file}`, included)
+    if (!included) continue
+    const bundle = readFileSync(join(REPO, file), 'utf8').replaceAll('\\', '/')
+    check(`${file} omits the build directory`, !bundle.includes(REPO.replaceAll('\\', '/'))
+      && !/dsh-css:(?:[a-z]:)?\//i.test(bundle))
+  }
   check('root tarball file set unchanged (lib/ + cordis.patch.yml, no bin/ leak)', files.every(f => f.startsWith('lib/') || f === 'cordis.patch.yml' || f === 'README.md' || f === 'LICENSE' || f === 'package.json'), files.slice(0, 5).join(','))
 }
 

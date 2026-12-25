@@ -25,6 +25,7 @@ import { OmtClient, OmtProtocolError } from '@omt/client-ts'
 import type {
   ClaimContext,
   ClaimRunResult,
+  GetNodeResult,
   HandshakeOutcome,
   NodeFilter,
   NodeSummary as ProtoNodeSummary,
@@ -950,15 +951,10 @@ export class OmtService {
 
   async showNodeIn(home: HomeRef, id: string): Promise<ShowResult & { home: HomeRef; runs: Array<{ runId: string; title?: string; status: RunStatus; itemState: string; progress: Record<string, number> }> }> {
     try {
-      const result = await this.rpc<{
-        node: NodeView
-        parent?: ProtoNodeSummary
-        children: ProtoNodeSummary[]
-        body: string
-        runs?: Array<{ runId: string; title?: string; status: ProtoRunStatus; itemState: string; progress: Progress }>
-      }>('node/get', { homeId: home.homeId, nodeId: id })
+      const result = await this.rpc<GetNodeResult>('node/get', { homeId: home.homeId, nodeId: id })
       return {
         home,
+        ...(result.executionRestricted === true ? { executionRestricted: true } : {}),
         node: nodeOf(result.node),
         ...(result.parent != null ? { parent: summaryAsNode(result.parent) } : {}),
         children: (result.children ?? []).map(summaryAsNode),
@@ -1039,8 +1035,12 @@ export class OmtService {
     }
   }
 
-  async executeNode(id: string, context: { cwd?: string; sessionId?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
+  async executeNode(id: string, context: { cwd?: string; sessionId?: string; expectedHome?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
     const { home } = await this.resolveNodeHome(id, context.cwd)
+    // Resolve on the host. The caller can constrain the result, never select a path.
+    if (context.expectedHome !== undefined && home.path !== context.expectedHome) {
+      throw new OmtError('INVALID_INPUT', 'Ticket home changed. Reopen the ticket before executing.')
+    }
     try {
       const result = await this.rpc<{ node: NodeView }>('node/execute', { homeId: home.homeId, nodeId: id })
       if (context.sessionId !== undefined) this.noteExecutor(id, context.sessionId)

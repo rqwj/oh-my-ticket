@@ -166,6 +166,16 @@ it('codec serializes a reference into model-readable ticket content', async () =
   expect(source.codec!.clipboardText('TICKET-0001')).toBe('@TICKET-0001')
 })
 
+it('blocks a restricted reference before reading the body into a message or recording a relation', async () => {
+  if (!GET_OK.ok) throw new Error('invalid fixture')
+  const get = { ok: true as const, value: { ...GET_OK.value as object, executionRestricted: true } }
+  const serialized: Array<string | undefined> = []
+  const source = createTicketSource(stubRpc({ get }), sessionId => serialized.push(sessionId), t, () => SESSION.sessionId)
+  await expect(source.codec!.serialize('TICKET-0001', new AbortController().signal))
+    .rejects.toThrow(zh['doc.executionRestricted'])
+  expect(serialized).toEqual([])
+})
+
 it('codec throws on RPC failure (blocks the send per contract)', async () => {
   const rpc = stubRpc({ get: { ok: false, error: { message: 'NOT_FOUND: unknown node' } } })
   const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)

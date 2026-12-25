@@ -153,6 +153,24 @@ it('daemon events stream into the change hub until the client detaches', async (
   }
 })
 
+it('forwards live changes from a previously opened home after another workspace subscribes', async () => {
+  const fixture = await createRuntimeFixture({ label: 'events-homes', workspace: true })
+  const observer = new OmtService({ runtimeDir: fixture.runtimeDir, name: 'observer-homes', noSpawn: true })
+  try {
+    await observer.ready()
+    const seen = new Set<string>()
+    observer.hub.subscribe(event => seen.add(event.home))
+    for (const home of [fixture.globalHome, fixture.workspaceHome!]) {
+      await fixture.service.createNode(home, { type: 'epic', title: 'multi-home' })
+    }
+    await waitFor(() => seen.size === 2 ? true : undefined, 3000)
+    expect(seen).toEqual(new Set([fixture.globalHome.homeId, fixture.workspaceHome!.homeId]))
+  } finally {
+    await observer.close()
+    await fixture.stop()
+  }
+})
+
 // TICKET-0123 acceptance: SSE survives a daemon restart BY CURSOR — the
 // observing service reconnects (client auto-resume replays from its last
 // delivered cursor), and a mutation committed by the NEW daemon still lands
