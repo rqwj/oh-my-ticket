@@ -49,12 +49,10 @@
 
 ### 2.3 details 面板（右侧）
 
-- `details` 是 single 座位，被 ui-conversation 的 DetailsPanel 占据；**没有并列第二面板的座位**（上游议题）。
-- 临时接管模式（实测可用）：选中时 `slots.register({ name: 'details', priority: -10 }, …)` + `ctx.layout.openDetails()`；关闭时 dispose 注册，原面板自动恢复。
-- 宿主列宽常量：`DETAILS_DEFAULT=360 / MIN=300 / MAX=520`——面板内容按 360px 设计。
-- 点击工具行（`data-chat-call-id`）的单向让位：捕获阶段 document 监听 + dispose 遮蔽（不关列）。
+- DSH Web 0.2.1-rc.2 和 0.3.0-rc.4 用 `shell.overlay` 按需挂载右侧工单浮层。根浮层没有框架分配的会话，修改操作必须沿用读取文档时的会话和工单库。关闭时释放浮层和工具行监听。
+- 若旧宿主同时提供 `layout.openDetails` 和 `layout.closeDetails`，保留临时接管 `details` 的路径，关闭后显示原有工具详情。
 
-### 2.4 chain 型 slot 的坑（真实 bug，TICKET-0021）
+### 2.4 早期链式插槽的会话归属（TICKET-0021）
 
 - **matched share 在选举瞬间冻结**。select 里读全局"当前会话"之类的侧信道 → 会话切换首帧读到旧值且不可更正。
 - 正确做法：select 无条件认领（`select: () => ({})`），组件用**框架下发的 sessionId prop**（session 作用域标准件）做归属。
@@ -94,9 +92,15 @@
 
 ### 3.3 RPC 与推送
 
-- 外部插件用通用通道：`ctx.connection.rpc.handle('/omt', handler, { authority: 'loopback' })`（Typert `@Remote` 的严格 client 描述符依赖 monorepo 构建）。envelope：`POST /omt/<endpoint>`，body `{type:'client-request', rpcId, method, payload}`。
-- zod 用 **v4**（DSH 版本；v3 的 ZodIssue 类型不兼容）。
-- host→browser 推送：转发事件走 `API_REMOTE_FORWARDED_EVENTS` **固定白名单（不可扩展）**；插件自有推送用 `ctx.webServer.register()` 起 **SSE 端点**（Node req/res 形态），client 用 EventSource（同源、自动重连）。
+- 两端通过 DSH 的连接服务通信。0.2.1-rc.2 的 `rpc.handle` 在 Connection 的上下文读取 `webServer`。仅给 OMT 声明注入无法满足这个接收方的要求。使用连接服务面向所有者的 `fetch.register`，让 DSH 处理认证、请求限制和卸载。不要直接挂到无认证的 Web 路径。
+- 浏览器将逻辑调用 `/omt` 封装为 `rpc.call('/api', 'omt', { endpoint, payload }, signal)`。Host 收到 `POST /api/omt`，按 DSH 的 `clientRequestSchema` 解析，再按 OMT 的端点校验参数、会话和数据归属。现有 daemon 协议不变。
+- 同一权限下的 `GET /api/omt/events` 提供 SSE。断开、取消、缓冲区满或插件卸载时释放订阅。重连时重新读取当前视图，浏览器关闭详情后保留的选中标记不能重新打开详情。
+- 服务和组件按实际能力注册。Web 0.2.1-rc.2 和 0.3.0-rc.4 的默认配置都缺少 `settingsScope`，因此只让提示词设置依赖这个服务。两个版本的 `conversation.chat.turnTail` 均为 list，注册时提供稳定的 `id`，组件按宿主传来的 `sessionId` 取数据。
+
+- DSH Web 0.2 和 0.3 用 `sessions.list.byId` 里 `retainedBy.mainView > 0` 的行表示当前会话。抽屉、浮窗和文档层共用 `mainSession`，侧栏按钮无需推断当前项。跨会话清理共享的树、Run 和引用摘要。提交 `@工单` 时从当前会话读取，不能借用最近一次搜索的会话。
+- 初次建库只在明确选中当前项目创建根 Epic 时创建 `<cwd>/.omt`。目录位置取自活跃会话。并发请求共用一次登记和重连。按编号直接打开工单或 Run 也要先解析工作区，以免首次读取抢在目录树之前命中同号全局项。
+- 同时验证两个项目和全局库都有 `EPIC-0001` 的情况。切换项目时检查未提交的进度、正文草稿、重试和 Run 操作，断线后检查面板能关闭、重连能更新、在途读取不会使面板重开。
+
 - skill 内嵌：`ctx.skills.register({ name, description, content, source: 'runtime' })`；多 skill 可同时激活（用户手势逐个注入、模型按需加载）。
 
 ---
@@ -106,7 +110,7 @@
 - host 核心逻辑纯 vitest（node 环境，temp dir）。
 - client controller 测试：`vitest.config.ts` alias 掉 platform 模块（`dsh-client-runtime/client` → 本地 mock）；涉及 DOM 的用例文件首行 `// @vitest-environment jsdom`（jsdom 要显式装）。
 - e2e 需要模型时：实例要带 provider token 的环境变量（settings.yaml 只存 `apiKeyEnv` 名字）。
-- RPC 端点可以直接 curl 冒烟（envelope 简单），不必等浏览器。
+- [在全新 profile 验证打包插件](runtime/distribution.md#独立-web-配置试用)。登录前两条路由都应拒绝访问。登录后核对网页建票、CLI 读写、事件推送、详情编辑与关闭。开发者控制台不能出现插件加载失败或脚本异常。仅测试 Node 导入或 HTTP 状态码会漏掉浏览器服务注入和插槽错误。
 
 ## 五、协作机制（OMT 自身约定，可供参考）
 

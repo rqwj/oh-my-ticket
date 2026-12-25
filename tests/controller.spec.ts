@@ -119,6 +119,84 @@ it('SSE refresh preserves the selected home and subsequent action scope for coll
   }
 })
 
+it('opens the active document without a legacy DSH layout and keeps its session through SSE', async () => {
+  vi.useFakeTimers()
+  const close = vi.fn()
+  let stream!: { onmessage?: (event: { data: string }) => void; onopen?: () => void }
+  vi.stubGlobal('EventSource', class {
+    constructor() { stream = this }
+    onmessage?: (event: { data: string }) => void
+    close = close
+  })
+  try {
+    const opened = vi.fn()
+    const disposed = vi.fn()
+    const scoped = new OmtController({
+      async call(_channel, endpoint, payload) {
+        calls.push({ endpoint, payload })
+        return endpoint === 'get' ? GET_OK : TREE_OK
+      },
+    })
+    scoped.attachDetailsShadow(() => { opened(); return disposed })
+    const stop = scoped.connectEvents()
+    stream.onopen!()
+    await scoped.select('TICKET-0001', 'selected')
+    expect(opened).toHaveBeenCalledOnce()
+    scoped.noteSession('different')
+    // A reconnection can miss the last event. No new data frame is needed.
+    stream.onopen!()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(calls.filter(call => call.endpoint === 'get').map(call => call.payload.sessionId)).toEqual(['selected', 'selected'])
+    expect(scoped.doc.getSnapshot()).toMatchObject({ status: 'ready', sessionId: 'selected' })
+    scoped.closeDoc()
+    expect(disposed).toHaveBeenCalledOnce()
+    stream.onmessage!({ data: '{}' })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(scoped.doc.getSnapshot()).toEqual({ status: 'idle' })
+    expect(opened).toHaveBeenCalledOnce()
+    calls = []
+    stream.onmessage!({ data: '{"run":{"id":"old"}}' })
+    stop()
+    stop()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(stream.onmessage).toBeNull()
+    expect(stream.onopen).toBeNull()
+    expect(close).toHaveBeenCalledOnce()
+    expect(calls).toEqual([])
+  } finally {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
+
+it('does not reopen a closed overlay when a pending edit finishes', async () => {
+  await controller.select('TICKET-0001', 's1')
+  const saving = controller.rename('TICKET-0001', 'Renamed', 's1')
+  controller.closeDoc()
+  await saving
+  expect(controller.doc.getSnapshot()).toEqual({ status: 'idle' })
+  expect(shadowAttachCount).toBe(1)
+})
+
+it('releases the open overlay, tab subscription and document listener on plugin disposal', async () => {
+  const off = vi.fn()
+  controller.attachViewTab(() => off)
+  await controller.select('TICKET-0001')
+  const remove = vi.spyOn(document, 'removeEventListener')
+  try {
+    controller.dispose()
+    controller.setPanelMode('float')
+    controller.toggleDrawer()
+    controller.dispose()
+    expect(remove).toHaveBeenCalledWith('click', expect.any(Function), true)
+    expect(off).toHaveBeenCalledOnce()
+    expect(shadowDispose.called).toBe(true)
+    expect(controller.doc.getSnapshot()).toEqual({ status: 'idle' })
+  } finally {
+    remove.mockRestore()
+  }
+})
+
 it('keeps the latest selection when an older request resolves last', async () => {
   const pending = new Map<string, (result: RpcResultLike) => void>()
   const latest = new OmtController({

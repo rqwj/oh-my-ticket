@@ -33,13 +33,13 @@ DSH 插件启用后，完整 OMT 操作规范默认写入系统提示，不必�
   自动保存到工作区 `.omt/ui-filters.json`，刷新自动恢复，面板内一键重置
 - 归档独立维度（与生命周期状态正交，归档只读）、折叠状态跨会话记忆
 - 窄视口适配（<640px 抽屉全宽、拖拽把手退役）、键盘焦点环规范
-- 变更即时推送：自有 SSE 通道（`/omt/events`），模型改完 UI 立刻刷新
+- 变更即时推送：通过 DSH 认证的 SSE 通道（`/api/omt/events`）刷新视图
 
 ### 文档详情面板
 
-- 选中节点即在右侧 details 列打开完整文档（动态遮蔽，关闭自动恢复原工具详情）
+- 选中节点即在右侧打开完整文档。支持旧版详情列的宿主保留原工具详情，其他 Web 配置使用独立浮层
 - 标题/状态/优先级/归档操作、追加进度记录、相对时间展示
-- "执行"按钮：把 ticket 引用进输入框提交执行，执行中状态展示并锁定面板操作
+- 会话提供输入能力时，可用“执行”把 ticket 引用提交到对话。执行中显示状态并锁定面板操作
 
 ### 模型与 UI 双向联动
 
@@ -109,23 +109,17 @@ macOS Apple 芯片用户可在 [Releases](https://github.com/rqwj/oh-my-ticket/r
 
 ### DSH 插件
 
+**v0.7.0 的公开插件有 Web 兼容问题。** 见 [GitHub 发布说明](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0)。以下步骤使用含修复的源码构建。也可直接使用与该源码匹配的本地包。请先确认 `omt` 和 `omt-daemon` 是同版并且都在 PATH 中。
+
 ```sh
-# 本仓库构建并打包：
-pnpm install && pnpm build && npm pack    # → dsh-oh-my-ticket-0.7.0.tgz
-
-# 安装进目标 DSH profile（profile 的 dsh.profile.bundles 依次为）：
-#   @deepseek-ai/dsh-base, @deepseek-ai/dsh-web-app, dsh-oh-my-ticket
-pnpm dsh plugin --profile <profile> add /path/to/dsh-oh-my-ticket-0.7.0.tgz
-
-# 或直接从 npm 安装已发布版本：
-pnpm dsh plugin --profile <profile> add dsh-oh-my-ticket@0.7.0
+pnpm install --frozen-lockfile
+pnpm build
+npm pack --ignore-scripts
 ```
 
-daemon 二进制随主包以 optionalDependency 自动带入（`@oh-my-ticket/darwin-arm64`），
-也可通过 install.sh 或 GitHub Release 独立获取。
+按[独立 Web 配置试用](docs/runtime/distribution.md#独立-web-配置试用)先确认侧栏可打开工单、当前 profile 能读写、CLI 更新会推送到浏览器。要安装到已有的 Web profile，使用 `dsh plugin --profile web add /绝对路径/插件包.tgz`，再重启该 profile。单独运行 `npm install` 无法注册 DSH 的浏览器模块。只有对应版本的 npm 包已发布，才可以直接指定版本从 npm 安装。
 
-在工作区根目录 `mkdir .omt` 即可让该项目拥有独立的 ticket 库（随项目进 git）。
-安装/升级后需重启 `dsh web` 进程，新版本的工具与 UI 才会生效。
+创建首个 Epic 时选择“当前工作区”，OMT 会在项目根目录初始化 `.omt/`。项目之间可能有同号的工单。个人试用时使用空白项目，并将配置、运行目录和数据目录一起隔离。
 
 ## 🛠 开发
 

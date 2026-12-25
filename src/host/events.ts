@@ -1,46 +1,51 @@
-/**
- * SSE route for OMT change notifications: GET /omt/events keeps the
- * connection open and pushes one `data:` frame per change-hub event. The
- * browser subscribes with EventSource (same origin, auto-reconnect).
- * U7a: the hub is fed by daemon event envelopes via the runtime service.
- */
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import type { ChangeHub } from './service.ts'
 
-/** Structural ctx.webServer face (route registration only). */
-interface WebServerLike {
-  register(route: {
-    kind: 'exact' | 'prefix'
-    path: string
-    handler: (req: { on(event: 'close', fn: () => void): void }, res: {
-      writeHead(status: number, headers: Record<string, string>): void
-      write(chunk: string): void
-      end(): void
-    }) => void
-  }): () => void
-}
-
-/** Register the Server-Sent Events route broadcasting hub changes. */
+/** Keep change notifications under the same DSH owner check as ticket RPC. */
 export function registerOmtEvents(ctx: Context, hub: ChangeHub): void {
-  const webServer = (ctx as unknown as { webServer?: WebServerLike }).webServer
-  if (webServer === undefined) {
-    console.warn('[omt] webServer service unavailable — change push disabled')
-    return
-  }
-  webServer.register({
-    kind: 'exact',
-    path: '/omt/events',
-    handler(req, res) {
-      res.writeHead(200, {
+  const streams = new Set<() => void>()
+  ctx.effect(() => () => {
+    for (const close of streams) close()
+  })
+  ctx.connection.fetch.register({
+    path: '/api/omt/events',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch({ signal }) {
+      const encoder = new TextEncoder()
+      let unsubscribe: (() => void) | undefined
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (signal.aborted) return controller.close()
+          const close = () => {
+            if (!unsubscribe) return
+            unsubscribe()
+            controller.close()
+          }
+          const off = hub.subscribe(event => {
+            // A disconnected or stalled viewer must not build an unbounded queue.
+            if ((controller.desiredSize ?? 0) <= 0) return close()
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+          })
+          unsubscribe = () => {
+            unsubscribe = undefined
+            off()
+            signal.removeEventListener('abort', close)
+            streams.delete(close)
+          }
+          streams.add(close)
+          signal.addEventListener('abort', close, { once: true })
+          controller.enqueue(encoder.encode(': omt events\n\n'))
+        },
+        cancel() {
+          unsubscribe?.()
+        },
+      }, { highWaterMark: 64 })
+      return new Response(body, { headers: {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache',
-        'connection': 'keep-alive',
-      })
-      res.write(': omt events\n\n')
-      const unsubscribe = hub.subscribe(event => {
-        res.write(`data: ${JSON.stringify(event)}\n\n`)
-      })
-      req.on('close', unsubscribe)
+      } })
     },
   })
 }

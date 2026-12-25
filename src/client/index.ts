@@ -13,7 +13,7 @@ import { OmtController, type LayoutLike } from './controller.ts'
 import { Drawer } from './components/Drawer.tsx'
 import { FloatWindow } from './components/FloatWindow.tsx'
 import { TicketTab } from './components/TicketTab.tsx'
-import { DocPanel } from './components/DocPanel.tsx'
+import { DocOverlay, DocPanel } from './components/DocPanel.tsx'
 import { ActiveDock } from './components/ActiveDock.tsx'
 import { ReferencedBar } from './components/ReferencedBar.tsx'
 import { ToggleButton } from './components/ToggleButton.tsx'
@@ -24,6 +24,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { PromptSettingsModel, INITIAL_PROMPT_SETTINGS_VIEW } from './prompt-settings-model.ts'
 import { OMT_PROMPT_SETTINGS_NS, type BoundSkillRow } from '../host/prompt-settings.ts'
 import { en, NS, zh, type Translate } from './locales.ts'
+import { omtWebRpc } from './web-rpc.ts'
 // Shared tokens + badge/dot/type/status classes (single injected sheet).
 import './omt-shared.css'
 
@@ -41,17 +42,26 @@ interface LocaleLike {
 
 interface ClientContextLike {
   slots: SlotsLike
+  effect(body: () => () => void): void
+  inject(services: string[], register: (ctx: PromptContext) => void): void
   connection: { rpc: RpcCaller }
   inputTriggers: { registerSource(source: InputTriggerSource): () => void }
-  layout: LayoutLike
+  layout: Partial<LayoutLike>
   locale: LocaleLike
 }
 
-export const inject = ['slots', 'connection', 'inputTriggers', 'layout', 'locale', 'settingsScope']
+export const inject = ['slots', 'connection', 'inputTriggers', 'layout', 'locale']
 
 export function apply(ctx: ClientContextLike): void {
-  const controller = new OmtController(ctx.connection.rpc, ctx.layout)
-  controller.connectEvents()
+  const rpc = omtWebRpc(ctx.connection.rpc)
+  const layout = typeof ctx.layout.openDetails === 'function' && typeof ctx.layout.closeDetails === 'function'
+    ? ctx.layout as LayoutLike
+    : undefined
+  const controller = new OmtController(rpc, layout)
+  ctx.effect(() => {
+    controller.connectEvents()
+    return () => controller.dispose()
+  })
 
   // zh/en dictionaries for every 'omt' slot entry (locale: NS below puts the
   // framework-synthesized `t` seat on each component's props).
@@ -61,9 +71,9 @@ export function apply(ctx: ClientContextLike): void {
   // turn-tail related list. The bound translate localizes the serialized
   // block's labels (they land in the submitted message).
   ctx.inputTriggers.registerSource(
-    createTicketSource(ctx.connection.rpc, (sessionId, summary) => {
+    createTicketSource(rpc, (sessionId, summary) => {
       if (sessionId !== undefined) controller.noteRelated(sessionId, [summary])
-    }, ctx.locale.bind(NS) as Translate),
+    }, ctx.locale.bind(NS) as Translate, () => controller.currentSessionId),
   )
 
   // Run 区块 (STORY-0013): the five run hooks + eleven run callbacks every
@@ -116,6 +126,7 @@ export function apply(ctx: ClientContextLike): void {
       setPanelMode: controller.setPanelMode,
       toggleCollapsed: controller.toggleCollapsed,
       toggleDrawer: controller.toggleDrawer,
+      noteSession: controller.noteSession,
       refreshTree: controller.refreshTree,
       reindex: controller.reindex,
       loadFilters: controller.loadFilters,
@@ -190,7 +201,6 @@ export function apply(ctx: ClientContextLike): void {
   const toggleInject = () => ({
     hooks: { drawerOpen: controller.drawerOpen },
     toggleDrawer: controller.toggleDrawer,
-    noteSession: controller.noteSession,
   })
   ctx.slots.inject('conversation.session.header.actions', () =>
     ctx.slots.register(
@@ -231,13 +241,14 @@ export function apply(ctx: ClientContextLike): void {
       }),
     }, ActiveDock))
 
-  // Details-panel document shadow: registered while a doc is active,
-  // disposed on close (restoring the stock tool-details panel).
+  // Modern Web shells have no details slot. A document overlay works even
+  // without a staged session and does not take over the host's right sidebar.
+  const docSlot = layout ? 'details' : 'shell.overlay'
   controller.attachDetailsShadow(() =>
-    ctx.slots.inject('details', () =>
+    ctx.slots.inject(docSlot, () =>
       ctx.slots.register({
-        name: 'details',
-        priority: -10,
+        name: docSlot,
+        ...(layout ? { priority: -10 } : { id: 'omt-doc', order: 60 }),
         locale: NS,
         inject: () => {
           const run = runInject()
@@ -260,29 +271,20 @@ export function apply(ctx: ClientContextLike): void {
             ...run.callbacks,
           }
         },
-      }, DocPanel)))
+      }, layout ? DocPanel : DocOverlay)))
 
   // omt_show tool result renders as a markdown document.
   ctx.slots.inject('tool.call.toolview', () =>
     ctx.slots.register({ name: 'tool.call.toolview', key: 'omt_show', locale: NS }, OmtShowRow))
 
-  // Turn-tail related tickets. Chain is first-match-wins: we trail the
-  // deliverables entry (default priority 0) so produced files keep priority;
-  // our selector matches only when the staged session HAS related tickets.
-  // The selector reads a hot snapshot (same discipline as the trigger
-  // pipeline's space adjudication); TurnTailNodeView re-renders per turn,
-  // so the answer is always fresh at the moment it matters.
+  // The session-scoped turn tail is a list. TurnTickets renders nothing
+  // when the framework's session has no related tickets.
   ctx.slots.inject('conversation.chat.turnTail', () =>
     ctx.slots.register({
       name: 'conversation.chat.turnTail',
-      priority: 20,
+      id: 'omt-related',
+      order: 20,
       locale: NS,
-      // Always claim (priority 20 still trails deliverables). Session
-      // attribution MUST NOT come from a global "current session" here —
-      // the matched share is frozen at election time, so a side channel
-      // misattributes tails on session switch (TICKET-0021). The component
-      // reads its own framework sessionId prop instead.
-      select: () => ({}),
       inject: () => ({
         hooks: { related: controller.related },
         select: controller.select,
@@ -290,26 +292,34 @@ export function apply(ctx: ClientContextLike): void {
       }),
     }, TurnTickets))
 
-  const promptView = createSnapshotStore(INITIAL_PROMPT_SETTINGS_VIEW)
-  const settingsScope = (ctx as unknown as {
-    settingsScope?: {
-      bind: (spec: { namespace: string }) => {
-        getSnapshot: () => { value: { extraPrompt?: string; boundSkillNames?: string[] } | undefined }
-        mutate: (ops: readonly { op: 'set'; path: string[]; value: string | string[] }[]) => Promise<void>
-      }
+  // Default Web profiles can omit settingsScope. Only the prompt editor
+  // depends on that service, so its lifetime belongs to a child fiber.
+  ctx.inject(['settingsScope', 'slots', 'locale'], scoped => registerPromptSettings(scoped, controller, rpc))
+}
+
+interface PromptContext {
+  slots: SlotsLike
+  locale: LocaleLike
+  settingsScope: {
+    bind(spec: { namespace: string }): {
+      getSnapshot(): { value: { extraPrompt?: string; boundSkillNames?: string[] } | undefined }
+      mutate(ops: readonly { op: 'set'; path: string[]; value: string | string[] }[]): Promise<void>
     }
-  }).settingsScope
-  const promptSettings = settingsScope === undefined ? undefined : settingsScope.bind({ namespace: OMT_PROMPT_SETTINGS_NS })
+  }
+}
+
+function registerPromptSettings(ctx: PromptContext, controller: OmtController, rpc: RpcCaller): void {
+  const promptView = createSnapshotStore(INITIAL_PROMPT_SETTINGS_VIEW)
+  const promptSettings = ctx.settingsScope.bind({ namespace: OMT_PROMPT_SETTINGS_NS })
   const promptModel = new PromptSettingsModel(
     async () => {
       const sessionId = controller.currentSessionId
-      const result = await ctx.connection.rpc.call('/omt', 'skills', sessionId === undefined ? {} : { sessionId })
+      const result = await rpc.call('/omt', 'skills', sessionId === undefined ? {} : { sessionId })
       if (!result.ok) throw new Error(result.error.message)
       const value = result.value as { extraPrompt: string; skills: BoundSkillRow[] }
       return { extraPrompt: value.extraPrompt, skills: value.skills }
     },
     async next => {
-      if (promptSettings === undefined) throw new Error('settings unavailable')
       const ops: { op: 'set'; path: string[]; value: string | string[] }[] = []
       if (next.extraPrompt !== undefined) ops.push({ op: 'set', path: ['extraPrompt'], value: next.extraPrompt })
       if (next.boundSkillNames !== undefined) ops.push({ op: 'set', path: ['boundSkillNames'], value: next.boundSkillNames })

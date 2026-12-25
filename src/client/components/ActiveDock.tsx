@@ -22,7 +22,7 @@ export interface ActiveDockProps {
 export function ActiveDock(props: ActiveDockProps) {
   const t = props.t
   const active = props.useActive(snapshot => snapshot)
-  if (active === undefined) return null
+  if (active === undefined || active.sessionId !== props.sessionId) return null
   return (
     <div className={css.strip}>
       <button type="button" className={css.target} onClick={() => props.select(active.id, props.sessionId, active.scope)} title={t('dock.openInPanel')}>

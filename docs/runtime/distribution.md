@@ -9,7 +9,7 @@
 | 默认 Tauri 桌面 | 从同一 Release 选择 `.dmg` 或 `.app.tar.gz`，用 GitHub 资产摘要核对文件。应用内含 `omt` 和 `omt-daemon`。 |
 | [NSH 桌面](../../apps/desktop-nsh/README.md) | macOS 14+。下载 `.app.zip` 与同名 `.sha256`，在下载目录执行 `shasum -a 256 -c Oh.My.Ticket.NSH_0.7.0_aarch64.app.zip.sha256` 再解压。保留独立的应用名。 |
 | CLI 与 daemon | 下载 `omt-aarch64-apple-darwin-v0.7.0.tar.gz` 与 `SHA256SUMS`，运行 `shasum -a 256 -c SHA256SUMS`，解包后两个程序位于同名顶层目录。也可用下方脚本。 |
-| DSH | 将 `dsh-oh-my-ticket-0.7.0.tgz` 安装到目标 profile 或指定同版 npm 包，重启 `dsh web`。详见 [README](../../README.md#-安装)。 |
+| DSH | 使用含 Web 兼容修复的包，先在[独立配置](#独立-web-配置试用)中验证。[README](../../README.md#dsh-插件)提供构建命令。 |
 
 CLI 和两款桌面默认采用 ad-hoc 签名。Tauri 使用[显式临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，只有配置了 Apple 身份及凭据才走 Developer ID 签名与公证。v0.7.0 未公证。若系统拒绝打开，请先核对来源和摘要，遵循本机的安全策略。不要全局关闭系统防护。
 
@@ -26,6 +26,36 @@ sh scripts/install.sh --version v0.7.0 --bin-dir "$HOME/.local/bin"
 脚本下载归档和校验文件，校验通过后才安装到指定目录。默认使用 `OMT_INSTALL_DIR` 或 `~/.local/bin`，仅给出 PATH 提示。离线时传入 `--from-dir <归档目录>`。从检出的源代码另行构建可用 `cargo install --locked --path crates/omt-runtime --root <独立目录>`，开发二进制与日常安装分开。
 
 [Homebrew formula](../../packaging/homebrew/omt.rb) 需单独维护。只有在 `rqwj/homebrew-omt` 的公式版本和实际归档 SHA-256 都已核对后，才可把 `brew install rqwj/omt/omt` 当作对应版本的入口。此仓库的 Release 工作流不会更新外部 tap。
+
+## 独立 Web 配置试用
+
+v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-rc.4 中接口可以工作，浏览器仍会等待缺失的配置服务。不要将公开的 0.7.0 插件用于这两个环境。CLI、daemon 和桌面不依赖 DSH Web。
+
+下列命令需要含修复的插件包，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。本机验收使用 0.7.0 的 CLI 与 daemon。若没有 npm 平台包，按上文下载并解压它们。先把首行改成插件包的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
+
+```sh
+(
+  set -eu
+  plugin='/绝对路径/本地构建的插件.tgz'
+  test -f "$plugin"
+  sample="$(mktemp -d /tmp/omt-dsh.XXXXXX)"
+  export DSH_HOME="$sample/profile" OMT_HOME="$sample/data" OMT_RUNTIME_DIR="$sample/run"
+  export OMT_DAEMON="$(command -v omt-daemon)"
+  test -x "$OMT_DAEMON"
+  cd "$sample"
+  dsh --profile omt-check --from-default-profile web --dump-config >/dev/null
+  dsh plugin --profile omt-check add --offline --ignore-scripts --no-optional "$plugin"
+  printf '试用目录 %s\n' "$sample"
+  trap 'omt --home "$OMT_HOME" daemon-stop >/dev/null 2>&1 || true' EXIT
+  dsh --profile omt-check --host 127.0.0.1
+)
+```
+
+`--from-default-profile` 会替换目标 profile，上面的子 shell 先创建空的 `DSH_HOME`。不要跳过隔离步骤。只选试用目录中的工作区，测试结束后用 Ctrl+C 退出。本地服务的登录链接仅供本机打开，不要粘贴到工单或日志。
+
+从侧栏点 **OMT** 打开工单树，在全局范围新建一个 Epic，打开详情、修改标题并关闭。用相同的 `OMT_HOME` 和 `OMT_RUNTIME_DIR` 执行 `omt list` 核对，再以 CLI 改名，检查列表自动更新和详情保持关闭。需要模型登录的操作另行验证。默认 Web 配置缺少 `settingsScope` 时隐藏提示词设置。缺少会话输入能力时，详情里的执行按钮保持禁用。
+
+在两个空白项目 A、B 中分别打开新会话，创建首个 Epic 时选择“当前工作区”。首次创建会在对应项目下初始化 `.omt/`。若两个项目和全局库都出现 `EPIC-0001`，分别改名后依次切换 A、B、A，检查标题、进度和未提交的草稿。不要用日常项目做这一步。
 
 ## 升级与回退
 

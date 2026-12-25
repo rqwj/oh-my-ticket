@@ -18,7 +18,7 @@ import { NoticeBar, RunPickerModal } from '../src/client/components/RunPicker.ts
 import { TicketPanel } from '../src/client/components/TicketPanel.tsx'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
-import { DocPanel, type DocPanelProps } from '../src/client/components/DocPanel.tsx'
+import { DocOverlay, DocPanel, type DocPanelProps } from '../src/client/components/DocPanel.tsx'
 import { zh, type OmtKey, type Translate } from '../src/client/locales.ts'
 import type {
   DocData,
@@ -656,12 +656,15 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
 
   function renderDoc(data?: DocData, saveBodyOverride?: DocPanelProps['saveBody']) {
     const { bindings, spies } = makeBindings()
-    const doc = createSnapshotStore({ status: 'ready', data: data ?? docData() } as any)
+    const doc = createSnapshotStore({ status: 'ready', sessionId: 's1', data: data ?? docData() } as any)
     const savedBodies: { id: string; body: string; sessionId: string | undefined }[] = []
     const appended: string[] = []
     const bodyEditing: boolean[] = []
-    const container = render(createElement(DocPanel, {
-      sessionId: 's1',
+    const selected: Parameters<DocPanelProps['select']>[] = []
+    const stage = (id: string) => ({ byId: { [id]: { id, retainedBy: { mainView: 1 } } } })
+    const sessions = createSnapshotStore(stage('s1'))
+    const container = render(createElement(DocOverlay, {
+      useSessions: useStore(sessions),
       executeTicket: () => {},
       useDoc: useStore(doc),
       closeDoc: () => {},
@@ -675,13 +678,67 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
         await saveBodyOverride?.(id, body, expectedRevision, sessionId, scope)
       },
       setBodyEditing: editing => { bodyEditing.push(editing) },
-      select: () => {},
+      select: (...args) => { selected.push(args) },
       forget: () => {},
       ...bindings,
       t,
     }))
-    return { container, spies, doc, savedBodies, bodyEditing, appended }
+    return { container, spies, doc, savedBodies, bodyEditing, appended, selected, stage, sessions }
   }
+
+  it('keeps the close button while loading and retries in the original global home', () => {
+    const { container, doc, selected } = renderDoc()
+    const target = { id: 'TICKET-0001', sessionId: 's1', scope: 'global' }
+    act(() => doc.set({ status: 'loading', ...target }))
+    expect(container.querySelector('button[title="' + zh['doc.close'] + '"]')).not.toBeNull()
+    act(() => doc.set({ status: 'error', ...target, message: 'network' }))
+    click(byText(container, zh['doc.retry'])!)
+    expect(selected).toEqual([['TICKET-0001', 's1', 'global']])
+    act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ scope: 'global' }) }))
+    const link = Array.from(container.querySelectorAll('button')).find(el => el.textContent?.includes('批次 RUN-2'))
+    expect(link?.disabled).toBe(true)
+  })
+
+  it('retains progress only on the same document and hides the old workspace while staged elsewhere', () => {
+    const initial = docData({ home: '/a', scope: 'workspace' })
+    const { container, doc, sessions, stage } = renderDoc(initial)
+    const progress = () => container.querySelector<HTMLTextAreaElement>('textarea[rows="2"]')!
+    const ready = (sessionId: string, home: string) => {
+      act(() => doc.set({ status: 'ready', sessionId, data: { ...initial, home, body: 'updated' } }))
+    }
+    setValue(progress(), 'private progress')
+    ready('s1', '/a')
+    expect(progress().value).toBe('private progress')
+    act(() => sessions.set(stage('s2')))
+    expect(container.querySelector('aside')?.hidden).toBe(true)
+    act(() => sessions.set(stage('s1')))
+    expect(progress().value).toBe('private progress')
+    ready('s1', '/b')
+    expect(progress().value).toBe('')
+    setValue(progress(), 'second progress')
+    act(() => sessions.set(stage('s2')))
+    ready('s2', '/b')
+    expect(container.querySelector('aside')?.hidden).toBe(false)
+    expect(progress().value).toBe('')
+  })
+
+  it('drops a pending save callback after closing and reopening the same document', async () => {
+    let complete!: () => void
+    const save = new Promise<void>(resolve => { complete = resolve })
+    const { container, doc, bodyEditing } = renderDoc(undefined, async () => save)
+    click(byText(container, zh['doc.editBody'])!)
+    click(byText(container, zh['doc.saveBody'])!)
+    const target = doc.getSnapshot()
+    act(() => doc.set({ status: 'idle' }))
+    act(() => doc.set(target))
+    click(byText(container, zh['doc.editBody'])!)
+    const draft = container.querySelector<HTMLTextAreaElement>('textarea[rows="12"]')!
+    setValue(draft, 'new draft')
+    await act(async () => { complete(); await save })
+    expect(bodyEditing.at(-1)).toBe(true)
+    expect(draft.isConnected).toBe(true)
+    expect(draft.value).toBe('new draft')
+  })
 
   it('lists every non-terminal run link with progress; awaiting items carry the 待确认 badge', () => {
     const { container } = renderDoc()
