@@ -39,8 +39,11 @@ omt daemon-status        # descriptor/代际/pid
 | 升级后版本漂移 | `omt doctor` 看 `runtime.match`；`daemon-stop` 换代 |
 | home 未被收录 | DSH/桌面自动 declare（U5/U6）；旧 daemon 提示升级 |
 | ts-bridge 占用 | `omt takeover <home>`（显式，绝不自动） |
-| 配额打满 | 调 `daemon.json` 的 `limits.max_open_homes` 或重启 daemon |
+| `QUOTA_EXCEEDED`，规则为 `open-homes` | 按需调整 `daemon.json` 的 `limits.maxOpenHomes` 后重启 daemon |
+| `QUOTA_EXCEEDED`，规则为 `idempotency-table` | 已有命令仍可重放。保留旧记录。确需新重试键时核对磁盘余量，按需提高 `limits.maxIdempotencyEntries` 后重启。单独重启不会清空记录 |
 | CLI / MCP 派发被拒 | `omt exec policy` 看生效值与来源（default / file）；桌面端「设置 → 派发策略」改 |
+
+从 v0.7.0 起，普通编辑不会因历史去重记录达到上限而被拒。旧版本已经写入的记录无法可靠区分由谁指定命令 ID，升级时全部保留。不要手工删除 `operations` 或 `journal` 记录来释放配额，删除后可能重复提交或无法恢复。详见[写入恢复与重放](protocol.md#写入恢复与重放)。
 
 ## 本地工具与派发策略（exec 子项目 2）
 

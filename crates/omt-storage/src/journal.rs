@@ -395,6 +395,10 @@ pub enum DbChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedMutation {
     pub command_id: String,
+    /// Only the dispatcher knows whether the caller provided a replay key.
+    /// Missing on older plans, whose results must always be retained.
+    #[serde(default)]
+    recovery_only: bool,
     pub op_kind: String,
     /// Hash of the canonical input (idempotency fingerprint).
     pub input_hash: String,
@@ -412,6 +416,7 @@ impl PreparedMutation {
     ) -> Self {
         PreparedMutation {
             command_id: command_id.into(),
+            recovery_only: false,
             op_kind: op_kind.into(),
             input_hash: input_hash.into(),
             files: Vec::new(),
@@ -419,6 +424,13 @@ impl PreparedMutation {
             events: Vec::new(),
             result: Value::Null,
         }
+    }
+
+    /// Keep the command until it is fully committed, then release its
+    /// temporary recovery state. Never use this for a caller's replay key.
+    pub fn recovery_only(mut self) -> Self {
+        self.recovery_only = true;
+        self
     }
 
     pub fn push_file(&mut self, op: FileOp) -> &mut Self {
@@ -735,9 +747,39 @@ impl Storage {
 
         // Acknowledge: mark + prune recovery copies.
         self.gun.check(Step::Acknowledge)?;
-        self.journal_set_phase(&mutation.command_id, PHASE_ACKNOWLEDGED)?;
-        self.files.prune_recovery(&mutation.command_id)?;
+        self.acknowledge(mutation)?;
         Ok(mutation.result.clone())
+    }
+
+    /// Both a live commit and crash recovery arrive here after db_committed.
+    /// A failed cleanup leaves that phase intact, so reopening only retries
+    /// cleanup and never applies the mutation or emits its events twice.
+    pub(crate) fn acknowledge(&mut self, mutation: &PreparedMutation) -> Result<()> {
+        self.files.prune_recovery(&mutation.command_id)?;
+        if !mutation.recovery_only {
+            return self.journal_set_phase(&mutation.command_id, PHASE_ACKNOWLEDGED);
+        }
+        store::in_transaction(&self.conn, |tx| {
+            let journal = tx
+                .execute(
+                    "DELETE FROM journal WHERE command_id = ?1 AND input_hash = ?2 AND phase = ?3",
+                    rusqlite::params![mutation.command_id, mutation.input_hash, PHASE_DB_COMMITTED],
+                )
+                .map_err(store::sql_err("retire completed recovery plan"))?;
+            let operations = tx
+                .execute(
+                    "DELETE FROM operations WHERE command_id = ?1 AND input_hash = ?2",
+                    rusqlite::params![mutation.command_id, mutation.input_hash],
+                )
+                .map_err(store::sql_err("retire internal result"))?;
+            if journal != 1 || operations != 1 {
+                return Err(Problem::new(
+                    error::IO,
+                    "inconsistent committed recovery records",
+                ));
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_file_plan(&mut self, mutation: &PreparedMutation) -> Result<()> {

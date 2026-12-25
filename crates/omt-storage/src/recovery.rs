@@ -18,9 +18,7 @@
 //!   forward to acknowledged.
 
 use crate::files::{sha256_hex, DiskFiles};
-use crate::journal::{
-    finalize_mutation, FileOp, JournalRow, PreparedMutation, PHASE_ACKNOWLEDGED, PHASE_DB_COMMITTED,
-};
+use crate::journal::{finalize_mutation, FileOp, JournalRow, PreparedMutation, PHASE_DB_COMMITTED};
 use crate::{Problem, Result};
 use omt_domain::error;
 use omt_domain::store::FileStore as _;
@@ -91,7 +89,7 @@ pub(crate) fn recover_pending(storage: &mut crate::journal::Storage) -> Result<R
     for row in rows {
         if row.phase == PHASE_DB_COMMITTED {
             // Crash after commit, before acknowledge: roll FORWARD only.
-            roll_forward(storage, &row.command_id)?;
+            storage.acknowledge(&row.plan)?;
             report.rolled_forward.push(row.command_id.clone());
             continue;
         }
@@ -111,16 +109,11 @@ pub(crate) fn recover_pending(storage: &mut crate::journal::Storage) -> Result<R
             &row.plan,
             &storage.now_iso(),
         )?;
-        roll_forward(storage, &row.command_id)?;
+        storage.acknowledge(&row.plan)?;
         report.replayed.push(row.command_id.clone());
         report.steps_skipped_applied += actions.skipped_applied;
     }
     Ok(report)
-}
-
-fn roll_forward(storage: &mut crate::journal::Storage, command_id: &str) -> Result<()> {
-    storage.journal_set_phase(command_id, PHASE_ACKNOWLEDGED)?;
-    storage.files_mut().prune_recovery(command_id)
 }
 
 // ── pending journal scan ────────────────────────────────────────────────
@@ -158,6 +151,12 @@ pub(crate) fn pending_commands(conn: &rusqlite::Connection) -> Result<Vec<Journa
                 },
             )
         })?;
+        if plan.command_id != command_id || plan.input_hash != input_hash {
+            return Err(Problem::new(
+                error::IO,
+                "journal row does not match recovery plan",
+            ));
+        }
         out.push(JournalRow {
             op_id,
             command_id,

@@ -351,6 +351,52 @@ fn event_page_bound_trips() {
     assert!(batch.get("resync").and_then(|v| v.as_bool()).is_some());
 }
 
+/// A server-generated command ID coordinates recovery while a write is in
+/// flight. No client can replay that ID, so normal edits must not consume
+/// the durable slots reserved for caller-supplied keys.
+#[test]
+fn ordinary_edits_do_not_exhaust_or_evict_replay_keys() {
+    let ctx = TestCtx::spawn();
+    let (_proc, endpoint) =
+        ready_with_config(&ctx, json!({ "limits": { "maxIdempotencyEntries": 1 } }));
+    let (mut client, cred) = connected_client(&endpoint, "desktop").unwrap();
+    let mut call = |method, params| client.call(method, authed(params, &cred));
+    let epic = call("node/create", json!({"type":"epic","title":"epic"})).unwrap();
+    let story_params = json!({"type":"story","title":"story","parentId":epic["node"]["nodeId"],
+        "commandId":"customer-key"});
+    let story = call("node/create", story_params.clone()).expect("free slot after unkeyed write");
+    let ticket = call(
+        "node/create",
+        json!({"type":"ticket","title":"ticket",
+        "parentId":story["node"]["nodeId"]}),
+    )
+    .expect("ordinary create even at quota");
+    let id = &ticket["node"]["nodeId"];
+    let mut revision = ticket["node"]["revision"].clone();
+    for n in 1..=8 {
+        let updated = call(
+            "node/update",
+            json!({"nodeId":id, "expectedRevision":revision,
+            "changes":{"priority":n}}),
+        )
+        .expect("ordinary edits continue");
+        revision = updated["node"]["revision"].clone();
+    }
+    assert_eq!(
+        call("node/get", json!({"nodeId":id})).unwrap()["node"]["priority"],
+        8
+    );
+    let run = json!({"title":"one member","nodeIds":[id]});
+    let mut keyed = run.clone();
+    keyed["commandId"] = json!("second-key");
+    let err = call("run/create", keyed).unwrap_err();
+    assert_eq!(problem_code(&err), "QUOTA_EXCEEDED");
+    assert_eq!(problem_details(&err)["limit"], 1);
+    call("run/create", run).expect("ordinary run creation at quota");
+    let replay = call("node/create", story_params).expect("original key still present");
+    assert_eq!(replay["node"]["nodeId"], story["node"]["nodeId"]);
+}
+
 /// 7. Idempotency-table quota: NEW commands beyond the registry cap degrade
 ///    with QUOTA_EXCEEDED (rule=idempotency-table); committed replays stay
 ///    allowed regardless of table pressure (fairness of the bound).

@@ -41,7 +41,7 @@ git diff --stat fe93d4c..v0.7.0
 
 ### 候选包验收记录
 
-以下记录来自 macOS arm64 上的隔离候选，反映本次样本。公开包仍需单独复核。
+以下记录来自 macOS arm64 上的隔离候选。表内的性能数字来自发现长测问题前的首轮短测。后续修复和复测见 [PR #13](https://github.com/rqwj/oh-my-ticket/pull/13)，公开包仍需单独复核。
 
 | 范围 | 可复核结果 |
 | --- | --- |
@@ -56,6 +56,12 @@ git diff --stat fe93d4c..v0.7.0
 OMT_SOAK_SECONDS=60 cargo test --locked --release --target aarch64-apple-darwin \
   -p omt-runtime --test bench_tier -- --ignored --nocapture --test-threads=1
 ```
+
+### 长时间写入与恢复
+
+短测无法覆盖一次重要故障。首轮 30 分钟测试在预置 202 个节点、成功更新 9,798 次后耗尽默认 10,000 条去重配额，此后发生 1,670,899 次失败。大量快速拒绝会抬高表面吞吐，不能用该轮吞吐衡量性能。
+
+复核时用[小配额回归](../../crates/omt-runtime/tests/limits_matrix.rs)确认普通写入不再占用持久重试键，用[中断恢复测试](../../crates/omt-storage/tests/cancel_points.rs)分别检查准备、落盘、提交、清理中断和旧版记录。最后用原始默认配额重跑完整长测，以零非冲突失败为放行条件。不得通过删除既有重试记录或放大配额来通过测试。
 
 ### 复现升级演练
 
