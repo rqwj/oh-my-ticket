@@ -488,21 +488,39 @@ sleep 30
 fn second_client_evicts_the_first() {
     let tmp = tempfile::tempdir().unwrap();
     let _serial = isolated(tmp.path());
-    let (runtime, home_path) = setup("sleep 30", tmp.path());
+    let (runtime, home_path) = setup(INTERACTIVE_SCRIPT, tmp.path());
     let outcome = launch(&runtime, &home_path);
 
     let mut first = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    first
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let (kind, _) = first.read_frame().expect("首客户端应收到 Hello");
     assert_eq!(kind, FrameType::Hello);
+    first.collect_until(|text| text.contains("24 80"), "初始尺寸");
     let mut second = TestClient::connect(&runtime, &outcome.exec_id, 0);
+    second
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let (kind, _) = second.read_frame().expect("第二客户端应收到 Hello");
     assert_eq!(kind, FrameType::Hello);
+    let mut replay = Vec::new();
+    loop {
+        match second.read_frame().expect("等待接管回放") {
+            (FrameType::Data, bytes) => replay.extend(bytes),
+            (FrameType::ReplayEnd, _) => break,
+            (kind, _) => panic!("unexpected replay frame {kind:?}"),
+        }
+    }
+    assert!(String::from_utf8_lossy(&replay).contains("24 80"));
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_evicted = false;
     loop {
         assert!(Instant::now() < deadline, "未收到 Evicted");
-        match first.read_frame() {
+        match pty_proto::read_frame(&mut first.stream).unwrap() {
             Some((FrameType::Evicted, _)) => {
                 saw_evicted = true;
             }
@@ -511,15 +529,17 @@ fn second_client_evicts_the_first() {
         }
     }
     assert!(saw_evicted, "被踢客户端必须先收到 Evicted 帧");
-    // 新客户端照常工作
-    second.write_input(b"x");
-    let _ = second;
-
-    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    // 旧连接关闭后，新客户端仍能控制 PTY 输入和尺寸。
+    second.resize(100, 30);
+    second.write_input(b"new-owner\r");
+    second.collect_until(
+        |text| text.contains("got:new-owner") && text.contains("30 100"),
+        "接管后回显与尺寸",
+    );
     wait_status(
         &runtime,
         &outcome.agent_id,
-        omt_exec::agents::AgentRecordStatus::Killed,
+        omt_exec::agents::AgentRecordStatus::Exited,
     );
     wait_socket_gone(&runtime, &outcome.exec_id);
 }

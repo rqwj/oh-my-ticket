@@ -113,6 +113,16 @@ pub struct Enrollment {
     pub handshake: serde_json::Value,
 }
 
+/// The daemon evicts expired tokens and reports this exact reason before
+/// dispatch. Other authorization errors do not imply a stale credential.
+pub fn is_unknown_credential(problem: &Problem) -> bool {
+    problem.code == "UNAUTHORIZED"
+        && problem
+            .details
+            .as_ref()
+            .is_some_and(|details| details["reason"] == "unknown-credential")
+}
+
 impl Client {
     /// Connect to a descriptor's endpoint and enroll. With
     /// `credential_path` set, a stored token is probed first; an
@@ -483,6 +493,27 @@ pub fn wait_for_live_descriptor(runtime_dir: &Path, timeout: Duration) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unknown_credential_is_a_renewal_signal() {
+        let problem = |code, reason: &str| {
+            Problem::with_details(code, "unknown-credential", |details| {
+                details.insert("reason".into(), reason.into());
+            })
+        };
+        assert!(is_unknown_credential(&problem(
+            "UNAUTHORIZED",
+            "unknown-credential"
+        )));
+        for other in [
+            problem("UNAUTHORIZED", "missing-credential"),
+            problem("UNAUTHORIZED", "expired-credential"),
+            problem("FORBIDDEN", "unknown-credential"),
+            Problem::new("UNAUTHORIZED", "unknown-credential"),
+        ] {
+            assert!(!is_unknown_credential(&other));
+        }
+    }
 
     fn write_descriptor(runtime_dir: &Path, endpoint: &Path, pid: u32) {
         std::fs::create_dir_all(runtime_dir).unwrap();

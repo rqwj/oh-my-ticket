@@ -69,13 +69,17 @@ exec policy
   只能收紧（min(请求, policy)），不在白名单的 harness 一律拒绝。
 - **停止不受 policy 约束**：`exec stop` 不检查 `allowFrom*` 与文件有效性——
   拒绝启动是安全方向，拒绝停止反而危险（关掉派发后仍要能停掉失控执行）。
-- **CLI / MCP 派发总是无人值守**：自动附加 harness 的无人值守参数（pi
-  `--auto`、omp `--approval-mode=yolo` 等），与桌面端派发等效但**没有**
-  桌面端那一步人工确认弹窗。`approvalMode: "inherit"` 指「派发方不能改
-  审批模式」，不是读取某个 harness 级开关（harness 配置里没有该开关）。
+- **CLI / MCP 直接派发采用无人值守模式。** OpenCode 使用 `--auto`，OMP 使用
+  `--approval-mode=yolo`。Pi 后台启动固定带 `-p --approve`，即使没有独立的
+  自动批准开关也必须按无人值守处理。只在可信工作区授权。普通 CLI / MCP
+  直接派发不显示桌面的确认对话框。`approvalMode: "inherit"` 表示调用方
+  无权放宽审批策略。
 - **派发开关按调用方生效**。普通 MCP 客户端使用 `allowFromMcp`，普通 shell
   调用 `omt exec start` 使用 `allowFromCli`。要停用已验证主控的派发，
-  在桌面设置中关闭「允许内嵌终端主 agent 派发」。
+  在桌面设置中关闭「允许内嵌终端主 agent 派发」。两款桌面共享这个总开关。
+  主控派发还会核对 Tauri 图标栏中的目标工作区。仅用 NSH 手动打开工作区不会
+  授予主控派发权限。遇到拒绝时查看具体原因，逐项核对工具白名单、工作区、
+  并发上限和开关。
 - **workspace 限制**：CLI / MCP 派发只允许目标为 workspace 内 `.omt` 的
   home；全局 home（handshake `kind: "global"`）或 workspace 根等于用户主
   目录时拒绝（`POLICY_DENIED`，field `workspaces`）。

@@ -449,6 +449,89 @@ fn parse_opencode(ev: &serde_json::Value) -> Vec<serde_json::Value> {
 // pi / omp（同 schema）
 // ---------------------------------------------------------------------------
 
+fn pi_summary(result: &serde_json::Value) -> String {
+    // content 数组的 text 块拼接；结构化兜底（bash 的 structuredContent）
+    let mut summary = result["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if summary.is_empty() {
+        if let Some(output) = result["structuredContent"]["output"].as_str() {
+            summary = output.to_string();
+        }
+    }
+    if summary.is_empty() {
+        summary = "(no output)".to_string();
+    }
+    summary.chars().take(400).collect()
+}
+
+/// Older Pi/OMP transcripts dropped tool IDs on the normalized events. Recover
+/// only unique matches from the same turn's retained start/result envelopes.
+/// Match results by content rather than position: parallel tools finish in any order.
+pub fn restore_pi_tool_ids(events: &mut [serde_json::Value]) {
+    let mut pending = Vec::<usize>::new();
+    for i in 0..events.len() {
+        let event = &events[i];
+        match event["kind"].as_str() {
+            Some("tool_call" | "tool_result") if !event["toolId"].is_string() => {
+                pending.push(i);
+                continue;
+            }
+            Some("raw") if !pending.is_empty() => {}
+            _ => continue,
+        }
+        let Some(text) = event["text"].as_str() else {
+            continue;
+        };
+        if !text.contains("toolCallId") && !text.contains("turn_end") {
+            continue;
+        }
+        let Ok(raw) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        let (id, summary) = match raw["type"].as_str() {
+            Some("turn_end") => {
+                pending.clear();
+                continue;
+            }
+            Some("tool_execution_start") => (&raw["toolCallId"], None),
+            Some("message_end") if raw["message"]["role"] == "toolResult" => (
+                &raw["message"]["toolCallId"],
+                Some(pi_summary(&raw["message"])),
+            ),
+            _ => continue,
+        };
+        let Some(id) = id.as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut matches = pending.iter().enumerate().filter(|(_, index)| {
+            let candidate = &events[**index];
+            if let Some(result) = &summary {
+                candidate["kind"] == "tool_result"
+                    && candidate["summary"] == result.as_str()
+                    && candidate["isError"].as_bool().unwrap_or(false)
+                        == raw["message"]["isError"].as_bool().unwrap_or(false)
+            } else {
+                candidate["kind"] == "tool_call"
+                    && candidate["name"] == raw["toolName"]
+                    && candidate["input"] == raw["args"]
+            }
+        });
+        if let Some((pos, _)) = matches.next() {
+            if matches.next().is_none() {
+                events[pending.swap_remove(pos)]["toolId"] = serde_json::json!(id);
+            }
+        }
+    }
+}
+
 fn parse_pi_family(ev: &serde_json::Value) -> Vec<serde_json::Value> {
     let ev_type = ev["type"].as_str().unwrap_or_default();
     match ev_type {
@@ -474,11 +557,15 @@ fn parse_pi_family(ev: &serde_json::Value) -> Vec<serde_json::Value> {
                 }
                 "toolcall_end" => {
                     let call = &ame["toolCall"];
-                    out.push(serde_json::json!({
+                    let mut event = serde_json::json!({
                         "kind": "tool_call",
                         "name": call["name"].as_str().unwrap_or("tool"),
                         "input": call["arguments"].clone(),
-                    }));
+                    });
+                    if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                        event["toolId"] = serde_json::json!(id);
+                    }
+                    out.push(event);
                 }
                 _ => {}
             }
@@ -486,34 +573,16 @@ fn parse_pi_family(ev: &serde_json::Value) -> Vec<serde_json::Value> {
         }
         "tool_execution_end" => {
             let result = &ev["result"];
-            // content 数组的 text 块拼接；结构化兜底（bash 的 structuredContent）
-            let mut summary = result["content"]
-                .as_array()
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .filter_map(|b| b["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            if summary.is_empty() {
-                if let Some(output) = result["structuredContent"]["output"].as_str() {
-                    summary = output.to_string();
-                }
-            }
-            if summary.is_empty() {
-                summary = "(no output)".to_string();
-            }
-            let summary: String = summary.chars().take(400).collect();
-            vec![serde_json::json!({
+            let mut event = serde_json::json!({
                 "kind": "tool_result",
-                "summary": summary,
+                "summary": pi_summary(result),
                 "isError": ev["isError"].as_bool().unwrap_or(false),
-            })]
+            });
+            if let Some(id) = ev["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+                event["toolId"] = serde_json::json!(id);
+            }
+            vec![event]
         }
-        // F-BENCH-14：usage 是**每条 assistant 消息各自的值**（非会话累计，
-        // 语料实证：cost 序列 0.0349/0.0095/0.0078/0.0092 不递增）。定值挂
         // message_end 的 message.usage；turn_end / agent_end 携带同值（重复，
         // 不提取以免双计）。scope=message 告知 reader/analyzer 按消息求和。
         "message_end" => {
@@ -880,6 +949,40 @@ fn parse_codex(ev: &serde_json::Value, trimmed: &str) -> Vec<serde_json::Value> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn pi_replay_recovers_parallel_ids_without_guessing_on_duplicate_results() {
+        use serde_json::json;
+        let start = |path: &str| {
+            let line = json!({"type":"tool_execution_start","toolCallId":path,"toolName":"read","args":{"path":path}});
+            json!({"kind":"raw","text":line.to_string()})
+        };
+        let end = |path: &str, result: &str| {
+            let line = json!({"type":"message_end","message":{"role":"toolResult","toolCallId":path,
+                "content":[{"text":result}]}});
+            json!({"kind":"raw","text":line.to_string()})
+        };
+        let mut events = vec![
+            json!({"kind":"tool_call","name":"read","input":{"path":"a"}}),
+            json!({"kind":"tool_call","name":"read","input":{"path":"b"}}),
+            start("a"),
+            start("b"),
+            json!({"kind":"tool_result","summary":"second"}),
+            json!({"kind":"tool_result","summary":"first"}),
+            end("a", "first"),
+            end("b", "second"),
+            json!({"kind":"tool_result","summary":"duplicate"}),
+            json!({"kind":"tool_result","summary":"duplicate"}),
+            end("c", "duplicate"),
+        ];
+        restore_pi_tool_ids(&mut events);
+        assert_eq!(events[0]["toolId"], "a");
+        assert_eq!(events[1]["toolId"], "b");
+        assert_eq!(events[4]["toolId"], "b");
+        assert_eq!(events[5]["toolId"], "a");
+        assert!(events[8].get("toolId").is_none());
+        assert!(events[9].get("toolId").is_none());
+    }
+
     /// opencode 真实样本（2026-10-18 本机 `--format json` 采样，裁剪至
     /// 关键字段——完整样本见 findings log F-U12-1）。
     #[test]
@@ -941,7 +1044,7 @@ mod tests {
         assert_eq!(
             parse_line("omp", toolcall_end),
             vec![
-                serde_json::json!({ "kind": "tool_call", "name": "bash", "input": {"command": "echo TOOLPROBE"} })
+                serde_json::json!({ "kind": "tool_call", "toolId":"tool_1", "name": "bash", "input": {"command": "echo TOOLPROBE"} })
             ]
         );
 
@@ -949,7 +1052,7 @@ mod tests {
         assert_eq!(
             parse_line("pi", exec_end),
             vec![
-                serde_json::json!({ "kind": "tool_result", "summary": "TOOLPROBE\n", "isError": false })
+                serde_json::json!({ "kind": "tool_result", "toolId":"tool_1", "summary": "TOOLPROBE\n", "isError": false })
             ]
         );
 

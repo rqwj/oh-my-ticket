@@ -346,17 +346,21 @@ export interface ReindexHomeResult {
   [k: string]: unknown;
 }
 /**
- * Method home/declare (U5/R6): idempotently register an existing on-disk home directory into the running daemon. Deduplication is by canonical path; concurrent declares of one path return the winner's homeId. Advertised via handshake features.homeDeclare.
+ * Method home/declare (U5/R6) registers a home directory once per canonical path. A client restoring a workspace must require features.homeDeclareExpectedId and send expectedHomeId. With that precondition the daemon refuses missing, uninitialized or mismatched stores before writable open, and refuses a concurrent winner with another ID.
  */
 
 /**
- * Method home/declare (U5/R6): idempotently register an existing on-disk home directory into the running daemon. Deduplication is by canonical path; concurrent declares of one path return the winner's homeId. Advertised via handshake features.homeDeclare.
+ * Method home/declare (U5/R6) registers a home directory once per canonical path. A client restoring a workspace must require features.homeDeclareExpectedId and send expectedHomeId. With that precondition the daemon refuses missing, uninitialized or mismatched stores before writable open, and refuses a concurrent winner with another ID.
  */
 export interface DeclareHomeParams {
   /**
    * Filesystem path of an existing home directory. Missing paths and non-directories are rejected before any lock work.
    */
   path: string;
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  expectedHomeId?: string;
   [k: string]: unknown;
 }
 /**

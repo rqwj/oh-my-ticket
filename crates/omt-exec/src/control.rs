@@ -316,10 +316,19 @@ fn reconcile_agent(runtime_dir: &Path, home_id: &str, agent: &AgentRecord) -> bo
         if !is_active(current) || current.last_exec_id.as_deref() != Some(exec_id.as_str()) {
             return false;
         }
-        if let Some(e) = current.execs.iter_mut().find(|e| e.exec_id == exec_id) {
-            if e.failure_detail.is_none() {
-                e.failure_detail = Some(agents::SHIM_LOST_MARKER.to_string());
-            }
+        let Some(e) = current.execs.iter_mut().find(|e| e.exec_id == exec_id) else {
+            return false;
+        };
+        // 拉起宽限期边界上，launcher 可能在快照之后才写入 shim 身份。
+        if e.shim_pid != exec.shim_pid || e.shim_start_id != exec.shim_start_id {
+            return false;
+        }
+        if e.failure_detail.is_none() {
+            e.failure_detail = Some(agents::SHIM_LOST_MARKER.to_string());
+        } else if e.run_id.is_some() && !e.reconciled {
+            // shim 写完失败详情、还没写终态就退出：保留原始诊断，也要
+            // 让 is_reconcile_target 发现该执行尚未释放的租约。
+            e.lease_release_pending = true;
         }
         current.status = AgentRecordStatus::Failed;
         current.attachment = attachment;
@@ -462,6 +471,40 @@ mod tests {
             crate::agents::is_reconcile_target(&agent.execs[0]),
             "落成终态后仍是对账目标——租约由 shim 路径对账释放"
         );
+    }
+
+    #[test]
+    fn settle_lost_exec_preserves_existing_diagnostic_and_schedules_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let id = reg(rt, "exec-diagnostic");
+        update_exec(rt, "h_t", &id, "exec-diagnostic", |e| {
+            e.started_at = "0".into();
+            e.failure_detail = Some("earlier diagnostic".into());
+        })
+        .unwrap();
+        let exit = settle_lost_exec(rt, "h_t", &id, "exec-diagnostic", 0).unwrap();
+        assert_eq!(exit["failureDetail"], "earlier diagnostic");
+        assert_eq!(agents::list_reconcile_targets(rt).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_rechecks_shim_identity_installed_after_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let id = reg(rt, "exec-launch");
+        backdate(rt, &id, "exec-launch");
+        let snapshot = agents::get_agent(rt, "h_t", &id).unwrap().unwrap();
+        update_exec(rt, "h_t", &id, "exec-launch", |e| {
+            let pid = std::process::id();
+            e.shim_pid = Some(pid);
+            e.shim_start_id = Some(crate::executor::process_start_identity(pid).unwrap());
+        })
+        .unwrap();
+        assert!(!reconcile_agent(rt, "h_t", &snapshot));
+        let current = agents::get_agent(rt, "h_t", &id).unwrap().unwrap();
+        assert_eq!(current.status, AgentRecordStatus::Starting);
+        assert!(current.execs[0].failure_detail.is_none());
     }
 
     /// 反例：shim 仍活（本进程冒充）→ 不改写、不合成；非最新 exec 同样不动。

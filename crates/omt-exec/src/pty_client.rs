@@ -10,11 +10,12 @@
 //! - 前向队列有界（1 MiB）：webview 消费停滞时丢弃积压、向 shim 发
 //!   SnapshotRequest 改走快照，内存不持续增长（KTD15）。
 
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::pty_proto::{
     self, decode_hello_server, encode_hello_client, encode_resize, FrameType, HelloClient, Resize,
@@ -30,6 +31,8 @@ pub const ACK_WATERMARK: u64 = 1024 * 1024;
 pub const ACK_LOW_WATERMARK: u64 = ACK_WATERMARK / 2;
 /// 服务端 Hello 的等待上限。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// 输入、控制和快照请求共享写端；宿主不再读时不能卡住后续停止请求。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachFailure {
@@ -238,28 +241,28 @@ impl PtyClient {
 
     /// 终端输入（原始字节直写 PTY）。
     pub fn write_input(&self, bytes: &[u8]) -> Result<(), String> {
-        let mut guard = self.writer.lock().unwrap_or_else(poisoned);
-        let stream = guard.as_mut().ok_or("连接已关闭")?;
-        pty_proto::write_frame(stream, FrameType::Data, bytes).map_err(|e| e.to_string())
+        self.send_frame(FrameType::Data, bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        let mut guard = self.writer.lock().unwrap_or_else(poisoned);
-        let stream = guard.as_mut().ok_or("连接已关闭")?;
-        pty_proto::write_frame(
-            stream,
-            FrameType::Resize,
-            &encode_resize(Resize { cols, rows }),
-        )
-        .map_err(|e| e.to_string())
+        self.send_frame(FrameType::Resize, &encode_resize(Resize { cols, rows }))
     }
 
     /// 前向积压溢出后请求快照（宿主端给当前客户端补一份屏幕状态）。
     fn request_snapshot(&self) {
+        // ack 和 reader 都没有同步错误通道；写失败由连接关闭上报。
+        let _ = self.send_frame(FrameType::SnapshotRequest, b"{}");
+    }
+
+    fn send_frame(&self, kind: FrameType, payload: &[u8]) -> Result<(), String> {
         let mut guard = self.writer.lock().unwrap_or_else(poisoned);
-        if let Some(stream) = guard.as_mut() {
-            let _ = pty_proto::write_frame(stream, FrameType::SnapshotRequest, b"{}");
+        let stream = guard.as_mut().ok_or("连接已关闭")?;
+        if let Err(err) = write_frame_bounded(stream, kind, payload) {
+            // 对端可能已收到半帧。释放写锁之前销毁连接，禁止重发或追加下一帧。
+            self.close_locked(&mut guard);
+            return Err(format!("终端写入失败，连接已关闭：{err}"));
         }
+        Ok(())
     }
 
     /// 主动断开（面板销毁等）：关闭写端，reader 线程随 EOF 退出。
@@ -268,11 +271,39 @@ impl PtyClient {
     }
 
     fn close(&self) {
-        if let Some(stream) = self.writer.lock().unwrap_or_else(poisoned).take() {
+        self.close_locked(&mut self.writer.lock().unwrap_or_else(poisoned));
+    }
+
+    fn close_locked(&self, writer: &mut Option<UnixStream>) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Some(stream) = writer.take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        self.alive.store(false, Ordering::Relaxed);
     }
+}
+
+/// SO_SNDTIMEO 按单次 write 计时。短写后只发送余下字节，整帧共享同一截止时间。
+fn write_frame_bounded(stream: &mut UnixStream, kind: FrameType, payload: &[u8]) -> io::Result<()> {
+    let frame = pty_proto::encode_frame(kind, payload);
+    let mut pending = frame.as_slice();
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    while !pending.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => pending = &pending[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn poisoned<T>(err: std::sync::PoisonError<T>) -> T {
@@ -359,7 +390,7 @@ pub fn attach(
     stream
         .set_read_timeout(Some(HELLO_TIMEOUT))
         .map_err(|e| AttachFailure::Io(e.to_string()))?;
-    pty_proto::write_frame(
+    write_frame_bounded(
         &mut stream,
         FrameType::Hello,
         &encode_hello_client(&HelloClient {
@@ -704,13 +735,22 @@ mod tests {
 
     impl HostGuard {
         fn spawn(runtime: &Path, exec_id: &str, program: &str) -> Self {
+            Self::spawn_with_args(runtime, exec_id, program, vec![])
+        }
+
+        fn spawn_with_args(
+            runtime: &Path,
+            exec_id: &str,
+            program: &str,
+            args: Vec<String>,
+        ) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let pid = Arc::new(Mutex::new(None));
             let outcome = Arc::new(Mutex::new(None));
             let spec = crate::pty_host::PtySpawnSpec {
                 shell: "/bin/sh".into(),
                 program: program.into(),
-                args: vec![],
+                args,
                 env: BTreeMap::new(),
                 cwd: std::env::temp_dir(),
                 cols: 80,
@@ -776,6 +816,105 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().is_ok()
+    }
+
+    #[test]
+    fn blocked_input_disconnects_and_allows_stop_of_a_nonreading_pty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let mut host = HostGuard::spawn_with_args(
+            tmp.path(),
+            "exec-blocked",
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                r#"stty raw -echo && : > "$1" && exec sleep 60"#.into(),
+                "sh".into(),
+                ready.to_str().unwrap().into(),
+            ],
+        );
+        wait_for(|| ready.exists().then_some(()), "PTY 进入 raw 模式");
+        let attached = attach(tmp.path(), "exec-blocked", 0, 80, 24, Box::new(|_| {})).unwrap();
+        let writer = std::thread::spawn(move || {
+            // 第一帧让宿主卡在写 PTY，下一帧只能部分写入 socket。
+            let client = attached.client;
+            client.write_input(&vec![b'x'; 128 * 1024]).unwrap();
+            client
+                .write_input(&vec![b'y'; pty_proto::MAX_FRAME_PAYLOAD])
+                .unwrap_err();
+            assert!(!client.is_alive());
+            assert!(client.writer.lock().unwrap().is_none());
+            assert!(client.resize(90, 30).is_err());
+            client.detach();
+        });
+        assert!(join_bounded(writer, Duration::from_secs(5)));
+        let outcome = host.stop_and_join().expect("outcome");
+        assert_eq!(outcome.kill_reason, Some(crate::executor::KillReason::User));
+    }
+
+    #[test]
+    fn reader_snapshot_request_disconnects_when_the_peer_stops_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = crate::pty_host::socket_path(tmp.path(), "exec-stalled-snapshot");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            pty_proto::read_frame(&mut stream).unwrap().unwrap();
+            let hello = pty_proto::encode_hello_server(&pty_proto::HelloServer {
+                proto: pty_proto::PROTO_VERSION,
+                shim_version: "test".into(),
+                exec_id: "exec-stalled-snapshot".into(),
+                offset: 0,
+                generation: 0,
+            });
+            pty_proto::write_frame(&mut stream, FrameType::Hello, &hello).unwrap();
+            stream
+        });
+        let client = attach(
+            tmp.path(),
+            "exec-stalled-snapshot",
+            0,
+            80,
+            24,
+            Box::new(|_| {}),
+        )
+        .unwrap()
+        .client;
+        let mut peer = server.join().unwrap();
+        {
+            // 填满 socket，不能切换 nonblocking（与阻塞中的 reader 共享 fd 状态）。
+            let mut writer = client.writer.lock().unwrap();
+            let stream = writer.as_mut().unwrap();
+            let timeout = stream.write_timeout().unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            loop {
+                match stream.write(&[0; 8192]) {
+                    Ok(0) => panic!("socket closed"),
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            stream.set_write_timeout(timeout).unwrap();
+        }
+        client.sent.store(ACK_WATERMARK, Ordering::Relaxed);
+        pty_proto::write_frame(&mut peer, FrameType::Data, b"x").unwrap();
+        wait_for(
+            || (!client.is_alive()).then_some(()),
+            "快照请求超时关闭连接",
+        );
+        assert_eq!(client.phase.load(), BackpressurePhase::Overflow);
+        assert!(client.write_input(b"ignored").is_err());
     }
 
     /// 回环：pty_client 连接 U5 的宿主，write 后读到回显。

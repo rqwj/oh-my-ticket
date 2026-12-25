@@ -81,7 +81,7 @@
     },
     "Features": {
       "type": "object",
-      "description": "Named feature switches of this build. Open map so new features can appear additively; known flags are always present (false when unsupported).",
+      "description": "Named feature switches of this build. The open map allows additive flags. The optional homeDeclareExpectedId flag means home/declare enforces expectedHomeId before opening a workspace. Treat an absent flag as false.",
       "additionalProperties": { "type": "boolean" },
       "properties": {
         "actionParityMatrix": { "type": "boolean", "description": "The parity.schema.json matrix is published." },

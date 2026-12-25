@@ -3,11 +3,11 @@
 //! JSON-RPC through tauri commands and receives daemon events over the
 //! Tauri event channel (rpc_bridge.rs).
 //!
-//! Recovery rule: an IO-shaped failure classified as daemon-gone (legal
-//! idle exit, generation rotation) re-runs discover-or-spawn and retries
-//! the call ONCE; protocol problems propagate untouched. Reconnection
-//! mints a FRESH credential — the events subscription is re-established
-//! by the bridge afterwards (it owns the reader thread).
+//! On transport loss, retry an allowlisted read once. A lost write reply
+//! has an unknown outcome. Only a pre-execution scope or stale credential
+//! rejection can trigger a write retry. Other problems propagate untouched.
+//! Reconnection mints a fresh credential. The bridge owns the event reader
+//! thread and re-establishes its subscription afterwards.
 //!
 //! §51 timeout-no-replay: a 30s READ TIMEOUT is NOT daemon-gone — the
 //! daemon is slow but alive, so replaying would double-submit writes that
@@ -101,6 +101,7 @@ impl DaemonSession {
     }
 
     fn reestablish(&mut self) -> Result<(), String> {
+        self.enrollment = None;
         let (enrollment, _) = daemon::discover_or_spawn_and_enroll(&self.runtime_dir)?;
         let enrollment =
             daemon::restore_enrollment_homes(&self.runtime_dir, enrollment, &self.previous_homes)?;
@@ -118,98 +119,54 @@ impl DaemonSession {
         Ok(enrollment.handshake["homes"].clone())
     }
 
-    /// One authenticated call with single-shot daemon-gone recovery.
-    /// §51 timeout-no-replay：读超时 → 丢弃连接、不重放（避免非幂等写重复
-    /// 提交）；只有真正的 daemon-gone（断连 / 合法退出）才重连 + 重放一次。
+    /// One authenticated call, with at most one retry across all failure modes.
     pub fn call(
         &mut self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let attempt = match self.enrollment_mut() {
-            Ok(enrollment) => enrollment.client.call(method, params.clone()),
-            Err(establish) => return Err(format!("reestablish session: {establish}")),
-        };
-        match attempt {
-            Ok(value) => Ok(value),
-            Err(problem) if daemon::is_read_timeout(&problem.message, problem.code) => {
-                // 慢但存活的 daemon：丢弃连接（下次调用惰性重建），绝不重放
-                self.enrollment = None;
-                Err(daemon::DAEMON_TIMEOUT_MESSAGE.to_string())
-            }
-            Err(problem) if daemon::is_daemon_gone(&problem.message, problem.code) => {
-                // The daemon exited legally (idle watchdog) or the endpoint
-                // died: rediscover-or-respawn, re-enroll, retry ONCE.
-                self.reestablish()
-                    .map_err(|err| format!("rediscover after daemon loss: {err}"))?;
-                self.rehandshake_cooldowns.clear();
-                let retry = self
-                    .enrollment_mut()
-                    .expect("enrollment just established")
-                    .client
-                    .call(method, params);
-                match retry {
-                    // 重放的那次也超时：同样丢弃连接、报超时（下次不再重放）
-                    Err(problem) if daemon::is_read_timeout(&problem.message, problem.code) => {
-                        self.enrollment = None;
-                        Err(daemon::DAEMON_TIMEOUT_MESSAGE.to_string())
-                    }
-                    Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
-                    Ok(value) => Ok(value),
+        let mut retried_scope = false;
+        for attempt in 0..=1 {
+            let enrollment = self
+                .enrollment_mut()
+                .map_err(|err| format!("reestablish session: {err}"))?;
+            match enrollment.client.call(method, params.clone()) {
+                Ok(value) => return Ok(value),
+                Err(problem) if daemon::is_transport_failure(&problem) => {
+                    self.enrollment = None;
+                    daemon::allow_transport_retry(&problem, method, attempt == 0)?;
                 }
-            }
-            Err(problem) if daemon::home_scope_rehandshake_hint(&problem) => {
-                // F-TERM-164：冷却期内（该 home 上次重握手后仍被拒）直接上抛
-                let home_of_call = params
-                    .get("homeId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if self
-                    .rehandshake_cooldowns
-                    .get(&home_of_call)
-                    .is_some_and(|until| std::time::Instant::now() < *until)
-                {
-                    return Err(format!("{} ({})", problem.message, problem.code));
+                Err(problem) if attempt == 0 && omt_client::is_unknown_credential(&problem) => {
+                    // Expiry affects the entire credential, independently of
+                    // home-specific cooldowns. Restore homes before retrying.
+                    self.reestablish()
+                        .map_err(|err| format!("renew daemon credential: {err}"))?;
                 }
-                // F-TERM-159（KTD3 客户端半边）：home 族调用被 FORBIDDEN
-                // home-not-scoped / NOT_FOUND kind:home 拒且带
-                // `requiresRehandshake: true`——桌面凭据的 home 范围在 enroll
-                // 那一刻固定，目标工作区由 master 经 KTD13 声明、桌面端本轮
-                // 没打开过时即此形态（跨工作区子 agent 行的 run/get 一直
-                // FORBIDDEN，统计空白且每轮重试失败）。鉴权拒绝发生在执行
-                // 之前，重放安全：重握手（新凭据覆盖新声明的 home）后重试
-                // 一次；重试仍拒则原样上抛（不带提示的 FORBIDDEN 走兜底，
-                // 不重握手——重握手扩不了操作族之外的范围）。
-                self.reestablish()
-                    .map_err(|err| format!("re-handshake after home-scope denial: {err}"))?;
-                let retry = self
-                    .enrollment_mut()
-                    .expect("enrollment just established")
-                    .client
-                    .call(method, params);
-                match retry {
-                    Err(problem) if daemon::is_read_timeout(&problem.message, problem.code) => {
-                        self.enrollment = None;
-                        Err(daemon::DAEMON_TIMEOUT_MESSAGE.to_string())
+                Err(problem) if daemon::home_scope_rehandshake_hint(&problem) => {
+                    // F-TERM-159/164: scope checks precede execution. Retry
+                    // even a write once, then cool down an unopened home.
+                    let home = params["homeId"].as_str().unwrap_or_default();
+                    let now = std::time::Instant::now();
+                    if retried_scope {
+                        self.rehandshake_cooldowns
+                            .insert(home.to_owned(), now + self.rehandshake_cooldown);
                     }
-                    // F-TERM-164：重握手后仍被拒——该 home 进冷却后再上抛
-                    Err(retry_problem) if daemon::home_scope_rehandshake_hint(&retry_problem) => {
-                        self.rehandshake_cooldowns.insert(
-                            home_of_call,
-                            std::time::Instant::now() + self.rehandshake_cooldown,
-                        );
-                        Err(format!(
-                            "{} ({})",
-                            retry_problem.message, retry_problem.code
-                        ))
+                    if attempt != 0
+                        || self
+                            .rehandshake_cooldowns
+                            .get(home)
+                            .is_some_and(|until| now < *until)
+                    {
+                        return Err(format!("{} ({})", problem.message, problem.code));
                     }
-                    Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
-                    Ok(value) => Ok(value),
+                    self.reestablish()
+                        .map_err(|err| format!("re-handshake after home-scope denial: {err}"))?;
+                    retried_scope = true;
                 }
+                Err(problem) => return Err(format!("{} ({})", problem.message, problem.code)),
             }
-            Err(problem) => Err(format!("{} ({})", problem.message, problem.code)),
         }
+        unreachable!()
     }
 }
 
@@ -408,11 +365,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expired_desktop_credential_restores_homes_and_retries_write_once() {
+        daemon::check_credential_renewal(|dir, enrollment| {
+            let mut session = DaemonSession {
+                previous_homes: enrollment.handshake["homes"].clone(),
+                enrollment: Some(enrollment),
+                runtime_dir: dir.to_path_buf(),
+                rehandshake_cooldowns: Default::default(),
+                rehandshake_cooldown: std::time::Duration::from_secs(60),
+            };
+            session.call("node/create", serde_json::json!({"homeId":"h_original"}))
+        });
+    }
+
+    #[test]
+    fn lost_create_reply_discards_the_socket_without_replaying() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let line = BufReader::new(peer).lines().next().unwrap().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "node/create");
+            // The request reached the server. Drop its reply after execution.
+        });
+        let mut session = DaemonSession {
+            enrollment: Some(Enrollment {
+                client: omt_client::Client::from_stream(client),
+                handshake: serde_json::json!({}),
+            }),
+            previous_homes: serde_json::json!([{"homeId":"h_original"}]),
+            runtime_dir: dir.path().to_path_buf(),
+            rehandshake_cooldowns: Default::default(),
+            rehandshake_cooldown: std::time::Duration::from_secs(60),
+        };
+        let error = session
+            .call("node/create", serde_json::json!({"homeId":"h_original"}))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            error.contains("结果未知") && error.contains("未自动重试"),
+            "{error}"
+        );
+        assert!(session.enrollment.is_none());
+        assert_eq!(session.previous_homes[0]["homeId"], "h_original");
+    }
+
+    #[test]
     fn daemon_restart_reopens_previous_workspace_before_replaying_call() {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace/.omt");
+        let missing = tmp.path().join("removed/.omt");
+        let lost_home = serde_json::json!({"homeId":"h_missing","kind":"workspace","path":missing});
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("omt.db"), []).unwrap();
         let socket = tmp.path().join("restart.sock");
@@ -433,8 +439,12 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let (opened, lose_connection, home) =
-                    (opened.clone(), lose_connection.clone(), home.clone());
+                let (opened, lose_connection, home, lost_home) = (
+                    opened.clone(),
+                    lose_connection.clone(),
+                    home.clone(),
+                    lost_home.clone(),
+                );
                 std::thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
                     let reader = BufReader::new(stream.try_clone().unwrap());
@@ -448,14 +458,25 @@ mod tests {
                         }
                         let result = match method {
                             "handshake/request" => {
-                                serde_json::json!({"homes":if opened.load(Ordering::SeqCst) { vec![home.clone()] } else { vec![] }, "credential":{"token":"restart-token", "principalId":"desktop:1"}})
+                                let homes = if lose_connection.load(Ordering::SeqCst) {
+                                    vec![lost_home.clone(), home.clone()]
+                                } else if opened.load(Ordering::SeqCst) {
+                                    vec![home.clone()]
+                                } else {
+                                    vec![]
+                                };
+                                serde_json::json!({"homes":homes, "features":{"homeDeclareExpectedId":true}, "credential":{"token":"restart-token", "principalId":"desktop:1"}})
                             }
                             "home/declare" => {
                                 assert_eq!(request["params"]["path"], home["path"]);
+                                assert_eq!(request["params"]["expectedHomeId"], home["homeId"]);
                                 opened.store(true, Ordering::SeqCst);
                                 serde_json::json!({"homeId":"h_original", "requiresRehandshake":true})
                             }
-                            "run/get" if opened.load(Ordering::SeqCst) => {
+                            "run/get"
+                                if opened.load(Ordering::SeqCst)
+                                    && request["params"]["homeId"] == home["homeId"] =>
+                            {
                                 serde_json::json!({"run":{"runId":"RUN-1"},"items":[]})
                             }
                             _ => {
@@ -489,6 +510,18 @@ mod tests {
             .expect("reconnect must restore the original home before replay");
         assert_eq!(result["run"]["runId"], "RUN-1");
         assert!(observed.load(Ordering::SeqCst));
+        assert!(!missing.exists());
+        assert_eq!(
+            session.handshake_homes().unwrap().as_array().unwrap().len(),
+            1
+        );
+        let error = session
+            .call(
+                "run/get",
+                serde_json::json!({"homeId":"h_missing","runId":"RUN-1"}),
+            )
+            .unwrap_err();
+        assert!(error.contains("NOT_FOUND"), "{error}");
     }
 
     /// 测试用：把一个不会触发 establish 的占位会话塞进共享槽（模块内
@@ -561,7 +594,7 @@ mod tests {
                             "credential": { "token": "t-f159", "principalId": "desktop:1" },
                         }
                     })
-                } else if method == "run/get" {
+                } else if matches!(method.as_str(), "run/get" | "run/create") {
                     let nth = run_gets.fetch_add(1, Ordering::SeqCst) + 1;
                     if nth == 1 {
                         let mut details = serde_json::json!({ "homeId": "h_far" });
@@ -625,6 +658,14 @@ mod tests {
         assert_eq!(value["run"]["runId"], serde_json::json!("RUN-1"), "{value}");
         assert_eq!(run_gets.load(Ordering::SeqCst), 2, "拒绝一次 + 重试一次");
         assert_eq!(handshakes.load(Ordering::SeqCst), 2, "首握手 + 重握手");
+
+        // A scope denial precedes dispatch, so this retry is safe for writes.
+        run_gets.store(0, Ordering::SeqCst);
+        session
+            .call("run/create", serde_json::json!({"homeId":"h_far"}))
+            .unwrap();
+        assert_eq!(run_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(handshakes.load(Ordering::SeqCst), 3);
 
         // 不带提示的 FORBIDDEN：原样上抛、不重握手
         hint.store(false, Ordering::SeqCst);

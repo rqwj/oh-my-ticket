@@ -524,23 +524,39 @@ impl Storage {
     /// optional kernel lock → SQLite (WAL/busy_timeout/FULL) → schema
     /// ensure or ledgered migration → crash recovery.
     pub fn open(config: OpenConfig) -> Result<Storage> {
+        Self::open_checked(config, None, || Ok(()))
+    }
+
+    /// For automatic restoration, verify the existing identity read-only
+    /// before the runtime can recover an old marker or take the home lock.
+    pub fn open_checked(
+        config: OpenConfig,
+        expected_home_id: Option<&str>,
+        before_lock: impl FnOnce() -> Result<()>,
+    ) -> Result<Storage> {
         use crate::home_lock::LockConfig;
         let db_path = config.home.join(crate::DB_FILE_NAME);
 
+        if let Some(id) = expected_home_id {
+            crate::migrate::preflight_restore(&db_path, id)?;
+        }
+        before_lock()?;
         // 1. Future-schema preflight BEFORE any write-capable handle exists.
-        if config.fail_on_too_new && db_path.exists() {
+        if expected_home_id.is_none() && config.fail_on_too_new && db_path.exists() {
             crate::migrate::preflight_read_only(&db_path)?;
         }
 
-        std::fs::create_dir_all(&config.home).map_err(|err| {
-            Problem::with_details(error::IO, format!("cannot create home: {err}"), |d| {
-                d.insert("home".into(), config.home.display().to_string().into());
-            })
-        })?;
+        if expected_home_id.is_none() {
+            std::fs::create_dir_all(&config.home).map_err(|err| {
+                Problem::with_details(error::IO, format!("cannot create home: {err}"), |d| {
+                    d.insert("home".into(), config.home.display().to_string().into());
+                })
+            })?;
+        }
 
         // 2. Kernel ownership (marker + advisory flock on <home>/home.lock).
         let lock = if config.acquire_lock {
-            Some(crate::home_lock::acquire(
+            Some(crate::home_lock::acquire_existing(
                 &config.home,
                 &LockConfig {
                     owner_kind: config.owner_kind,
@@ -554,9 +570,41 @@ impl Storage {
             None
         };
 
-        // 3. Read-write connection + durability pragmas.
-        let conn = Connection::open(&db_path)
-            .map_err(|err| Problem::new(error::IO, format!("sqlite open failed: {err}")))?;
+        // Keep ownership throughout recovery and release the marker on
+        // failure, including a replacement between preflight and open.
+        match Self::open_database(config, &db_path, expected_home_id) {
+            Ok(mut storage) => {
+                storage.lock = lock;
+                Ok(storage)
+            }
+            Err(problem) => {
+                if let Some(handle) = lock {
+                    handle.release()?;
+                }
+                Err(problem)
+            }
+        }
+    }
+
+    fn open_database(
+        config: OpenConfig,
+        db_path: &std::path::Path,
+        expected_home_id: Option<&str>,
+    ) -> Result<Storage> {
+        // 3. No CREATE on restore. Recheck on the actual connection before
+        // issuing writable pragmas, migrations, or journal recovery.
+        let conn = if let Some(id) = expected_home_id {
+            let conn = Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .map_err(|err| Problem::new(error::IO, format!("sqlite restore failed: {err}")))?;
+            crate::migrate::verify_restore_identity(&conn, id)?;
+            conn
+        } else {
+            Connection::open(db_path)
+                .map_err(|err| Problem::new(error::IO, format!("sqlite open failed: {err}")))?
+        };
         store::apply_open_pragmas(&conn)?;
 
         // 4. Schema ensure / ledgered migration.
@@ -599,7 +647,7 @@ impl Storage {
             home: config.home.clone(),
             clock: Arc::clone(&config.clock),
             gun: FaultGun::new(config.fault),
-            lock,
+            lock: None,
             home_id,
         };
         if config.recover_on_open {

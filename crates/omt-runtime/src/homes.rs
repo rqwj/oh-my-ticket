@@ -392,6 +392,7 @@ impl Homes {
         let opened = self.open_storage_and_start(
             &path,
             canonical,
+            None,
             kind,
             global_path,
             Arc::clone(&clock),
@@ -420,6 +421,7 @@ impl Homes {
     pub fn declare(
         &self,
         raw_path: PathBuf,
+        expected_home_id: Option<&str>,
         kind_hint: HomeKind,
         global_path: Option<&std::path::Path>,
         clock: Arc<dyn MillisClock>,
@@ -481,14 +483,25 @@ impl Homes {
             }
         };
 
+        // A previous or concurrent declaration may have opened a different
+        // store at this path. Each caller's precondition is independent.
+        let check_existing = |home: Arc<OpenedHome>| {
+            if expected_home_id.is_some_and(|id| id != home.home_id) {
+                return Err(omt_storage::Problem::new(
+                    error::CONFLICT,
+                    "workspace identity changed",
+                ));
+            }
+            Ok(home)
+        };
         match admitted {
-            Admitted::Existing(home) => Ok(home),
+            Admitted::Existing(home) => check_existing(home),
             Admitted::Waiter(slot) => {
                 let timeout_ms = declare_wait_timeout_ms();
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 match slot.wait_until(deadline) {
-                    Some(SlotOutcome::Opened(home)) => Ok(home),
+                    Some(SlotOutcome::Opened(home)) => check_existing(home),
                     Some(SlotOutcome::Failed(problem)) => Err(problem),
                     // Bounded wait exhausted: structured RETRYABLE problem
                     // (RATE_LIMITED semantics — retry after backoff can
@@ -510,6 +523,7 @@ impl Homes {
                 let outcome = self.open_storage_and_start(
                     &raw_path,
                     canonical.clone(),
+                    expected_home_id,
                     kind_hint,
                     global_path,
                     Arc::clone(&clock),
@@ -553,18 +567,12 @@ impl Homes {
         &self,
         path: &std::path::Path,
         canonical: PathBuf,
+        expected_home_id: Option<&str>,
         kind: HomeKind,
         global_path: Option<&std::path::Path>,
         clock: Arc<dyn MillisClock>,
         config: &crate::config::DaemonConfig,
     ) -> Result<std::sync::Arc<OpenedHome>, omt_storage::Problem> {
-        // Dead-marker recovery BEFORE any lock acquisition (orchestrator
-        // ruling, shared by startup opens AND declares since U5): our own
-        // dead predecessor's daemon marker is auto-cleared; a LIVE foreign
-        // daemon refuses with DAEMON_OWNS_HOME; a ts-bridge marker refuses
-        // with takeover guidance (never an automatic steal).
-        crate::ownership::recover_own_dead_daemon_marker(path)?;
-
         let mut open_config = OpenConfig::new(path);
         open_config.clock = Arc::clone(&clock);
         open_config.acquire_lock = true;
@@ -573,7 +581,10 @@ impl Homes {
         open_config.lock_heartbeat_ms = config.lock_heartbeat_ms;
         // Fail closed on hostile stores: a corrupt/schema-violating home
         // surfaces here as a structured Problem — no partial actor start.
-        let storage = Storage::open(open_config)?;
+        // Verify the persisted ID before even recovering a stale marker.
+        let storage = Storage::open_checked(open_config, expected_home_id, || {
+            crate::ownership::recover_own_dead_daemon_marker(path)
+        })?;
         let home_id = storage
             .home_id()
             .ok_or_else(|| omt_storage::Problem::new(error::IO, "opened home carries no id"))?

@@ -257,7 +257,15 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
     let mut config_next = false;
+    let mut json_values = false;
     for arg in args {
+        // Claude accepts file paths and inline JSON in the same --mcp-config
+        // list. Track the flag even when a preceding heuristic masks it.
+        let is_flag = arg.starts_with('-');
+        let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+        if is_flag {
+            json_values = matches!(name, "--settings" | "--mcp-config");
+        }
         if redact_next {
             out.push("***".to_string());
             redact_next = false;
@@ -271,6 +279,14 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
                 out.push(sanitize_config_override(arg));
                 continue;
             }
+        }
+        if json_values && looks_like_inline_json(if is_flag { value } else { arg }) {
+            out.push(if is_flag {
+                format!("{name}=***")
+            } else {
+                "***".into()
+            });
+            continue;
         }
         if arg == "-c" || arg == "--config" {
             out.push(arg.clone());
@@ -287,7 +303,6 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
         }
         let lower = arg.to_ascii_lowercase();
         let bare = lower.trim_start_matches('-');
-        let is_flag = arg.starts_with('-');
         if let Some(eq) = bare.find('=') {
             let name = &bare[..eq];
             if KEYWORDS.iter().any(|kw| name.ends_with(kw))
@@ -320,6 +335,14 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
         out.push(arg.clone());
     }
     out
+}
+
+// Never require a successful parse: malformed settings can still contain
+// credentials. Keep the paths of generated and user-supplied files visible.
+fn looks_like_inline_json(value: &str) -> bool {
+    value
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\u{feff}'))
+        .starts_with(['{', '['])
 }
 
 /// Config is an arbitrary TOML value: env/header credentials need not have a
@@ -437,6 +460,58 @@ fn header_flag_prefix(arg: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_inline_configs_are_redacted_without_hiding_paths_or_later_flags() {
+        let args = [
+            "-c",
+            "--settings",
+            r#"  {"env":{"OPAQUE":"canary-env"}}"#,
+            r#"--settings={"env":{"OPAQUE":"canary=joined"}}"#,
+            "--mcp-config",
+            "./my config.json",
+            r#"{"mcpServers":{"test":{"headers":{"X-Client":"canary-header"}}}}"#,
+            r#" [{"env":{"OPAQUE":"canary-list"}}]"#,
+            r#"--mcp-config={"other":"canary-joined"}"#,
+            "remote.json",
+            r#"{"bad":"canary-incomplete"#,
+            "--settings=/tmp/user settings.json",
+            "--mcp-config=/tmp/exec.mcp.json",
+            "--settings",
+            "/tmp/exec.settings.json",
+            "--api-key",
+            "canary-next",
+            "--other",
+            r#"{"visible":true}"#,
+        ]
+        .map(str::to_owned);
+        let out = sanitize_args(&args);
+        assert_eq!(
+            out,
+            [
+                "-c",
+                "--settings",
+                "***",
+                "--settings=***",
+                "--mcp-config",
+                "./my config.json",
+                "***",
+                "***",
+                "--mcp-config=***",
+                "remote.json",
+                "***",
+                "--settings=/tmp/user settings.json",
+                "--mcp-config=/tmp/exec.mcp.json",
+                "--settings",
+                "/tmp/exec.settings.json",
+                "--api-key",
+                "***",
+                "--other",
+                r#"{"visible":true}"#,
+            ]
+        );
+        assert_eq!(sanitize_args(&out), out);
+    }
 
     #[test]
     fn c4_config_overrides_redact_opaque_values_and_keep_only_safe_diagnostics() {

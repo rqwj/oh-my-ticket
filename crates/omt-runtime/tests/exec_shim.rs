@@ -244,20 +244,30 @@ fn shim_keeps_workspace_home_open_while_harness_runs() {
 
 /// claude 形态的 rig：假 claude 脚本 + `claude` harness 配置 + spec（无 run）。
 fn claude_rig(body: &str) -> Rig {
-    claude_rig_at(tempfile::tempdir().unwrap(), body, None, None)
+    claude_rig_at(
+        tempfile::tempdir().unwrap(),
+        body,
+        omt_exec::spec::LaunchMode::Headless,
+        vec![],
+    )
 }
 
 fn claude_rig_at(
     tmp: tempfile::TempDir,
     body: &str,
-    run_id: Option<String>,
-    extra_env: Option<Vec<(String, String)>>,
+    mode: omt_exec::spec::LaunchMode,
+    extra_args: Vec<String>,
 ) -> Rig {
     let runtime = tmp.path().join("run");
     let home_path = tmp.path().join("ws").join(".omt");
     std::fs::create_dir_all(&home_path).unwrap();
     std::fs::create_dir_all(tmp.path().join("global")).unwrap();
     let fake = write_script(tmp.path(), "fake-claude", body);
+    let role = if mode.is_interactive() {
+        omt_exec::agents::ExecRole::Master
+    } else {
+        omt_exec::agents::ExecRole::Worker
+    };
     omt_harness::harness::upsert_config(
         &runtime,
         "claude",
@@ -266,7 +276,7 @@ fn claude_rig_at(
             binary: omt_harness::harness::BinarySource::Manual {
                 path: fake.display().to_string(),
             },
-            extra_args: vec![],
+            extra_args,
             env: Default::default(),
         },
     )
@@ -278,14 +288,14 @@ fn claude_rig_at(
         omt_exec::agents::NewExec {
             exec_id: "exec-cl".into(),
             node_id: None,
-            run_id: run_id.clone(),
+            run_id: None,
             binary_path: None,
             binary_args: vec![],
             model: None,
             launched_by: None,
             parent: None,
-            mode: omt_exec::agents::ExecMode::Headless,
-            role: omt_exec::agents::ExecRole::Worker,
+            mode: mode.exec_mode(),
+            role,
         },
     )
     .unwrap();
@@ -297,15 +307,19 @@ fn claude_rig_at(
         exec_id: "exec-cl".into(),
         harness: "claude".into(),
         node_id: None,
-        run_id,
-        unattended: true,
+        run_id: None,
+        unattended: !mode.is_interactive(),
         model: None,
         resume_session: None,
-        prompt: "go".into(),
+        prompt: if mode.is_interactive() {
+            String::new()
+        } else {
+            "go".into()
+        },
         max_duration_secs: Some(60),
         omt_path: omt(),
-        mode: omt_exec::spec::LaunchMode::Headless,
-        role: omt_exec::agents::ExecRole::Worker,
+        mode,
+        role,
     };
     let dir = omt_exec::layout::agent_dir(&runtime, "h_cl", &agent.id).unwrap();
     spec.write(&omt_exec::layout::exec_file(
@@ -320,8 +334,66 @@ fn claude_rig_at(
         home_id: "h_cl".to_string(),
         agent_id: agent.id,
         // 宿主会话类环境变量由调用方注入 shim 进程（F-TERM-139/183 形态）
-        extra_env: extra_env.unwrap_or_default(),
+        extra_env: vec![],
         exec_id: "exec-cl".into(),
+    }
+}
+
+#[test]
+fn claude_inline_configs_reach_only_the_child_and_never_the_saved_argv() {
+    use omt_exec::layout::{agent_dir, exec_file, ExecFile};
+    use omt_exec::spec::LaunchMode;
+    for mode in [
+        LaunchMode::Headless,
+        LaunchMode::Interactive { cols: 80, rows: 24 },
+    ] {
+        let body = r#"
+case "$*" in *canary-env*canary-header*) ;; *) exit 41 ;; esac
+test -f "$OMT_RUNTIME_DIR/harness/claude-mcp/exec-cl.mcp.json" || exit 42
+test -f "$OMT_RUNTIME_DIR/harness/claude-mcp/exec-cl.settings.json" || exit 43
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#;
+        let rig = claude_rig_at(
+            tempfile::tempdir_in("/tmp").unwrap(),
+            body,
+            mode,
+            vec![
+                "--settings".into(),
+                r#"{"env":{"OPAQUE":"canary-env"}}"#.into(),
+                "--mcp-config=user.json".into(),
+                r#"{"mcpServers":{"remote":{"headers":{"X-Client":"canary-header"}}}}"#.into(),
+            ],
+        );
+        // Consume the PTY host's -l -i -c <script> without loading a user profile.
+        let shell = write_script(rig._tmp.path(), "fixture-shell", r#"shift 4; exec "$@""#);
+        assert!(shim(&rig).env("SHELL", shell).status().unwrap().success());
+        let record = agent(&rig);
+        assert_eq!(record.execs[0].exit_code, Some(0));
+        let args = &record.execs[0].binary_args;
+        assert!(!args.join(" ").contains("canary-"));
+        assert!(args
+            .windows(4)
+            .any(|a| a == ["--settings", "***", "--mcp-config=user.json", "***"]));
+        for suffix in ["mcp.json", "settings.json"] {
+            let file = rig
+                .runtime
+                .join(format!("harness/claude-mcp/exec-cl.{suffix}"));
+            assert!(args.contains(&file.display().to_string()));
+            assert!(!file.exists());
+        }
+        let dir = agent_dir(&rig.runtime, &rig.home_id, &rig.agent_id).unwrap();
+        let log = std::fs::read_to_string(exec_file(&dir, &rig.exec_id, ExecFile::Jsonl)).unwrap();
+        assert!(!log.contains("canary-"));
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["argv"], serde_json::json!(args));
+        let start = events
+            .iter()
+            .find(|e| e["kind"] == "session_start")
+            .unwrap();
+        assert_eq!(start["args"], serde_json::json!(args));
     }
 }
 

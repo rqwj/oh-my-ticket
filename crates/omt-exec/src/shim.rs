@@ -328,15 +328,6 @@ fn run_inner(
     // run 可认领，也不落 prompt 文件——argv 由 run_interactive 自行组装
     //（KTD11：注入的附加参数要追加进 argv，故先 prepare 再 compose）
     if let crate::spec::LaunchMode::Interactive { cols, rows } = spec.mode {
-        let mcp = crate::mcp_injection::prepare_with_role(
-            &spec.omt_path,
-            runtime_dir,
-            &cwd,
-            &spec.harness,
-            exec_id,
-            false,
-            spec.role == crate::agents::ExecRole::Master,
-        )?;
         return run_interactive(
             runtime_dir,
             home_id,
@@ -344,7 +335,6 @@ fn run_inner(
             exec_id,
             &spec,
             plan.as_ref(),
-            mcp,
             cwd,
             cols,
             rows,
@@ -483,6 +473,25 @@ fn append_interactive_event(
     }
 }
 
+/// Own one workspace reference (or one pair of Claude files) until the PTY
+/// host returns. Early errors, including opening the event log, must release it.
+struct InteractiveMcp<'a> {
+    runtime_dir: &'a Path,
+    exec_id: &'a str,
+    injection: crate::mcp_injection::McpInjection,
+}
+
+impl Drop for InteractiveMcp<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = crate::mcp_injection::release(self.runtime_dir, &self.injection) {
+            eprintln!(
+                "MCP 注入释放失败（exec {}）：{err}（残留由启动 sweep 兜底）",
+                self.exec_id
+            );
+        }
+    }
+}
+
 /// 交互式 exec 主体（KTD1–KTD3 / KTD10）：PTY 宿主承载 harness TUI，本函数
 /// 负责记录面——session_header/session_start 落盘、pid 归档（Starting →
 /// Running）、终态分类与单事务回写、exit 事件、MCP 释放。租约释放跳过：
@@ -495,7 +504,6 @@ fn run_interactive(
     exec_id: &str,
     spec: &LaunchSpec,
     plan: Option<&omt_harness::harness::LaunchPlan>,
-    mcp: crate::mcp_injection::McpInjection,
     cwd: PathBuf,
     cols: u16,
     rows: u16,
@@ -503,6 +511,20 @@ fn run_interactive(
     opts: &ShimOptions<'_>,
 ) -> Result<(), String> {
     use std::collections::BTreeMap;
+
+    let mcp = InteractiveMcp {
+        runtime_dir,
+        exec_id,
+        injection: crate::mcp_injection::prepare_with_role(
+            &spec.omt_path,
+            runtime_dir,
+            &cwd,
+            &spec.harness,
+            exec_id,
+            false,
+            spec.role == crate::agents::ExecRole::Master,
+        )?,
+    };
 
     // KTD11/KTD21：交互 argv——不带无人值守/headless/json flag；恢复用
     // spec.resume_session（U10 的恢复流程传最新 harnessSessionRef），全新
@@ -554,7 +576,7 @@ fn run_interactive(
             spec.model.as_deref(),
             spec.resume_session.as_deref(),
             prealloc.as_deref(),
-            mcp.spawn_args(),
+            mcp.injection.spawn_args(),
             system_prompt.as_deref(),
         );
         (plan.program.clone(), args)
@@ -615,7 +637,7 @@ fn run_interactive(
     } else {
         env.insert("OMT_EXEC_ID".into(), exec_id.to_string());
     }
-    if let Some((key, value)) = mcp.env_entry() {
+    if let Some((key, value)) = mcp.injection.env_entry() {
         env.insert(key, value);
     }
 
@@ -700,6 +722,7 @@ fn run_interactive(
     if !join_bounded(keeper, KEEPER_JOIN_TIMEOUT) {
         eprintln!("exec-shim {exec_id}: keepalive 线程未在界内退出，detach");
     }
+    drop(mcp);
     let outcome = outcome?;
 
     // 终态分类（classify 的交互式对应：kill_reason > 外部信号 > 退出码；
@@ -721,10 +744,6 @@ fn run_interactive(
         crate::executor::Terminal::Failed(_) => AgentRecordStatus::Failed,
         crate::executor::Terminal::Killed(_) => AgentRecordStatus::Killed,
     };
-    // MCP 注入释放（omp workspace 注入等；persistent 为 no-op）
-    if let Err(err) = crate::mcp_injection::release(runtime_dir, &mcp) {
-        eprintln!("MCP 注入释放失败（exec {exec_id}）：{err}（残留由启动 sweep 兜底）");
-    }
     let _ = agents::finalize_agent_exec(runtime_dir, home_id, agent_id, exec_id, |agent| {
         agent.status = status;
         agent.attachment = AgentAttachment::None;
@@ -990,6 +1009,75 @@ mod tests {
     /// 保活在单测里不连 daemon（保活间隔远大于测试时长，不会触发）。
     fn idle_keepalive() -> Connector {
         Arc::new(|_: &Path, _: &str| Err("keepalive not used in unit tests".to_string()))
+    }
+
+    #[test]
+    fn interactive_startup_failure_releases_only_its_workspace_injection() {
+        for fail_at_bind in [true, false] {
+            let (_tmp, runtime, mut spec) = rig("exit 1", None);
+            spec.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+            spec.role = agents::ExecRole::Master;
+            let dir = layout::agent_dir(&runtime, &spec.home_id, &spec.agent_id).unwrap();
+            spec.write(&layout::exec_file(&dir, &spec.exec_id, ExecFile::Spec))
+                .unwrap();
+            let workspace = spec.home_path.parent().unwrap();
+            let config = workspace.join(".pi/mcp.json");
+            let original = r#"{"mcpServers":{"local":{"command":"local-server"}}}"#;
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, original).unwrap();
+
+            // A directory at the socket or log path reliably fails before any child is spawned.
+            let (blocked_path, expected) = if fail_at_bind {
+                (
+                    crate::pty_host::socket_path(&runtime, &spec.exec_id),
+                    "bind pty socket",
+                )
+            } else {
+                (
+                    layout::exec_file(&dir, &spec.exec_id, ExecFile::Jsonl),
+                    "create events log",
+                )
+            };
+            std::fs::create_dir_all(blocked_path).unwrap();
+            // Also exercise the shared case. A double release would restore too soon.
+            let other = (!fail_at_bind).then(|| {
+                crate::mcp_injection::prepare(
+                    &spec.omt_path,
+                    &runtime,
+                    workspace,
+                    "pi",
+                    "exec-other",
+                    false,
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                execute(
+                    &runtime,
+                    &spec.home_id,
+                    &spec.agent_id,
+                    &spec.exec_id,
+                    recording_leaser(Default::default(), &runtime),
+                    idle_keepalive(),
+                ),
+                1
+            );
+            let agent = agents::get_agent(&runtime, &spec.home_id, &spec.agent_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(agent.status, AgentRecordStatus::Failed);
+            assert!(agent.execs[0]
+                .failure_detail
+                .as_deref()
+                .unwrap()
+                .contains(expected));
+            if let Some(other) = other {
+                assert_ne!(std::fs::read_to_string(&config).unwrap(), original);
+                crate::mcp_injection::release(&runtime, &other).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert!(!runtime.join("harness/pi-launchers/exec-s.sh").exists());
+        }
     }
 
     /// F-EXEC-10：run_bounded——阻塞超过上限的闭包在界内按 Err 返回；

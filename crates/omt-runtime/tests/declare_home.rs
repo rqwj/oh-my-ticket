@@ -82,6 +82,90 @@ fn make_home_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     dir
 }
 
+#[test]
+fn guarded_declare_verifies_identity_before_opening_or_registering_a_home() {
+    use omt_storage::{OpenConfig, Storage, DB_FILE_NAME};
+
+    let ctx = TestCtx::spawn_named("declare-restore");
+    let (_proc, endpoint) = ready_with(&ctx, None, &[]);
+    let (mut client, cred) = connected_client(&endpoint, "desktop").unwrap();
+    let handshake_before = handshake(&endpoint);
+    assert_eq!(handshake_before["features"]["homeDeclareExpectedId"], true);
+    let known_before = client
+        .call("home/list-known", authed(json!({}), &cred))
+        .unwrap();
+    let empty = make_home_dir(ctx.dir.path(), "empty");
+    std::fs::write(empty.join(DB_FILE_NAME), []).unwrap();
+    let replaced = make_home_dir(ctx.dir.path(), "replacement #?%");
+    let actual = Storage::open(OpenConfig::new(&replaced))
+        .unwrap()
+        .home_id()
+        .unwrap()
+        .to_owned();
+    let missing_db = make_home_dir(ctx.dir.path(), "no-db");
+    let missing_dir = ctx.dir.path().join("removed");
+
+    for target in [&missing_dir, &missing_db, &empty, &replaced] {
+        let before = std::fs::read(target.join(DB_FILE_NAME)).ok();
+        let err = client
+            .call(
+                "home/declare",
+                authed(json!({"path":target,"expectedHomeId":"h_original"}), &cred),
+            )
+            .expect_err("restore must fail closed");
+        let (code, _) = expect_problem(err, "guarded declare");
+        assert!(
+            matches!(code.as_str(), "INVALID_INPUT" | "NOT_FOUND" | "CONFLICT"),
+            "{code}"
+        );
+        assert_eq!(std::fs::read(target.join(DB_FILE_NAME)).ok(), before);
+        if target.exists() {
+            assert_eq!(
+                std::fs::read_dir(target).unwrap().count(),
+                usize::from(before.is_some()),
+                "failed restore left a lock or SQLite sidecar at {}",
+                target.display()
+            );
+        }
+    }
+    assert!(!missing_dir.exists());
+    let bad = client
+        .call(
+            "home/declare",
+            authed(json!({"path":missing_db,"expectedHomeId":null}), &cred),
+        )
+        .expect_err("null cannot opt out of the guard");
+    assert_eq!(expect_problem(bad, "null precondition").0, "INVALID_INPUT");
+    assert!(!missing_db.join(DB_FILE_NAME).exists());
+    assert_eq!(handshake(&endpoint)["homes"], handshake_before["homes"]);
+    assert_eq!(
+        client
+            .call("home/list-known", authed(json!({}), &cred))
+            .unwrap(),
+        known_before
+    );
+
+    // A failed opener releases its slot. A matching identity can now be
+    // restored, but the existing-entry shortcut must still check future IDs.
+    let restored = client
+        .call(
+            "home/declare",
+            authed(json!({"path":replaced,"expectedHomeId":actual}), &cred),
+        )
+        .expect("matching home");
+    assert_eq!(restored["homeId"], actual);
+    let conflict = client
+        .call(
+            "home/declare",
+            authed(
+                json!({"path":replaced,"expectedHomeId":"h_original"}),
+                &cred,
+            ),
+        )
+        .expect_err("existing home must match too");
+    assert_eq!(expect_problem(conflict, "existing home").0, "CONFLICT");
+}
+
 // ── 1. happy path ────────────────────────────────────────────────────────
 
 #[test]
@@ -344,7 +428,12 @@ fn idle_exited_homes_free_quota_and_leave_handshake_listing() {
         Some(json!({ "idleQuietMs": 700, "limits": { "maxOpenHomes": 2 } })),
         &[],
     );
-    let (_, cred) = connected_client(&endpoint, "cli").expect("client");
+    // Subscribe before the potentially slow first workspace open. Polling
+    // only after declare races the 700 ms global idle timer on loaded hosts.
+    let (mut keep_global, cred) = connected_client(&endpoint, "cli").expect("client");
+    keep_global
+        .call("events/resume", authed(json!({ "cursor": 0 }), &cred))
+        .expect("subscribe only to the global home");
 
     let home_a = make_home_dir(ctx.dir.path(), "evict-a");
     let a = declare(&endpoint, &cred, &home_a).expect("declare fills quota to 2");
@@ -352,13 +441,9 @@ fn idle_exited_homes_free_quota_and_leave_handshake_listing() {
 
     // Keep ONLY the global home busy; evict-a goes quiet and its actor must
     // exit AND remove its own registry entry.
-    let (mut poke, poke_cred) = connected_client(&endpoint, "cli").expect("poke client");
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut gone = false;
     while Instant::now() < deadline {
-        // Activity keeps the GLOBAL actor alive so the process itself stays up.
-        poke.call("node/list", authed(json!({}), &poke_cred))
-            .expect("global home stays alive");
         if !handshake(&endpoint)["homes"]
             .as_array()
             .unwrap()
@@ -375,6 +460,9 @@ fn idle_exited_homes_free_quota_and_leave_handshake_listing() {
         proc.is_alive(),
         "daemon survives while another home is busy"
     );
+    keep_global
+        .call("node/list", authed(json!({}), &cred))
+        .expect("global home stays alive");
 
     // Quota freed by eviction: a NEW declare succeeds despite maxOpenHomes=2.
     let home_b = make_home_dir(ctx.dir.path(), "evict-b");

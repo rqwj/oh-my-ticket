@@ -16,12 +16,21 @@ omt-daemon 的 JSON-RPC over UDS 协议的 surface-facing 要点。Schema 为唯
   `actionParityMatrix`、`eventResume`、`idempotencyKeys`、
   **`homeDeclare`**（U5 起，服务端恒发 true；客户端对 pre-U5 daemon 的
   缺位必须容忍并走回退路径——F4 版本漂移）。
+- `homeDeclareExpectedId` 是独立的可选能力。支持该能力的 daemon 可以在打开
+  数据库前核对工作区身份。旧 daemon 可能忽略它不认识的参数，因此缺少该能力时，
+  客户端不能依赖 `expectedHomeId`，也不能降级为只按路径自动恢复。
 
 ## home/declare（U5/U6，R6-R9）
 
 运行中的 daemon 可幂等收录磁盘上已存在的 home 目录：
 
-- 请求 `{ path }`；响应 `{ homeId, requiresRehandshake: true, name, kind }`。
+- 手动声明仍使用 `{ path }`。响应为 `{ homeId, requiresRehandshake: true, name, kind }`。
+- 自动恢复已知工作区前检查握手能力，再传入 `{ path, expectedHomeId }`。目标不存在、
+  空库、身份不可读取或身份不符时跳过该目标，禁止在恢复中初始化另一份库。正常
+  工作区仍可继续使用。需要添加新工作区时由用户显式声明。
+- 重连和重放是两次独立判断。丢失写入响应时，客户端无法区分写入尚未执行和已经
+  提交但响应丢失。桌面只自动重放已明确列出的安全读请求。未知结果先刷新确认，
+  不自动重试写入。服务端在执行前明确拒绝过期作用域的情况另行处理。
 - 规范化路径去重（symlink/`/var` vs `/private/var` 视为同一）；并发 declare
   同一路径恰一成功一幂等。
 - `requiresRehandshake: true` 表示内存凭据的 home 授权不含新 home——

@@ -320,6 +320,34 @@ fn start_inner(
     })
 }
 
+fn terminal_resume_reference<'a>(
+    agent: &'a agents::AgentRecord,
+    exec: &'a agents::ExecRecord,
+) -> Result<&'a str, String> {
+    if agent.harness == "codex" {
+        if agent.last_exec_id.as_deref() != Some(&exec.exec_id)
+            || exec.mode != agents::ExecMode::Interactive
+        {
+            return Err("Codex 只能恢复当前交互主控 exec".into());
+        }
+        return crate::codex_session::reference(exec);
+    }
+    // Match start_inner's argv validation before stopping the old shim. Never
+    // include a malformed persisted reference in the error.
+    exec.harness_session_ref
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or(agent.last_session_id.as_deref())
+        .filter(|id| harness::validate_model_id(id).is_ok())
+        .ok_or_else(|| "未记录有效会话引用，无法恢复会话".into())
+}
+
+/// Desktop hint only. Resume re-reads the record and runs authorization and
+/// provider preflight before stopping the old shim.
+pub fn terminal_resume_available(agent: &agents::AgentRecord, exec: &agents::ExecRecord) -> bool {
+    exec.mode == agents::ExecMode::Interactive && terminal_resume_reference(agent, exec).is_ok()
+}
+
 /// U10 / R13 / AE5：恢复会话——旧 exec 的 shim 仍存活时先停掉（等待
 /// finalize，任何时刻不出现两个活着的 exec），再以 interactive/master 在
 /// **同一个 agent** 上追加一个 exec，resume 用最新的会话引用
@@ -366,21 +394,9 @@ pub fn resume_terminal(
         role,
         &agent.harness,
     )?;
-    let session_ref = if agent.harness == "codex" {
-        if agent.last_exec_id.as_deref() != Some(exec_id)
-            || exec.mode != agents::ExecMode::Interactive
-        {
-            return Err("Codex 只能恢复当前交互主控 exec".into());
-        }
-        Some(crate::codex_session::reference(exec)?.to_string())
-    } else {
-        exec.harness_session_ref
-            .clone()
-            .or_else(|| agent.last_session_id.clone())
-    };
+    let session_ref = terminal_resume_reference(&agent, exec)?;
     let _reservation = if agent.harness == "codex" {
-        let reference = session_ref.as_deref().ok_or("Codex 当前会话引用缺失")?;
-        if let Err(error) = crate::codex_session::probe(runtime_dir, home_path, reference) {
+        if let Err(error) = crate::codex_session::probe(runtime_dir, home_path, session_ref) {
             // U18：不改变选择/版本，也不覆盖并发写入的新结果。
             agents::update_agent(runtime_dir, home_id, agent_id, |record| {
                 if record.last_exec_id.as_deref() != Some(exec_id) {
@@ -455,7 +471,7 @@ pub fn resume_terminal(
             // R26：恢复的交互会话同样不带无人值守参数
             unattended: false,
             model: None,
-            resume_session: session_ref.as_deref(),
+            resume_session: Some(session_ref),
             target_agent_id: Some(agent_id),
             parent: None,
             max_duration,
@@ -1117,7 +1133,52 @@ mod policy_gate_tests {
     }
 
     #[test]
-    fn u17_codex_resume_refusal_preserves_live_exec() {
+    fn terminal_resume_reference_prefers_current_and_rejects_invalid_targets() {
+        let mut agent = agents::AgentRecord {
+            harness: "pi".into(),
+            last_exec_id: Some("exec-current".into()),
+            last_session_id: Some("archived".into()),
+            ..Default::default()
+        };
+        let mut exec = agents::ExecRecord {
+            exec_id: "exec-current".into(),
+            mode: agents::ExecMode::Interactive,
+            role: agents::ExecRole::Master,
+            ..Default::default()
+        };
+        assert_eq!(
+            terminal_resume_reference(&agent, &exec).unwrap(),
+            "archived"
+        );
+        exec.harness_session_ref = Some("current".into());
+        assert_eq!(terminal_resume_reference(&agent, &exec).unwrap(), "current");
+        exec.harness_session_ref = Some("--invalid".into());
+        assert!(!terminal_resume_available(&agent, &exec));
+        exec.harness_session_ref = Some("  ".into());
+        agent.last_session_id = Some(String::new());
+        assert!(!terminal_resume_available(&agent, &exec));
+
+        // Codex may retry the exact startup target, never the archived ID.
+        agent.harness = "codex".into();
+        agent.last_session_id = Some("archived".into());
+        exec.harness_session_ref = None;
+        assert!(!terminal_resume_available(&agent, &exec));
+        exec.codex_session = Some(crate::codex_session::SessionState {
+            resume_target: Some("exact-target".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            terminal_resume_reference(&agent, &exec).unwrap(),
+            "exact-target"
+        );
+        agent.last_exec_id = Some("exec-newer".into());
+        assert!(!terminal_resume_available(&agent, &exec));
+    }
+
+    #[test]
+    fn terminal_resume_refusal_preserves_live_exec() {
+        use agents::ExecMode::{Headless, Interactive};
+        use agents::ExecRole::{Master, Takeover, Worker};
         // Only a disposable sleep process is used; no real harness is started.
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
@@ -1126,10 +1187,12 @@ mod policy_gate_tests {
                 let _ = self.0.wait();
             }
         }
-        for role in [
-            crate::agents::ExecRole::Worker,
-            crate::agents::ExecRole::Takeover,
-            crate::agents::ExecRole::Master,
+        // Capability errors must still precede any session lookup.
+        for (harness, mode, role, expected_reason) in [
+            ("codex", Headless, Worker, "Codex worker 后台派发尚未验收"),
+            ("codex", Headless, Takeover, "Codex 接管尚未验收"),
+            ("codex", Headless, Master, "Codex 只能恢复当前交互主控 exec"),
+            ("pi", Interactive, Master, "未记录有效会话引用"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let mut child = ChildGuard(
@@ -1141,7 +1204,7 @@ mod policy_gate_tests {
             let agent = agents::register_agent(
                 tmp.path(),
                 "h_test",
-                "codex",
+                harness,
                 agents::NewExec {
                     exec_id: "exec-u17".into(),
                     node_id: None,
@@ -1151,7 +1214,7 @@ mod policy_gate_tests {
                     model: None,
                     launched_by: None,
                     parent: None,
-                    mode: crate::agents::ExecMode::Headless,
+                    mode,
                     role,
                 },
             )
@@ -1190,16 +1253,7 @@ mod policy_gate_tests {
                 None,
             )
             .unwrap_err();
-            // C3：未验收角色必须先由能力闸门拒绝，不能被后续主控恢复校验掩盖。
-            let expected_reason = match role {
-                crate::agents::ExecRole::Worker => "worker 后台派发尚未验收",
-                crate::agents::ExecRole::Takeover => "接管尚未验收",
-                crate::agents::ExecRole::Master => "Codex 只能恢复当前交互主控 exec",
-            };
-            assert!(
-                err.contains("Codex") && err.contains(expected_reason),
-                "{err}"
-            );
+            assert!(err.contains(expected_reason), "{err}");
             assert!(
                 child.0.try_wait().unwrap().is_none(),
                 "refused resume must not stop the live exec"

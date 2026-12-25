@@ -234,3 +234,55 @@ fn report_without_lease_token_names_the_missing_parameter() {
 
     proc.kill();
 }
+
+#[test]
+fn rejection_can_retry_but_late_cancel_preserves_finished_runs() {
+    let (_ctx, mut proc, endpoint) = ready();
+    let (mut client, cred) = connected_client(&endpoint, "cli").expect("client");
+    let mut call = |method: &str, params| client.call(method, authed(params, &cred));
+    let mut parent = None;
+    for kind in ["epic", "story", "ticket"] {
+        let mut params = json!({ "type": kind, "title": kind });
+        if let Some(id) = parent {
+            params["parentId"] = id;
+        }
+        parent = Some(call("node/create", params).unwrap()["node"]["nodeId"].clone());
+    }
+    let node_id = parent.unwrap();
+    let created = call("run/create", json!({ "nodeIds": [node_id] })).unwrap();
+    let run_id = &created["run"]["runId"];
+    let get = json!({ "runId": run_id });
+    let cancel = json!({ "runId": run_id, "action": "cancel" });
+    call("run/control", json!({ "runId": run_id, "action": "start" })).unwrap();
+    call("run/claim", get.clone()).unwrap();
+    let status = |status: &str| json!({ "nodeId": node_id, "changes": { "status": status } });
+    call("node/update", status("done")).unwrap();
+    let waiting = call("run/get", get.clone()).unwrap();
+    assert_eq!(waiting["items"][0]["state"], "awaiting_confirmation");
+
+    // A cancel confirmation was opened while running. Rejecting the last
+    // item finishes the batch before that stale confirmation is submitted.
+    call("node/update", status("open")).unwrap();
+    let rejected = call("run/get", get.clone()).unwrap();
+    assert_eq!(rejected["items"][0]["state"], "interrupted");
+    assert_eq!(rejected["run"]["status"], "completed_with_failures");
+    let err = call("run/control", cancel.clone()).unwrap_err();
+    assert_eq!(problem_of(&err), "CONFLICT");
+    assert_eq!(call("run/get", get.clone()).unwrap(), rejected);
+
+    let retried = call(
+        "run/control",
+        json!({ "runId": run_id, "nodeId": node_id, "action": "retry" }),
+    )
+    .unwrap();
+    assert_eq!(retried["run"]["status"], "running");
+    assert_eq!(retried["items"][0]["state"], "pending");
+    call("node/update", status("done")).unwrap();
+    let completed = call("run/get", get.clone()).unwrap();
+    assert_eq!(completed["run"]["status"], "completed");
+    let err = call("run/control", cancel).unwrap_err();
+    assert!(matches!(err, RpcError::Problem { code, details }
+        if code == "CONFLICT" && details["rule"] == "run-transition"));
+    assert_eq!(call("run/get", get).unwrap(), completed);
+    proc.kill();
+}

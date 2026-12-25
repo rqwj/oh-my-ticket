@@ -563,6 +563,20 @@ pub fn upsert_config(
     .map(|_| ())
 }
 
+/// Change only the switch under the store lock. The UI need not read or
+/// round-trip credentials and arguments to enable an installed harness.
+pub fn set_enabled(runtime_dir: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    descriptor_of(id).ok_or("未知的执行工具")?;
+    crate::atomic_json::update_json(
+        &harness_config_path(runtime_dir),
+        |configs: &mut BTreeMap<String, HarnessUserConfig>| {
+            configs.entry(id.to_owned()).or_default().enabled = enabled;
+            true
+        },
+    )
+    .map(|_| ())
+}
+
 /// exec_start 时的 binary 解析：`Detected` 现场重探（不落死路径），
 /// `Manual` 校验文件存在且可执行；错误信息带解析后的完整路径（§3.1）。
 pub fn resolve_program(cfg: &HarnessUserConfig, binary_name: &str) -> Result<PathBuf, String> {
@@ -825,9 +839,10 @@ pub fn master_context_prompt(workspace_root: &Path, home_id: &str) -> String {
 Workspace root: {root}\n\
 homeId: \"{home_id}\" — pass it as the homeId argument to every omt tool call.\n\
 Tickets are referenced by ID (e.g. TICKET-0084). To dispatch a ticket to a sub-agent, \
-call the omt tool exec__start with homeId and the ticket's nodeId.\n\
-If exec__start is rejected with POLICY_DENIED, terminal master dispatch is disabled — \
-tell the user to enable it in the desktop app under Settings → 派发策略 (terminal master dispatch).\n",
+call the omt tool exec__start with homeId, the ticket's nodeId, and an allowed harness.\n\
+For POLICY_DENIED, relay the specific denial message to the user. \
+Suggest enabling terminal master dispatch in the desktop app under Settings → 派发策略 \
+only if the denial identifies terminalMasterDispatch as disabled.\n",
         root = workspace_root.display(),
     )
 }
@@ -1212,6 +1227,21 @@ pub fn models_value(runtime_dir: &Path, harness: &str) -> Result<serde_json::Val
 mod tests {
     use super::*;
 
+    #[test]
+    fn enable_switch_preserves_private_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = HarnessUserConfig {
+            env: BTreeMap::from([("LOCAL_KEY".into(), "fixture".into())]),
+            extra_args: vec!["--model".into(), "test".into()],
+            ..Default::default()
+        };
+        upsert_config(dir.path(), "pi", original.clone()).unwrap();
+        set_enabled(dir.path(), "pi", true).unwrap();
+        original.enabled = true;
+        assert_eq!(load_configs(dir.path())["pi"], original);
+        assert!(set_enabled(dir.path(), "unknown", true).is_err());
+    }
+
     /// Legacy master capability projection remains available to existing callers.
     #[test]
     fn master_unsupported_gates_interactive_mode() {
@@ -1511,8 +1541,12 @@ done
         let context = master_context_prompt(Path::new("/Users/x/work/ws"), "h_1a2b");
         assert!(context.contains("/Users/x/work/ws"));
         assert!(context.contains("h_1a2b"));
-        assert!(context.contains("exec__start"));
-        assert!(context.contains("POLICY_DENIED"));
+        assert!(context
+            .contains("exec__start with homeId, the ticket's nodeId, and an allowed harness"));
+        assert!(context.contains("POLICY_DENIED, relay the specific denial message"));
+        assert!(
+            context.contains("only if the denial identifies terminalMasterDispatch as disabled")
+        );
         assert!(context.contains("TICKET-"), "引用格式示例");
         assert!(!context.contains("agent-"), "不含 agentId：{context}");
     }

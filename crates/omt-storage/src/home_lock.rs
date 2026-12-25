@@ -167,7 +167,6 @@ pub fn acquire(
     config: &LockConfig,
     clock: Arc<dyn crate::clock::MillisClock>,
 ) -> Result<HomeLockHandle> {
-    let home_text = home.to_string_lossy().into_owned();
     std::fs::create_dir_all(home).map_err(|err| {
         Problem::with_details(
             error::IO,
@@ -177,6 +176,16 @@ pub fn acquire(
             },
         )
     })?;
+    acquire_existing(home, config, clock)
+}
+
+/// Used after storage preflight. A removed workspace must stay removed.
+pub(crate) fn acquire_existing(
+    home: &std::path::Path,
+    config: &LockConfig,
+    clock: Arc<dyn crate::clock::MillisClock>,
+) -> Result<HomeLockHandle> {
+    let home_text = home.to_string_lossy().into_owned();
     let files = DiskFiles::new(home);
 
     let mut steals = 0usize;

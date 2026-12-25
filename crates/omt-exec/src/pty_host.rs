@@ -18,10 +18,11 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
@@ -29,7 +30,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use crate::executor::KillReason;
 use crate::pty_proto::{
     self, decode_hello_client, decode_resize, encode_exit, encode_frame, encode_snapshot_end,
-    FrameType, HelloServer,
+    FrameType, HelloClient, HelloServer,
 };
 
 /// KTD3：原始字节环形缓冲容量。
@@ -162,15 +163,26 @@ impl RingBuf {
 
 #[derive(Default)]
 struct ClientQueue {
-    /// F-TERM-43：溢出只丢 Data 帧——Exit / CapWarning（一次性）/ Evicted /
-    /// SnapshotEnd 丢失会让客户端错过终态或停在半截快照里。
+    /// F-TERM-43：只计实时 Data。初始回放不超过一个 ring，完整快照至多
+    /// 一份在排队、一份正在写。Exit / CapWarning / Evicted 等控制帧不丢。
     frames: VecDeque<QueueItem>,
     bytes: usize,
 }
 
 enum QueueItem {
+    Hello(Vec<u8>),
     Control(Vec<u8>),
     Data(Vec<u8>),
+    /// SnapshotBegin、分块 Data、SnapshotEnd 一起出队，不能替换半截快照。
+    Snapshot(Vec<u8>),
+}
+
+impl ClientQueue {
+    fn drop_live_data(&mut self) {
+        self.frames
+            .retain(|item| !matches!(item, QueueItem::Data(_)));
+        self.bytes = 0;
+    }
 }
 
 struct Client {
@@ -202,28 +214,23 @@ impl Client {
         })
     }
 
-    /// 被踢下线：Evicted 插队入队并标记 dead。连接的关闭交给写线程——
-    /// 它排空队列（含 Evicted）后 shutdown；此刻立即 shutdown 会抢在
-    /// Evicted 写出之前把连接拆掉（客户端只看到 EOF）。
+    /// 写线程可能尚未启动。Hello 必须是首帧，Evicted 抢在积压之前；
+    /// 由写线程送达后关闭，不能让读线程提前 shutdown。
     fn evict(&self) {
-        self.push_control_front(encode_frame(FrameType::Evicted, b""));
+        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
+        let index = usize::from(matches!(queue.frames.front(), Some(QueueItem::Hello(_))));
+        queue.frames.insert(
+            index,
+            QueueItem::Control(encode_frame(FrameType::Evicted, b"")),
+        );
         self.dead.store(true, Ordering::SeqCst);
         self.notify.notify_all();
     }
 
-    /// 控制帧无条件入队（小；快照恢复路径不受积压上限约束——快照正是恢复
-    /// 手段，且单次内容按屏大小有界）。
+    /// 控制帧及一次性的初始增量回放不参与积压丢弃。
     fn push_control(&self, frame: Vec<u8>) {
         let mut queue = self.queue.lock().unwrap_or_else(poisoned);
         queue.frames.push_back(QueueItem::Control(frame));
-        self.notify.notify_all();
-    }
-
-    /// 控制帧插队到队首（Evicted 专用：排在可能存在的积压之前，被踢客户端
-    /// 无需读完整段积压就能得知下线）。
-    fn push_control_front(&self, frame: Vec<u8>) {
-        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
-        queue.frames.push_front(QueueItem::Control(frame));
         self.notify.notify_all();
     }
 
@@ -232,11 +239,7 @@ impl Client {
     fn push_data(&self, frame: Vec<u8>) -> PushResult {
         let mut queue = self.queue.lock().unwrap_or_else(poisoned);
         if queue.bytes + frame.len() > CLIENT_QUEUE_LIMIT {
-            queue.frames.retain(|item| match item {
-                QueueItem::Control(_) => true,
-                QueueItem::Data(_) => false,
-            });
-            queue.bytes = 0;
+            queue.drop_live_data();
             return PushResult::Overflow;
         }
         queue.bytes += frame.len();
@@ -254,15 +257,29 @@ impl Client {
             snapshot.push_str("\x1b[?1049h");
         }
         snapshot.push_str(&parser.screen().state_formatted());
-        let bytes = snapshot.as_bytes();
-        self.push_control(encode_frame(FrameType::SnapshotBegin, b""));
-        for chunk in bytes.chunks(READ_CHUNK) {
-            self.push_control(encode_frame(FrameType::Data, chunk));
+        let mut frames = encode_frame(FrameType::SnapshotBegin, b"");
+        for chunk in snapshot.as_bytes().chunks(READ_CHUNK) {
+            frames.extend(encode_frame(FrameType::Data, chunk));
         }
-        self.push_control(encode_frame(
+        frames.extend(encode_frame(
             FrameType::SnapshotEnd,
             &encode_snapshot_end(offset_after),
         ));
+
+        // 手动请求和溢出共用此路径。替换尚未出队的快照，并丢掉已包含在
+        // 新快照里的实时字节；原地替换保证快照仍排在其后的 Exit 之前。
+        let mut queue = self.queue.lock().unwrap_or_else(poisoned);
+        queue.drop_live_data();
+        if let Some(pending) = queue
+            .frames
+            .iter_mut()
+            .find(|item| matches!(item, QueueItem::Snapshot(_)))
+        {
+            *pending = QueueItem::Snapshot(frames);
+        } else {
+            queue.frames.push_back(QueueItem::Snapshot(frames));
+        }
+        self.notify.notify_all();
     }
 }
 
@@ -274,7 +291,7 @@ fn poisoned<T>(err: std::sync::PoisonError<T>) -> T {
 
 /// F-TERM-28/41：屏幕模型（vt100）与环形缓冲同锁同临界区——reader 的
 /// 「喂模型 / 入缓冲 / 推客户端」三步原子，attach 的「回放决策 / 安装」
-/// 原子；全局锁序恒为 master → screen → client_slot → queue，不存在
+/// 原子；全局锁序恒为 writer → master → screen → client_slot → queue，不存在
 /// ring↔parser 的嵌套（此前 attach 快照路径 ring→parser 与
 /// snapshot_to_current 的 parser→ring 互为反转，ABBA 死锁后 exec 永远
 /// Running）。
@@ -347,13 +364,98 @@ impl HostShared {
         }
     }
 
-    /// 给当前客户端补一份快照（客户端主动请求 / 积压溢出后调用）。锁序
-    /// screen → client_slot（与 reader / attach 一致）。
-    fn snapshot_to_current(&self) {
+    /// writer 串行化接管与输入。先排好回放再一次性替换 slot；即便两个
+    /// Hello 同时到达，后一个也一定会踢掉前一个。F-TERM-28/37/41：
+    /// screen 锁保证回放与实时流之间不重不漏，ReplayEnd 先于实时字节。
+    fn attach(&self, client: &Arc<Client>, hello: &HelloClient) -> bool {
+        let _input = self.writer.lock().unwrap_or_else(poisoned);
+        self.apply_resize(hello.cols, hello.rows);
         let screen = self.screen.lock().unwrap_or_else(poisoned);
-        if let Some(client) = self.client_slot.lock().unwrap_or_else(poisoned).clone() {
+        let delta = screen.ring.range(hello.last_offset);
+        let forced_redraw = delta.is_none();
+        let reply = HelloServer {
+            proto: pty_proto::PROTO_VERSION,
+            shim_version: env!("CARGO_PKG_VERSION").to_string(),
+            exec_id: self.exec_id.clone(),
+            offset: if forced_redraw {
+                screen.ring.end
+            } else {
+                hello.last_offset
+            },
+            generation: 0,
+        };
+        client
+            .queue
+            .lock()
+            .unwrap_or_else(poisoned)
+            .frames
+            .push_back(QueueItem::Hello(encode_frame(
+                FrameType::Hello,
+                &pty_proto::encode_hello_server(&reply),
+            )));
+        if let Some(delta) = delta {
+            for chunk in delta.chunks(READ_CHUNK) {
+                client.push_control(encode_frame(FrameType::Data, chunk));
+            }
+            client.push_control(encode_frame(FrameType::ReplayEnd, b""));
+        } else {
             client.send_snapshot_locked(&screen.parser, screen.ring.end);
         }
+        {
+            let mut slot = self.client_slot.lock().unwrap_or_else(poisoned);
+            if let Some(old) = slot.replace(client.clone()) {
+                old.evict();
+            }
+            // 与 wait 线程在同一 slot 锁下交接，宽限期重连只发一次 Exit。
+            if let Some(exit) = self.exit_info.lock().unwrap_or_else(poisoned).as_ref() {
+                client.push_control(encode_frame(FrameType::Exit, &encode_exit(exit)));
+            }
+        }
+        drop(screen);
+        if forced_redraw {
+            self.resize_pty_only(hello.cols.saturating_sub(1), hello.rows);
+        }
+        forced_redraw
+    }
+
+    /// 持有 writer 后才检查归属，操作结束前禁止接管。实际写入时不持有
+    /// screen、slot 或 queue 锁，PTY 满时释放 writer 并在重试前重新验证。
+    fn input_if_current(&self, client: &Client) -> Option<MutexGuard<'_, Box<dyn Write + Send>>> {
+        let writer = self.writer.lock().unwrap_or_else(poisoned);
+        let current = self
+            .client_slot
+            .lock()
+            .unwrap_or_else(poisoned)
+            .as_ref()
+            .is_some_and(|current| current.stream_id == client.stream_id);
+        (current && !client.dead.load(Ordering::SeqCst)).then_some(writer)
+    }
+
+    fn write_input(&self, client: &Client, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let Some(mut writer) = self.input_if_current(client) else {
+                return false;
+            };
+            match writer.write(bytes) {
+                Ok(0) => return false,
+                Ok(n) => bytes = &bytes[n..],
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    drop(writer);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn resize_if_current(&self, client: &Client, cols: u16, rows: u16) -> bool {
+        let Some(_input) = self.input_if_current(client) else {
+            return false;
+        };
+        self.apply_resize(cols, rows);
+        true
     }
 }
 
@@ -393,74 +495,12 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
         return;
     }
 
-    // 新客户端决定窗口大小（KTD2）：先按它的尺寸调 PTY 与屏幕模型
-    shared.apply_resize(hello.cols, hello.rows);
-
-    // 踢掉旧客户端：Evicted 帧 + 关闭（旧客户端不自动重连）
-    if let Some(old) = shared.client_slot.lock().unwrap_or_else(poisoned).take() {
-        old.evict();
-    }
-
-    // 回放决策（KTD3）：lastOffset 仍在环形缓冲内 → 原始字节增量；否则快照。
-    // 增量路径同时锁 ring 与 client_slot：安装完成前 reader 的新字节不会
-    // F-TERM-28/37/41：回放决策、帧入队与 slot 安装在**同一 screen 临界区**
-    // 内完成（锁序 screen → client_slot → queue 与 reader 一致）——安装前后
-    // reader 的新字节不可能插进回放与实时流之间（不重不漏），增量回放的
-    // ReplayEnd 恰好落在回放之后、任何实时字节之前（客户端据此恢复输入
-    // 转发，回放里的 DA/DSR 查询不被应答）。
-    let shim_version = env!("CARGO_PKG_VERSION").to_string();
-    let Ok(shutdown_handle) = stream.try_clone() else {
+    // 克隆任一 fd 失败时不能影响现有客户端。
+    let (Ok(shutdown_handle), Ok(writer_stream)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
     let client = Client::new(next_stream_id(), shared.closing.clone(), shutdown_handle);
-    let mut forced_redraw = false;
-    {
-        let screen = shared.screen.lock().unwrap_or_else(poisoned);
-        match screen.ring.range(hello.last_offset) {
-            Some(delta) => {
-                client.push_control(encode_frame(
-                    FrameType::Hello,
-                    &pty_proto::encode_hello_server(&HelloServer {
-                        proto: pty_proto::PROTO_VERSION,
-                        shim_version,
-                        exec_id: shared.exec_id.clone(),
-                        offset: hello.last_offset,
-                        generation: 0,
-                    }),
-                ));
-                for chunk in delta.chunks(READ_CHUNK) {
-                    client.push_control(encode_frame(FrameType::Data, chunk));
-                }
-                *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
-                client.push_control(encode_frame(FrameType::ReplayEnd, b""));
-            }
-            None => {
-                client.push_control(encode_frame(
-                    FrameType::Hello,
-                    &pty_proto::encode_hello_server(&HelloServer {
-                        proto: pty_proto::PROTO_VERSION,
-                        shim_version,
-                        exec_id: shared.exec_id.clone(),
-                        offset: screen.ring.end,
-                        generation: 0,
-                    }),
-                ));
-                client.send_snapshot_locked(&screen.parser, screen.ring.end);
-                *shared.client_slot.lock().unwrap_or_else(poisoned) = Some(client.clone());
-                forced_redraw = true;
-            }
-        }
-    }
-
-    // 已结束的 exec：补发 Exit（宽限期内的重连客户端据此收口）
-    if let Some(exit) = shared.exit_info.lock().unwrap_or_else(poisoned).clone() {
-        client.push_control(encode_frame(FrameType::Exit, &encode_exit(&exit)));
-    }
-
-    // 专职写线程：队列 → socket
-    let Ok(writer_stream) = stream.try_clone() else {
-        return;
-    };
+    let forced_redraw = shared.attach(&client, &hello);
     spawn_writer_thread(client.clone(), writer_stream);
 
     // KTD3：快照之后用 cols−1、cols 两次真实尺寸变化强制 TUI 重绘。
@@ -468,54 +508,58 @@ fn handle_client(shared: &'static HostShared, mut stream: UnixStream) {
     // 回），且两次 resize 间隔 60ms——背靠背时 Node/Ink 只见到一次相同尺寸
     // 的 SIGWINCH，不触发重绘。
     if forced_redraw {
-        shared.resize_pty_only(hello.cols.saturating_sub(1).max(1), hello.rows);
         std::thread::sleep(Duration::from_millis(60));
-        shared.apply_resize(hello.cols, hello.rows);
+        // 等待期间可能已被接管，不能用旧尺寸覆盖新客户端。
+        shared.resize_if_current(&client, hello.cols, hello.rows);
     }
 
-    // 读循环：输入 / resize / 快照请求
     stream
         .set_read_timeout(None)
         .map_err(|err| eprintln!("pty socket clear read timeout: {err}"))
         .ok();
-    loop {
-        match pty_proto::read_frame(&mut stream) {
-            Ok(Some((FrameType::Data, payload))) => {
-                let mut writer = shared.writer.lock().unwrap_or_else(poisoned);
-                if writer.write_all(&payload).is_err() {
+    while let Ok(Some((kind, payload))) = pty_proto::read_frame(&mut stream) {
+        match kind {
+            FrameType::Data if !shared.write_input(&client, &payload) => break,
+            FrameType::Resize
+                if decode_resize(&payload).is_some_and(|resize| {
+                    !shared.resize_if_current(&client, resize.cols, resize.rows)
+                }) =>
+            {
+                break
+            }
+            FrameType::SnapshotRequest => {
+                let Some(_input) = shared.input_if_current(&client) else {
                     break;
-                }
-                let _ = writer.flush();
+                };
+                let screen = shared.screen.lock().unwrap_or_else(poisoned);
+                client.send_snapshot_locked(&screen.parser, screen.ring.end);
             }
-            Ok(Some((FrameType::Resize, payload))) => {
-                if let Some(resize) = decode_resize(&payload) {
-                    shared.apply_resize(resize.cols, resize.rows);
-                }
-            }
-            Ok(Some((FrameType::SnapshotRequest, _))) => {
-                shared.snapshot_to_current();
-            }
-            Ok(Some(_)) => { /* 未知/不期望的帧：忽略 */ }
-            Ok(None) | Err(_) => break,
+            _ => {}
         }
     }
-    // 断开：只清自己那一条（新客户端可能已接管 slot）
-    client.dead.store(true, Ordering::SeqCst);
-    if let Some(stream) = client.shutdown.lock().unwrap_or_else(poisoned).take() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    }
+    // 被踢后即便读到了缓冲的输入，也必须由写线程先发 Evicted 再关闭。
     let mut slot = shared.client_slot.lock().unwrap_or_else(poisoned);
     if slot
         .as_ref()
-        .is_some_and(|current| current.stream_id == client.stream_id)
+        .is_none_or(|current| current.stream_id != client.stream_id)
     {
-        *slot = None;
+        return;
+    }
+    *slot = None;
+    drop(slot);
+    client.dead.store(true, Ordering::SeqCst);
+    let shutdown = client.shutdown.lock().unwrap_or_else(poisoned).take();
+    if let Some(stream) = shutdown {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
 fn spawn_writer_thread(client: Arc<Client>, mut stream: UnixStream) {
     std::thread::spawn(move || {
-        loop {
+        // 仍在使用的客户端可以暂停消费；被踢且永远不读的客户端不能
+        // 永远占着写线程、socket 和队列。
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        'writer: loop {
             // 下一帧（dead 置位时仍先排空队列——Evicted 必须送达）
             let frame = {
                 let mut queue = client.queue.lock().unwrap_or_else(poisoned);
@@ -525,7 +569,10 @@ fn spawn_writer_thread(client: Arc<Client>, mut stream: UnixStream) {
                             queue.bytes = queue.bytes.saturating_sub(bytes.len());
                         }
                         break Some(match item {
-                            QueueItem::Control(frame) | QueueItem::Data(frame) => frame,
+                            QueueItem::Hello(frame)
+                            | QueueItem::Control(frame)
+                            | QueueItem::Data(frame)
+                            | QueueItem::Snapshot(frame) => frame,
                         });
                     }
                     if client.dead.load(Ordering::SeqCst) || client.closing.load(Ordering::SeqCst) {
@@ -541,11 +588,26 @@ fn spawn_writer_thread(client: Arc<Client>, mut stream: UnixStream) {
             let Some(frame) = frame else {
                 break;
             };
-            if stream.write_all(&frame).is_err() {
-                client.dead.store(true, Ordering::SeqCst);
-                break;
+            let mut bytes = frame.as_slice();
+            while !bytes.is_empty() {
+                match stream.write(bytes) {
+                    Ok(n) if n > 0 => bytes = &bytes[n..],
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) && !client.dead.load(Ordering::SeqCst)
+                            && !client.closing.load(Ordering::SeqCst) =>
+                    {
+                        continue
+                    }
+                    _ => {
+                        client.dead.store(true, Ordering::SeqCst);
+                        break 'writer;
+                    }
+                }
             }
-            let _ = stream.flush();
         }
         // 写线程收尾即关闭连接：唤醒本连接阻塞在读循环里的线程（被踢 /
         // 客户端断开两条路径都经此收口）
@@ -585,6 +647,31 @@ struct LifecycleState {
     requested_at: Option<Instant>,
 }
 
+struct BoundSocket(PathBuf);
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// portable-pty 的 Unix 读写端都是 master 的 dup，文件状态标志共享。
+/// 子进程不读输入时，不能让一次阻塞写永远卡住后续接管。
+fn nonblocking_master(master: &dyn MasterPty) -> Result<RawFd, String> {
+    let fd = master.as_raw_fd().ok_or("pty master 无 fd")?;
+    // SAFETY: fd 由仍存活的 master 持有；保留既有文件状态标志。
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(format!(
+                "pty nonblocking: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(fd)
+}
+
 /// 运行 PTY 宿主直到 harness 终态 + socket 宽限结束。**阻塞**（shim 主体
 /// 线程调用；停止标志与时长上限在本循环里轮询）。
 ///
@@ -620,6 +707,8 @@ pub fn run_host(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
     }
+    // 启动失败也必须移除已经 bind 的 socket；成功时移交 wait 线程。
+    let socket = BoundSocket(socket);
 
     // KTD10：登录 shell 承载，参数按位置传递。Pi 的 Node 路径在 shell
     // 初始化后加入 PATH，避免被 shell 配置覆盖。
@@ -650,15 +739,8 @@ pub fn run_host(
             pixel_height: 0,
         })
         .map_err(|e| format!("openpty: {e}"))?;
-    let mut child: Box<dyn Child + Send + Sync> = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|e| format!("pty spawn {}: {e}", spec.program.display()))?;
-    // slave 立即 drop：master 是唯一持有者（子进程经 TIOCSCTTY 拿到控制终端）
-    drop(pair.slave);
-    let pid = child.process_id().ok_or("pty child 无 pid")?;
-    on_spawned(pid);
-
+    // spawn 前准备好所有可能失败的 fd，避免中途返回后子进程无人收割。
+    let master_fd = nonblocking_master(pair.master.as_ref())?;
     let reader = pair
         .master
         .try_clone_reader()
@@ -667,6 +749,19 @@ pub fn run_host(
         .master
         .take_writer()
         .map_err(|e| format!("take pty writer: {e}"))?;
+
+    let mut child: Box<dyn Child + Send + Sync> = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|e| format!("pty spawn {}: {e}", spec.program.display()))?;
+    // slave 立即 drop：master 是唯一持有者（子进程经 TIOCSCTTY 拿到控制终端）
+    drop(pair.slave);
+    let Some(pid) = child.process_id() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("pty child 无 pid".into());
+    };
+    on_spawned(pid);
 
     let parser = vt100::Parser::new(
         std::num::NonZeroU16::new(spec.rows.max(1)).expect("rows >= 1"),
@@ -721,6 +816,20 @@ pub fn run_host(
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        let mut fd = libc::pollfd {
+                            fd: master_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: master 与宿主同寿，fd 指向单个有效 pollfd。
+                        if unsafe { libc::poll(&mut fd, 1, -1) } < 0
+                            && std::io::Error::last_os_error().kind()
+                                != std::io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -732,7 +841,6 @@ pub fn run_host(
     {
         let cleanup_process_group = spec.cleanup_process_group;
         let screen_path = screen_path.to_path_buf();
-        let socket = socket.clone();
         std::thread::spawn(move || {
             let (status, requested) = loop {
                 let mut lifecycle = shared.lifecycle.lock().unwrap_or_else(poisoned);
@@ -813,16 +921,19 @@ pub fn run_host(
                     .as_ref()
                     .map(crate::executor::KillReason::key),
             };
-            *shared.exit_info.lock().unwrap_or_else(poisoned) = Some(exit_frame.clone());
-            if let Some(client) = shared.client_slot.lock().unwrap_or_else(poisoned).clone() {
-                client.push_control(encode_frame(FrameType::Exit, &encode_exit(&exit_frame)));
+            {
+                let slot = shared.client_slot.lock().unwrap_or_else(poisoned);
+                if let Some(client) = slot.as_ref() {
+                    client.push_control(encode_frame(FrameType::Exit, &encode_exit(&exit_frame)));
+                }
+                *shared.exit_info.lock().unwrap_or_else(poisoned) = Some(exit_frame);
             }
 
             // KTD2：保留 socket EXIT_SOCKET_GRACE，让重连客户端拿到终态
             std::thread::sleep(EXIT_SOCKET_GRACE);
             shared.closing.store(true, Ordering::SeqCst);
             shared.done.store(true, Ordering::SeqCst);
-            let _ = std::fs::remove_file(&socket);
+            drop(socket);
             *shared.outcome.lock().unwrap_or_else(poisoned) = Some(outcome);
             // closing 置位后写线程自行退出；reader 可能仍阻塞在读（孙进程
             // 持有 slave）——进程退出时随之结束
@@ -945,6 +1056,211 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_failure_removes_bound_socket() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let spec = PtySpawnSpec {
+            shell: tmp.path().join("missing-shell"),
+            program: "/bin/sh".into(),
+            args: vec![],
+            env: Default::default(),
+            cwd: tmp.path().into(),
+            cols: 80,
+            rows: 24,
+            cleanup_process_group: false,
+        };
+        let err = run_host(
+            &spec,
+            tmp.path(),
+            "spawn-failure",
+            &tmp.path().join("screen"),
+            &AtomicBool::new(false),
+            None,
+            None,
+            &|_| panic!("unexpected spawn"),
+        )
+        .unwrap_err();
+        assert!(err.contains("pty spawn"), "{err}");
+        assert!(!socket_path(tmp.path(), "spawn-failure").exists());
+    }
+
+    #[test]
+    fn concurrent_attachments_evict_every_loser_and_reject_stale_input() {
+        use std::sync::{mpsc, Barrier};
+
+        // 模拟 PTY 已满，客户端在写入一帧的中途被接管。
+        struct Input {
+            stalled: mpsc::SyncSender<()>,
+            blocked: Arc<AtomicBool>,
+            accepted: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for Input {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.blocked.load(Ordering::SeqCst) {
+                    let _ = self.stalled.try_send(());
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.accepted.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (stalled, wait_stalled) = mpsc::sync_channel(1);
+        let blocked = Arc::new(AtomicBool::new(true));
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize::default())
+            .unwrap();
+        let shared = HostShared {
+            screen: Mutex::new(ScreenState {
+                parser: vt100::Parser::default(),
+                ring: RingBuf::new(32),
+            }),
+            client_slot: Mutex::new(None),
+            exit_info: Mutex::new(None),
+            outcome: Mutex::new(None),
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(Box::new(Input {
+                stalled,
+                blocked: blocked.clone(),
+                accepted: accepted.clone(),
+            })),
+            lifecycle: Mutex::new(LifecycleState::default()),
+            closing: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+            uid_check: Box::new(getpeereid_of),
+            exec_id: "takeover".into(),
+        };
+        let make_client = || {
+            Client::new(
+                next_stream_id(),
+                shared.closing.clone(),
+                UnixStream::pair().unwrap().0,
+            )
+        };
+        let hello = |cols, last_offset| HelloClient {
+            proto: pty_proto::PROTO_VERSION,
+            cols,
+            rows: 24,
+            last_offset,
+        };
+        let old = make_client();
+        assert!(shared.attach(&old, &hello(80, u64::MAX)));
+        let first = make_client();
+        let second = make_client();
+        let start = Barrier::new(2);
+        let attach = |client: &Arc<Client>, cols| {
+            start.wait();
+            assert!(!shared.attach(client, &hello(cols, 0)));
+        };
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| shared.write_input(&old, b"pending"));
+            wait_stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+            let other = scope.spawn(|| attach(&first, 100));
+            attach(&second, 120);
+            other.join().unwrap();
+            blocked.store(false, Ordering::SeqCst);
+            assert!(!pending.join().unwrap());
+        });
+        let current = shared.client_slot.lock().unwrap().clone().unwrap();
+        let (loser, cols) = if Arc::ptr_eq(&current, &first) {
+            (&second, 100)
+        } else {
+            (&first, 120)
+        };
+        for stale in [&old, loser] {
+            assert!(stale.dead.load(Ordering::SeqCst));
+            // 两次接管都发生在写线程启动前，Evicted 也不能越过 Hello。
+            let queue = stale.queue.lock().unwrap();
+            assert!(matches!(queue.frames.front(), Some(QueueItem::Hello(_))));
+            assert!(
+                matches!(queue.frames.get(1), Some(QueueItem::Control(frame)) if *frame == encode_frame(FrameType::Evicted, b""))
+            );
+            drop(queue);
+            assert!(!shared.write_input(stale, b"stale"));
+            // 也包括旧快照延迟 60ms 后的恢复尺寸。
+            assert!(!shared.resize_if_current(stale, 80, 24));
+        }
+        assert_eq!(shared.master.lock().unwrap().get_size().unwrap().cols, cols);
+        assert!(shared.resize_if_current(&current, 110, 30));
+        assert_eq!(shared.master.lock().unwrap().get_size().unwrap().cols, 110);
+        assert!(shared.write_input(&current, b"current"));
+        assert_eq!(&*accepted.lock().unwrap(), b"current");
+    }
+
+    #[test]
+    fn stalled_socket_keeps_one_pending_snapshot_and_preserves_controls() {
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // 填满真实 socket，确保第一份快照在写线程手中，不靠 sleep 猜调度。
+        stream.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match stream.write(&[0; 8192]) {
+                Ok(0) => panic!("socket closed"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        stream.set_nonblocking(false).unwrap();
+        let client = Client::new(
+            next_stream_id(),
+            Arc::new(AtomicBool::new(false)),
+            stream.try_clone().unwrap(),
+        );
+        let mut parser = vt100::Parser::default();
+        parser.process(b"first");
+        client.send_snapshot_locked(&parser, 1);
+        spawn_writer_thread(client.clone(), stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.queue.lock().unwrap().frames.is_empty() {
+            assert!(Instant::now() < deadline, "writer did not dequeue snapshot");
+            std::thread::yield_now();
+        }
+        client.push_control(encode_frame(FrameType::CapWarning, b"warning"));
+        let big = encode_frame(FrameType::Data, &vec![b'x'; CLIENT_QUEUE_LIMIT / 2]);
+        for offset in 2..=10 {
+            assert!(matches!(client.push_data(big.clone()), PushResult::Queued));
+            assert!(matches!(
+                client.push_data(big.clone()),
+                PushResult::Overflow
+            ));
+            parser.process(b"x");
+            client.send_snapshot_locked(&parser, offset);
+        }
+        client.push_control(encode_frame(FrameType::Exit, b"exit"));
+        // 手动快照同样必须替换旧快照，且不能越过之前已经排在其后的 Exit。
+        parser.process(b"last");
+        client.send_snapshot_locked(&parser, 11);
+        {
+            let queue = client.queue.lock().unwrap();
+            assert_eq!(queue.bytes, 0);
+            assert_eq!(queue.frames.len(), 3);
+            assert!(matches!(queue.frames.get(1), Some(QueueItem::Snapshot(_))));
+        }
+        peer.read_exact(&mut vec![0; filled]).unwrap();
+        let mut read = || pty_proto::read_frame(&mut peer).unwrap().unwrap();
+        for (offset, marker) in [(1, "first"), (11, "last")] {
+            assert_eq!(read().0, FrameType::SnapshotBegin);
+            let (kind, data) = read();
+            assert_eq!(kind, FrameType::Data);
+            assert!(String::from_utf8_lossy(&data).contains(marker));
+            let (kind, payload) = read();
+            assert_eq!(kind, FrameType::SnapshotEnd);
+            assert_eq!(pty_proto::decode_snapshot_end(&payload), Some(offset));
+            if offset == 1 {
+                assert_eq!(read().0, FrameType::CapWarning);
+            }
+        }
+        assert_eq!(read().0, FrameType::Exit);
+        client.closing.store(true, Ordering::SeqCst);
+        client.notify.notify_all();
+        assert_eq!(pty_proto::read_frame(&mut peer).unwrap(), None);
+    }
 
     #[test]
     fn pty_runs_pi_with_sibling_node() {

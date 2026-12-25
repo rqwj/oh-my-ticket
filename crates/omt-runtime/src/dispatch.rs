@@ -1697,6 +1697,21 @@ fn run_list(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     Ok(json!({ "runs": views }))
 }
 
+fn check_run_transition(run_id: &str, from: RunStatus, to: RunStatus) -> Result<()> {
+    if !omt_domain::types::run_transition_allowed(from, to) {
+        return Err(conflict_rule(
+            "run-transition",
+            format!("illegal run transition for {run_id}: {from} → {to}"),
+            json!({
+                "runId": run_id,
+                "from": from.to_string(),
+                "to": to.to_string(),
+            }),
+        ));
+    }
+    Ok(())
+}
+
 /// Validated run status change (finished_at semantics mirror
 /// core.set_run_status); emits the run.changed event inside the tx.
 fn set_run_status_tx(
@@ -1707,20 +1722,7 @@ fn set_run_status_tx(
     clock: &dyn MillisClock,
     before: &omt_domain::types::RunRow,
 ) -> Result<()> {
-    if !omt_domain::types::run_transition_allowed(before.status, to) {
-        return Err(conflict_rule(
-            "run-transition",
-            format!(
-                "illegal run transition for {run_id}: {} → {}",
-                before.status, to
-            ),
-            json!({
-                "runId": run_id,
-                "from": before.status.to_string(),
-                "to": to.to_string(),
-            }),
-        ));
-    }
+    check_run_transition(run_id, before.status, to)?;
     let now = iso_from_ms(clock.now_ms());
     let finished_at: Option<Option<String>> = match to {
         RunStatus::Running => None,
@@ -1848,6 +1850,7 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             execute_journaled(ctx, &mutation)?;
         }
         omt_contracts::RunControlAction::Cancel => {
+            check_run_transition(&run_id, run.status, RunStatus::Canceled)?;
             let mutation = ctx.storage.plan_run_mutation(
                 &command,
                 "run_control",

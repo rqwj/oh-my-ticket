@@ -310,7 +310,7 @@ fn mcp_tools_list_matches_parity_matrix_minus_home_family() {
     assert!(!stderr.contains("token"), "stderr token-free: {stderr}");
 }
 
-/// Full CRUD + run claim/report through MCP tools, then clean cancel.
+/// Full CRUD and claim/report, late cancel rejection and a valid pending cancel.
 #[test]
 fn mcp_crud_and_run_flows_work_end_to_end() {
     let ctx = TestCtx::spawn();
@@ -494,6 +494,36 @@ fn mcp_crud_and_run_flows_work_end_to_end() {
         "run__control",
         json!({ "homeId": home_id, "runId": run_id, "action": "cancel" }),
     );
+    // The only item was reported done. A delayed cancel must leave that
+    // terminal result intact, including when it comes through MCP.
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("CONFLICT"));
+    let completed = call_tool(
+        &mut mcp,
+        "run__get",
+        json!({ "homeId": home_id, "runId": run_id }),
+    );
+    assert_eq!(tool_payload(&completed)["run"]["status"], "completed");
+
+    let other = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({ "homeId": home_id, "type": "ticket", "title": "待取消项", "parentId": story_id }),
+    );
+    let pending = call_tool(
+        &mut mcp,
+        "run__create",
+        json!({ "homeId": home_id, "title": "cancel me", "nodeIds": [tool_payload(&other)["node"]["nodeId"]] }),
+    );
+    let pending_id = tool_payload(&pending)["run"]["runId"].clone();
+    let response = call_tool(
+        &mut mcp,
+        "run__control",
+        json!({ "homeId": home_id, "runId": pending_id, "action": "cancel" }),
+    );
     assert_eq!(
         response
             .pointer("/result/isError")
@@ -501,6 +531,12 @@ fn mcp_crud_and_run_flows_work_end_to_end() {
         Some(false),
         "cancel: {response}"
     );
+    let canceled = call_tool(
+        &mut mcp,
+        "run__get",
+        json!({ "homeId": home_id, "runId": pending_id }),
+    );
+    assert_eq!(tool_payload(&canceled)["run"]["status"], "canceled");
 
     let stderr = mcp.shutdown();
     daemon.kill();

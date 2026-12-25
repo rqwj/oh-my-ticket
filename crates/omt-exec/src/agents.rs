@@ -980,7 +980,7 @@ pub(crate) fn finalize_agent_exec(
 /// 如实呈现、说明解冻办法，并提供「确认并归档」。
 pub fn agents_list_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json::Value, String> {
     let (agents, parse_failed) = list_agents(runtime_dir, home_id)?;
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "agents": agents,
         "agentSeq": agent_seq(runtime_dir, home_id)?,
         "parseFailed": parse_failed,
@@ -990,7 +990,17 @@ pub fn agents_list_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json
         // 的 agent（R29 跨工作区派发的展示面）。数据全部来自运行时文件，
         // 不需要 daemon 声明这些 home。
         "crossHomeChildren": cross_home_children(runtime_dir, home_id)?,
-    }))
+    });
+    // Desktop-only hint. Keep it out of the persisted ExecRecord.
+    for (i, agent) in agents.iter().enumerate() {
+        for (j, exec) in agent.execs.iter().enumerate() {
+            if exec.mode == ExecMode::Interactive {
+                result["agents"][i]["execs"][j]["canResume"] =
+                    serde_json::json!(crate::launch::terminal_resume_available(agent, exec));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// 扫描其他 home 中 `parent.home_id == home_id` 的 agent，返回
@@ -1364,6 +1374,21 @@ mod tests {
             mode: crate::agents::ExecMode::Headless,
             role: crate::agents::ExecRole::Worker,
         }
+    }
+
+    #[test]
+    fn agents_list_projects_terminal_resume_without_persisting_it() {
+        let (_dir, runtime, home) = temp_runtime();
+        let mut exec = new_exec("exec-terminal");
+        exec.mode = ExecMode::Interactive;
+        exec.role = ExecRole::Master;
+        let agent = register_agent(&runtime, &home, "pi", exec).unwrap();
+        let list = || agents_list_value(&runtime, &home).unwrap();
+        assert_eq!(list()["agents"][0]["execs"][0]["canResume"], false);
+        set_harness_session_ref(&runtime, &home, &agent.id, "exec-terminal", "session").unwrap();
+        assert_eq!(list()["agents"][0]["execs"][0]["canResume"], true);
+        let file = layout::agent_file(&runtime, &home, &agent.id).unwrap();
+        assert!(!std::fs::read_to_string(file).unwrap().contains("canResume"));
     }
 
     fn exited_agent(runtime: &Path, exec_id: &str) -> AgentRecord {

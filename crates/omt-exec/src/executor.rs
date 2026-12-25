@@ -2068,6 +2068,60 @@ fn dir_has_exec_log(dir: &Path, exec_id: &str) -> bool {
         || dir.join(format!("{exec_id}.raw.log")).is_file()
 }
 
+const TAIL_BLOCK_SIZE: usize = 16 * 1024;
+
+/// 从打开时的文件末尾往前读，凑满可回放的记录就停。仅跨块的一行需要
+/// 拼接，按字节倒序积累，避免长行反复前插；拼齐后才解码 UTF-8 / JSON。
+fn read_tail<T>(
+    mut file: impl std::io::Read + std::io::Seek,
+    limit: usize,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> std::io::Result<Vec<T>> {
+    use std::io::SeekFrom;
+
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut offset = end;
+    let mut block = [0u8; TAIL_BLOCK_SIZE];
+    let mut partial = Vec::new();
+    let mut entries = Vec::new();
+    'blocks: while offset > 0 {
+        let last = offset == end;
+        let count = offset.min(block.len() as u64) as usize;
+        offset -= count as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut block[..count])?;
+        let mut bytes = &block[..count];
+        if last {
+            // 与 str::lines 一致：末尾换行不多算一行。旧 jsonl 最后一条
+            // 可能无换行，仍尝试完整解析；写到一半的 JSON 不计入窗口。
+            bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        }
+        let mut lines = bytes.rsplit(|&b| b == b'\n').peekable();
+        while let Some(fragment) = lines.next() {
+            let spans_block = offset > 0 && lines.peek().is_none();
+            let line = if spans_block || !partial.is_empty() {
+                partial.extend(fragment.iter().rev().copied());
+                if spans_block {
+                    break;
+                }
+                partial.reverse();
+                partial.as_slice()
+            } else {
+                fragment
+            };
+            if let Some(entry) = decode(line.strip_suffix(b"\r").unwrap_or(line)) {
+                entries.push(entry);
+                if entries.len() == limit {
+                    break 'blocks;
+                }
+            }
+            partial.clear();
+        }
+    }
+    entries.reverse();
+    Ok(entries)
+}
+
 pub fn transcript_tail_from(
     runtime_dir: &Path,
     home_id: &str,
@@ -2099,42 +2153,34 @@ pub fn transcript_tail_from(
     else {
         return Vec::new(); // 无日志（未产出/已清理）→ 空
     };
+    let max = max_lines.unwrap_or(500).clamp(1, 5000);
     let jsonl = dir.join(format!("{exec_id}.jsonl"));
-    if let Ok(text) = std::fs::read_to_string(&jsonl) {
-        let max = max_lines.unwrap_or(500).clamp(1, 5000);
-        let events: Vec<serde_json::Value> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            // header 行（kind=session_header）与畸形行不进回放窗
-            .filter(|ev| {
-                ev.get("kind")
-                    .and_then(|k| k.as_str())
-                    .is_some_and(|k| k != "session_header")
-            })
-            .collect();
-        let start = events.len().saturating_sub(max);
-        return events[start..].to_vec();
+    if let Ok(events) = std::fs::File::open(jsonl).and_then(|file| {
+        read_tail(file, max, |line| {
+            let event = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+            (event.get("kind")?.as_str()? != "session_header").then_some(event)
+        })
+    }) {
+        return events;
     }
     let path = dir.join(format!("{exec_id}.raw.log"));
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return Vec::new(); // 无日志（未产出/已清理）→ 空
     };
-    let max = max_lines.unwrap_or(500).clamp(1, 5000);
-    let lines: Vec<&str> = {
-        let all: Vec<&str> = text.lines().collect();
-        let start = all.len().saturating_sub(max);
-        all[start..].to_vec()
-    };
+    let lines = read_tail(file, max, |line| {
+        std::str::from_utf8(line).ok().map(str::to_owned)
+    })
+    .unwrap_or_default();
     let mut seq = 0u64;
     let events = lines
-        .iter()
+        .into_iter()
         .flat_map(|line| {
             let (stream, body) = if let Some(rest) = line.strip_prefix("[stderr] ") {
                 ("stderr", rest)
             } else if let Some(rest) = line.strip_prefix("[stdout] ") {
                 ("stdout", rest)
             } else {
-                ("stdout", *line)
+                ("stdout", line.as_str())
             };
             // U12：结构化模式下 raw.log 里是 JSON 行——嗅探解析回结构化
             // 事件（与实时流一致的历史回放）；非 JSON/嗅探不认识 → raw
@@ -6093,6 +6139,79 @@ mod tests {
         assert_eq!(err, "无未完成可执行成员");
     }
 
+    #[test]
+    fn transcript_tail_stops_reading_after_the_last_block_when_it_has_enough_lines() {
+        let mut data = b"old\n".repeat(TAIL_BLOCK_SIZE);
+        data.extend_from_slice(b"one\ntwo\n");
+        let mut cursor = std::io::Cursor::new(data);
+        let lines = read_tail(&mut cursor, 2, |line| {
+            assert_ne!(line, b"old");
+            Some(line.to_vec())
+        })
+        .unwrap();
+        assert_eq!(lines, [b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
+    }
+
+    #[test]
+    fn transcript_tail_counts_valid_events_across_blocks_and_retries_partial_json() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = legacy_transcripts_dir(tmp.path(), "h_t");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("exec-tail.jsonl");
+        let text = "跨块".repeat(TAIL_BLOCK_SIZE);
+        let long_event = serde_json::json!({"kind": "raw", "seq": 2, "text": text});
+        let log = [
+            r#"{"kind":"raw","seq":1}"#,
+            &long_event.to_string(),
+            "invalid",
+            r#"{"kind":"session_header"}"#,
+            r#"{"kind":"raw","seq":3}"#,
+            r#"{"kind":"raw","seq":"#,
+        ]
+        .join("\r\n");
+        std::fs::write(&path, log).unwrap();
+        let tail = || transcript_tail_from(tmp.path(), "h_t", "exec-tail", Some(2));
+        let events = tail();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], long_event);
+        assert_eq!(events[1]["seq"], 3);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"4}\n")
+            .unwrap();
+        let events = tail();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 3);
+        assert_eq!(events[1]["seq"], 4);
+
+        // 同一路径截断后从新文件末尾取数。无换行的旧格式仍可读。
+        std::fs::write(&path, r#"{"kind":"raw","seq":1}"#).unwrap();
+        assert_eq!(tail(), [serde_json::json!({"kind":"raw", "seq":1})]);
+    }
+
+    #[test]
+    fn transcript_tail_limits_legacy_raw_lines_with_split_utf8_and_crlf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = legacy_transcripts_dir(tmp.path(), "h_t");
+        std::fs::create_dir_all(&home).unwrap();
+        let text = "长".repeat(TAIL_BLOCK_SIZE);
+        std::fs::write(
+            home.join("exec-tail.raw.log"),
+            format!("old\r\n[stderr] {text}\r\n[stdout] last"),
+        )
+        .unwrap();
+        let events = transcript_tail_from(tmp.path(), "h_t", "exec-tail", Some(2));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["text"], text);
+        assert_eq!(events[0]["stream"], "stderr");
+        assert_eq!(events[1]["text"], "last");
+        assert_eq!(events[1]["seq"], 2);
+    }
+
     /// F-PI-3：raw.log 尾部回载——前缀解析、截尾上限、无文件空返回。
     ///（command 是薄封装，这里直接构造等价输入驱动纯逻辑面的最小验证：
     /// 读文件 + 解析已由格式契约钉住。）
@@ -7294,9 +7413,30 @@ mod tests {
             .is_empty());
     }
 
+    // F-TERM-33: exercise both lease-release callers with an actual v1 shape.
+    // Only recovery may read this spec. A new shim must still reject it.
+    fn write_recovery_spec(spec: &crate::spec::LaunchSpec, path: &Path, legacy: bool) {
+        if !legacy {
+            spec.write(path).unwrap();
+            return;
+        }
+        let mut value = serde_json::to_value(spec).unwrap();
+        value["schemaVersion"] = serde_json::json!(1);
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("mode");
+        obj.remove("role");
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(crate::spec::LaunchSpec::read(path).is_err());
+    }
+
     /// review R2-4：有 spec 的目标经 connector（shim 路径）释放；connector 失败则保留。
     #[test]
     fn reconcile_with_connector_uses_spec_home_and_keeps_failures() {
+        check_reconcile_spec(false);
+        check_reconcile_spec(true);
+    }
+
+    fn check_reconcile_spec(legacy: bool) {
         let dir = tempfile::tempdir().unwrap();
         let rt = dir.path();
         let agent = crate::agents::register_agent(
@@ -7326,12 +7466,11 @@ mod tests {
         spec.agent_id = agent.id.clone();
         spec.exec_id = "exec-c".into();
         let adir = crate::layout::agent_dir(rt, "h_t", &agent.id).unwrap();
-        spec.write(&crate::layout::exec_file(
-            &adir,
-            "exec-c",
-            crate::layout::ExecFile::Spec,
-        ))
-        .unwrap();
+        write_recovery_spec(
+            &spec,
+            &crate::layout::exec_file(&adir, "exec-c", crate::layout::ExecFile::Spec),
+            legacy,
+        );
 
         let failing: crate::daemon_link::Connector =
             Arc::new(|_: &Path, _: &str| Err("down".to_string()));
@@ -7516,6 +7655,11 @@ mod tests {
     /// force，与对账路径的 F-EXEC-14(3) 跳过语义相反——见 helper 文档）。
     #[test]
     fn force_release_agent_leases_releases_pending_target_and_marks_reconciled() {
+        check_force_release_spec(false);
+        check_force_release_spec(true);
+    }
+
+    fn check_force_release_spec(legacy: bool) {
         let dir = tempfile::tempdir().unwrap();
         let rt = dir.path();
         let target = crate::agents::register_agent(
@@ -7549,12 +7693,11 @@ mod tests {
         spec.agent_id = target.id.clone();
         spec.exec_id = "exec-force".into();
         let adir = crate::layout::agent_dir(rt, "h_t", &target.id).unwrap();
-        spec.write(&crate::layout::exec_file(
-            &adir,
-            "exec-force",
-            crate::layout::ExecFile::Spec,
-        ))
-        .unwrap();
+        write_recovery_spec(
+            &spec,
+            &crate::layout::exec_file(&adir, "exec-force", crate::layout::ExecFile::Spec),
+            legacy,
+        );
         // 另一个 agent 的待对账 exec：不在作用域内，必须原样保留
         let other = crate::agents::register_agent(
             rt,

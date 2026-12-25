@@ -651,6 +651,9 @@ fn handle_handshake(
             // U5/R6: home/declare is served (additive capability bit —
             // clients gate the command on its presence, F4 version drift).
             "homeDeclare": true,
+            // Older daemons ignore unknown declaration parameters. Clients
+            // must see this flag before attempting an automatic restore.
+            "homeDeclareExpectedId": true,
         },
         "credential": {
             "token": token,
@@ -903,9 +906,26 @@ fn handle_declare(
         return;
     };
     let path = PathBuf::from(raw_path);
+    let expected = match request.params.get("expectedHomeId") {
+        None => None,
+        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
+        Some(_) => {
+            let problem = omt_storage::Problem::with_details(
+                omt_domain::error::INVALID_INPUT,
+                "expectedHomeId: must be a nonempty string",
+                |d| {
+                    d.insert("field".into(), serde_json::json!("expectedHomeId"));
+                },
+            );
+            log_declare_failure(problem.code, &request.params);
+            respond(line_tx, error_response_for_problem(&request.id, problem));
+            return;
+        }
+    };
 
     match state.homes.declare(
         path,
+        expected,
         HomeKind::Workspace,
         Some(state.global_home.as_path()),
         Arc::clone(&state.clock),
