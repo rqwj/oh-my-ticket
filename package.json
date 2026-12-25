@@ -1,8 +1,12 @@
 {
   "name": "dsh-oh-my-ticket",
-  "version": "0.6.6",
+  "version": "0.7.0",
   "description": "DSH ticket management plugin: Epic/Story/Ticket hierarchy backed by SQLite + Markdown",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rqwj/oh-my-ticket.git"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -34,10 +38,16 @@
     "test": "vitest run",
     "gen": "node scripts/gen-bindings.mjs",
     "build:daemon": "node scripts/build-daemon.mjs",
+    "nsh:dev": "node apps/desktop-nsh/desktop.mjs dev",
+    "nsh:demo": "node apps/desktop-nsh/desktop.mjs demo",
+    "nsh:qa": "node apps/desktop-nsh/qa.mjs",
+    "nsh:build": "node apps/desktop-nsh/desktop.mjs build",
+    "nsh:package": "node apps/desktop-nsh/desktop.mjs package",
+    "nsh:test": "node apps/desktop-nsh/desktop.mjs test",
     "sync-version": "node scripts/sync-version.mjs"
   },
   "optionalDependencies": {
-    "@oh-my-ticket/darwin-arm64": "^0.6.0"
+    "@oh-my-ticket/darwin-arm64": "^0.7.0"
   },
   "devDependencies": {
     "@omt/client-ts": "link:./packages/client-ts",

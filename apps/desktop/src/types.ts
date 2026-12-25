@@ -154,6 +154,8 @@ export interface ExecRecord {
   /** KTD4/R13：harness 当前的会话引用（恢复句柄；`/clear`、`/resume` 切换时
    *  由可信 hook 或专属协议更新）。与终态归档的 harnessSessionId 分开。 */
   harnessSessionRef?: string | null
+  /** agents_list 根据当前记录判断有无可恢复的终端会话引用。 */
+  canResume?: boolean
   /** U18：Codex 协议选择与独立存储校验分别记录。 */
   codexSession?: {
     selection: 'unknown' | 'pending' | 'selected' | 'ambiguous'

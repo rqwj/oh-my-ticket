@@ -462,6 +462,46 @@ describe('TerminalPane', () => {
     )
   })
 
+  it('快照结束帧写回前的实时字节计入重连偏移，输入仍暂停到写回', async () => {
+    const first = renderPane()
+    await screen.findByText('已连接')
+    const fake = FakeTerminal.byExec.get('exec-1')!
+    const snapshot = new TextEncoder().encode('screen')
+    const live = new TextEncoder().encode('新ab')
+    act(() => {
+      lastChannel().send({ type: 'hello', offset: 10 })
+      lastChannel().send({ type: 'replayEnd' })
+      lastChannel().send({ type: 'snapshotBegin' })
+      lastChannel().send(snapshot.buffer)
+    })
+    await waitFor(() => expect(fake.writes).toContainEqual(snapshot))
+    expect(offsets.get('exec-1')?.offset).toBe(10)
+
+    // 让结束标记卡在 xterm 写链上，模拟渲染慢于 Channel 收帧。
+    let finishSnapshot: (() => void) | undefined
+    vi.spyOn(fake, 'write').mockImplementationOnce((data, done) => {
+      fake.writes.push(data)
+      finishSnapshot = done
+    })
+    act(() => lastChannel().send({ type: 'snapshotEnd', offset: 100 }))
+    await waitFor(() => expect(finishSnapshot).toBeDefined())
+    act(() => {
+      lastChannel().send(live.buffer)
+      fake.dataHandlers.forEach(h => h('\x1b[?1;2c'))
+    })
+    expect(writeMock).not.toHaveBeenCalled()
+    expect(offsets.get('exec-1')?.offset).toBe(105)
+
+    act(() => finishSnapshot!())
+    await waitFor(() => expect(fake.writes).toContainEqual(live))
+    act(() => fake.dataHandlers.forEach(h => h('ok')))
+    expect(writeMock).toHaveBeenCalledWith('exec-1', 7, new TextEncoder().encode('ok'))
+    first.unmount()
+    renderPane()
+    await screen.findByText('已连接')
+    expect(attachMock).toHaveBeenLastCalledWith(expect.objectContaining({ lastOffset: 105 }))
+  })
+
   it('F-TERM-94：exit 帧 killReason=user 显示正常退出（与列表推导一致）', async () => {
     renderPane({ conn: 'attached' })
     await waitFor(() => expect(screen.getByText('已连接')).toBeInTheDocument())

@@ -55,6 +55,37 @@ function flattenNodes(nodes: OmtNode[]): Map<string, OmtNode> {
   return byId
 }
 
+// 每个待清除的 exec 独立重试。节点重现、标记消失或切换工作区会卸载该项，
+// 取消下一次尝试；父组件刷新时即使 onResolved 换引用也不重置重试次数。
+const CLEAR_DELAYS_MS = [0, 1000, 2000]
+
+function DeletedTicketCleanup({ item, onResolved }: { item: PendingItem; onResolved: () => void }) {
+  const { execId } = item.exec
+  const [attempt, setAttempt] = useState(0)
+  const onResolvedRef = useRef(onResolved)
+  onResolvedRef.current = onResolved
+  useEffect(() => {
+    if (attempt >= CLEAR_DELAYS_MS.length) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      if (cancelled) return
+      void takeoverDecisionClear(execId).then(
+        () => { if (!cancelled) onResolvedRef.current() },
+        () => { if (!cancelled) setAttempt(n => n + 1) },
+      )
+    }, CLEAR_DELAYS_MS[attempt])
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [execId, attempt])
+
+  if (attempt < CLEAR_DELAYS_MS.length) return null
+  return (
+    <p className="error" role="alert">
+      {item.agent.title ?? item.agent.displayName} 的接管裁决标记清除失败。
+      <button className="chip" onClick={() => setAttempt(0)}>重试清除</button>
+    </p>
+  )
+}
+
 export function StatusDecisionDialog({
   agents,
   nodes,
@@ -74,9 +105,6 @@ export function StatusDecisionDialog({
   const pending = collectPendingDecisions(agents)
   const [error, setError] = useState<string | null>(null)
   const [deciding, setDeciding] = useState(false)
-  /** 已发起清除的 execId——避免 effect 重入 */
-  const clearedRef = useRef<Set<string>>(new Set())
-
   // 节点已删除（或没有可裁决的节点）：跳过裁决、直接清除标记（KTD18）。
   // 节点未加载完成时不下「已删除」的结论——否则 agents 先回 / node/tree
   // 失败的窗口里所有标记都会被清掉，「重启后再弹」也随之失效。
@@ -85,21 +113,7 @@ export function StatusDecisionDialog({
     nodesLoaded && pending.length > 0
       ? pending.filter(item => !item.nodeId || !byId.has(item.nodeId))
       : []
-  useEffect(() => {
-    let cancelled = false
-    for (const item of deletable) {
-      if (clearedRef.current.has(item.exec.execId)) continue
-      clearedRef.current.add(item.exec.execId)
-      void takeoverDecisionClear(item.exec.execId)
-        .then(() => { if (!cancelled) onResolved() })
-        .catch(() => { /* 清除失败：下一轮 agents 刷新会再见到标记重试 */ })
-    }
-    return () => { cancelled = true }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deletable.map(i => i.exec.execId).join(','), onResolved])
-
   const visible = pending.filter(item => item.nodeId && byId.get(item.nodeId))
-  if (visible.length === 0) return null
 
   const decide = async (item: PendingItem, status: NodeStatus, revision?: number) => {
     if (!item.nodeId) return
@@ -124,7 +138,7 @@ export function StatusDecisionDialog({
     onResolved()
   }
 
-  return (
+  const dialog = visible.length > 0 && (
     <div className="status-decision-dialog" role="dialog" aria-label="接管会话已结束——请裁决 ticket 状态">
       <p className="status-decision-title">
         接管会话已结束——请为对应 ticket 选择状态（omt 不会自动改动）：
@@ -153,5 +167,13 @@ export function StatusDecisionDialog({
       })}
       {error && <p className="error" role="alert">{error}</p>}
     </div>
+  )
+  return (
+    <>
+      {deletable.map(item => (
+        <DeletedTicketCleanup key={item.exec.execId} item={item} onResolved={onResolved} />
+      ))}
+      {dialog}
+    </>
   )
 }

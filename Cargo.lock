@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "oh-my-ticket-desktop"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "dispatch2",
  "libc",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "omt-client"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "libc",
  "omt-domain",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "omt-contracts"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "jsonschema",
  "regress",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "omt-domain"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "omt-contracts",
  "serde",
@@ -2783,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "omt-exec"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "omt-harness"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "libc",
  "regex",
@@ -2813,8 +2813,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "omt-nsh-bridge"
+version = "0.7.0"
+dependencies = [
+ "libc",
+ "omt-client",
+ "omt-domain",
+ "omt-exec",
+ "omt-harness",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "omt-runtime"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -2833,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "omt-storage"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "fs4",
  "getrandom 0.3.4",

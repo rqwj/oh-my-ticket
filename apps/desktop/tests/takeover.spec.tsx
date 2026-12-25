@@ -483,6 +483,18 @@ describe('U13 §89 修复轮：接管结束的界面状态与裁决守卫', () =
     expect(screen.queryByText('接管中')).toBeNull()
   })
 
+  it('缺少有效的会话引用时不提供恢复入口', async () => {
+    const agent = makeAgent('pi-master', 'pi-exec', {
+      lastSessionId: null,
+      execs: [makeExec('pi-exec', {
+        mode: 'interactive', role: 'master', harnessSessionId: null, canResume: false,
+      })],
+    })
+    await renderPanel({ agents: [agent], selectedAgentId: agent.id, onResumeTerminalSession: vi.fn() })
+    expect(document.querySelector('.terminal-pane')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '恢复会话' })).toBeNull()
+  })
+
   it('F-TERM-106：已结束的接管不带「恢复会话」——TerminalPane 按 role 隐藏', async () => {
     const { TerminalPane } = await import('../src/TerminalPane')
     render(
@@ -732,7 +744,7 @@ describe('U18 Codex 会话恢复状态', () => {
     const agent = makeAgent('codex-master', 'codex-exec', {
       harness: 'codex',
       execs: [makeExec('codex-exec', {
-        mode: 'interactive', role: 'master', harnessSessionRef: 'current-thread',
+        mode: 'interactive', role: 'master', harnessSessionRef: 'current-thread', canResume: true,
         codexSession: { selection: 'selected', persistence: 'unavailable', diagnostic: 'preflightFailed' },
       } as Partial<ExecRecord>)],
     })

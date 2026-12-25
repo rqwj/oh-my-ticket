@@ -1,0 +1,18 @@
+[package]
+name = "omt-nsh-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+omt-client = { path = "../omt-client" }
+omt-domain = { path = "../omt-domain" }
+omt-exec = { path = "../omt-exec" }
+omt-harness = { path = "../omt-harness" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

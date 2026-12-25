@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { summarize } from './summary.mjs'
+
+test('空列表', () => {
+  assert.deepEqual(summarize([]), { total: 0, done: 0, remaining: 0, percent: 0 })
+})
+
+test('完成比例取整，未知状态计入剩余', () => {
+  const items = ['done', 'done', 'other'].map((status, id) => ({ id, status }))
+  assert.deepEqual(summarize(items), { total: 3, done: 2, remaining: 1, percent: 67 })
+})
+
+test('重开和关闭均取最后一次状态', () => {
+  const items = [
+    { id: 'a', status: 'done' },
+    { id: 'b', status: 'open' },
+    { id: 'a', status: 'open' },
+    { id: 'b', status: 'done' },
+  ]
+  assert.deepEqual(summarize(items), { total: 2, done: 1, remaining: 1, percent: 50 })
+})
+
+test('只读输入和全部完成', () => {
+  const items = Object.freeze([Object.freeze({ id: 'a', status: 'done' })])
+  assert.deepEqual(summarize(items), { total: 1, done: 1, remaining: 0, percent: 100 })
+})

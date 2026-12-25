@@ -777,6 +777,62 @@ describe('U5 TranscriptView 自动跟随', () => {
     await waitFor(() => expect(screen.getByText('WORKER-OUTPUT')).toBeTruthy())
   })
 
+  it('历史执行不显示当前执行的运行、空闲或终止控件，切回最新执行才可终止', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const agent = makeAgent('history', 'exec-new', {
+      execs: [
+        { ...makeExec('exec-old'), failureDetail: '旧执行失败' },
+        makeExec('exec-new', 'RUN-1'),
+      ],
+    })
+    const onStopAgent = vi.fn()
+    const base = await basePanelProps()
+    const { container } = render(
+      <AgentsPanel
+        {...base}
+        agents={[agent]}
+        selectedAgentId={agent.id}
+        eventsOf={id => [raw(id, 1, `output-${id}`)]}
+        fetchRun={async () => runDetail([{ state: 'awaiting_confirmation' }])}
+        onStopAgent={onStopAgent}
+      />,
+    )
+    const transcript = () => within(container.querySelector<HTMLElement>('.transcript-view')!)
+    expect(await transcript().findByText(/项完成待人工确认/)).toBeTruthy()
+    expect(transcript().getByText(/运行中…/)).toBeTruthy()
+    fireEvent.click(transcript().getByTitle('exec-old'))
+    expect(transcript().getByText('output-exec-old')).toBeTruthy()
+    expect(transcript().getByText('历史记录')).toBeTruthy()
+    expect(transcript().getByText('旧执行失败')).toBeTruthy()
+    expect(transcript().queryByText(/运行中…|长时间无输出|项完成待人工确认|^running$/)).toBeNull()
+    expect(transcript().queryByRole('button', { name: /终止|继续执行|删除/ })).toBeNull()
+    fireEvent.click(transcript().getByTitle('exec-new'))
+    expect(transcript().queryByText('旧执行失败')).toBeNull()
+    fireEvent.click(transcript().getByRole('button', { name: '终止' }))
+    fireEvent.click(transcript().getByRole('button', { name: '确认终止' }))
+    expect(onStopAgent).toHaveBeenCalledExactlyOnceWith('exec-new')
+  })
+
+  it('失败详情只属于当前查看的执行，缺失时不借用其他执行的详情', async () => {
+    const { AgentsPanel } = await import('../src/AgentsPanel')
+    const agent = makeAgent('failed', 'failed-new', {
+      status: 'failed',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('failed-old'), failureDetail: '旧错误' },
+        { ...makeExec('failed-new'), nodeId: 'T-1' },
+      ],
+    })
+    const base = await basePanelProps()
+    const { container } = render(<AgentsPanel {...base} agents={[agent]} selectedAgentId={agent.id} />)
+    const transcript = () => within(container.querySelector<HTMLElement>('.transcript-view')!)
+    expect(transcript().queryByRole('alert')).toBeNull()
+    expect(transcript().getByRole('button', { name: '继续执行' })).toBeTruthy()
+    fireEvent.click(transcript().getByTitle('failed-old'))
+    expect(transcript().getByRole('alert').textContent).toBe('旧错误')
+    expect(transcript().queryByRole('button', { name: /继续执行|删除/ })).toBeNull()
+  })
+
   it('F-TERM-150：跨工作区行显示目标工作区名——在列表用名字、不在列表用短标注，不挤行名', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-m6', 'exec-m6')
@@ -2370,6 +2426,76 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
     }
   })
 
+  it('跨工作区子 run 移出当前索引后，待确认项和轮询一起停止，迟到的响应被丢弃', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      const child = makeAgent('child', 'exec-far', {
+        parent: { homeId: 'h1', agentId: 'master' },
+        execs: [makeExec('exec-far', 'RUN-1')],
+      })
+      const late = deferred<RunDetail>()
+      const approval = runDetail([{ state: 'awaiting_confirmation' }])
+      const fetchRun = vi.fn().mockResolvedValueOnce(approval).mockReturnValue(late.promise)
+      const base = { ...await basePanelProps(), agents: [makeAgent('master', 'exec-here')], fetchRun }
+      const { rerender } = render(
+        <AgentsPanel {...base} crossHomeChildren={[{ homeId: 'h_far', agent: child }]} />,
+      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByRole('alertdialog').textContent).toContain('h_far')
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(fetchRun).toHaveBeenCalledTimes(2)
+      rerender(<AgentsPanel {...base} />)
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      await act(async () => { late.resolve(approval) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      expect(fetchRun).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('慢轮询共享同一个请求，打回后的刷新优先于裁决前的响应', async () => {
+    vi.useFakeTimers()
+    try {
+      const { AgentsPanel } = await import('../src/AgentsPanel')
+      const base = await basePanelProps()
+      const child = makeAgent('child', 'exec-far', {
+        parent: { homeId: 'h1', agentId: 'master' },
+        execs: [makeExec('exec-far', 'RUN-1')],
+      })
+      const late = deferred<RunDetail>()
+      const approval = runDetail([{ state: 'awaiting_confirmation' }])
+      const fetchRun = vi.fn()
+        .mockResolvedValueOnce(approval)
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValue(runDetail([{ state: 'interrupted' }]))
+      render(
+        <AgentsPanel
+          {...base}
+          agents={[makeAgent('master', 'exec-here')]}
+          fetchRun={fetchRun}
+          crossHomeChildren={[{ homeId: 'h_far', agent: child }]}
+        />,
+      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+      expect(fetchRun).toHaveBeenCalledTimes(2)
+      const dialog = screen.getByRole('alertdialog')
+      fireEvent.click(within(dialog).getByRole('button', { name: '打回' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(invokeMock).toHaveBeenCalledWith('omt_call', {
+        method: 'node/update', params: { homeId: 'h_far', nodeId: 'T-1', changes: { status: 'open' } },
+      })
+      expect(fetchRun).toHaveBeenCalledTimes(3)
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      await act(async () => { late.resolve(approval) })
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('F-TERM-151：跨工作区 run 的信任门裁决发往 item 所属的 home', async () => {
     const { AgentsPanel } = await import('../src/AgentsPanel')
     const master = makeAgent('a-m4', 'exec-m4')
@@ -2401,10 +2527,12 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
         fetchRun={fetchRun}
         agents={[master]}
         crossHomeChildren={[{ homeId: 'h_far', agent: cross }]}
+        knownWorkspaces={[{ homeId: 'h_far', name: '远端项目' }]}
       />,
     )
     const dialog = await waitFor(() => screen.getByRole('alertdialog'))
     expect(dialog.textContent).toContain('远端待确认')
+    expect(within(dialog).getByText('远端项目').title).toBe('h_far')
     fireEvent.click(within(dialog).getByRole('button', { name: '确认' }))
     // 修复前：裁决用面板当前的 homeId，会发往错误的 home
     await waitFor(() => expect(calls.length).toBeGreaterThan(0))
@@ -2412,6 +2540,93 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
   })
 })
 
+
+describe('接管裁决：已删除节点的清除重试', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    invokeMock.mockReset()
+  })
+  afterEach(() => { vi.useRealTimers() })
+
+  const tick = async (ms: number) => {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  }
+  const props = () => ({
+    agents: [makeAgent('cleanup', 'takeover', {
+      status: 'exited',
+      attachment: 'none',
+      execs: [
+        { ...makeExec('worker'), nodeId: 'T-1' },
+        { ...makeExec('takeover'), mode: 'interactive', role: 'takeover', pendingStatusDecision: true },
+      ],
+    })],
+    nodes: [],
+    nodesLoaded: true,
+    onUpdateNodeStatus: vi.fn(),
+    onResolved: vi.fn(),
+  })
+
+  it('清除失败后退避重试，重渲染不重复发起，成功通知最新的回调', async () => {
+    const { StatusDecisionDialog } = await import('../src/StatusDecisionDialog')
+    invokeMock.mockRejectedValueOnce(new Error('busy')).mockResolvedValue(undefined)
+    const initial = props()
+    const { rerender } = render(<StatusDecisionDialog {...initial} />)
+    await tick(0)
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('takeover_decision_clear', { execId: 'takeover' })
+    const refreshed = props()
+    rerender(<StatusDecisionDialog {...refreshed} />)
+    await tick(999)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    await tick(1)
+    await tick(60_000)
+    expect(invokeMock).toHaveBeenCalledTimes(2)
+    expect(initial.onResolved).not.toHaveBeenCalled()
+    expect(refreshed.onResolved).toHaveBeenCalledTimes(1)
+    expect(refreshed.onUpdateNodeStatus).not.toHaveBeenCalled()
+  })
+
+  it('持续失败只自动尝试三次，之后显示可操作的重试入口', async () => {
+    const { StatusDecisionDialog } = await import('../src/StatusDecisionDialog')
+    invokeMock.mockRejectedValue(new Error('busy'))
+    const initial = props()
+    render(<StatusDecisionDialog {...initial} />)
+    await tick(0)
+    await tick(1000)
+    await tick(2000)
+    await tick(60_000)
+    expect(invokeMock).toHaveBeenCalledTimes(3)
+    expect(initial.onResolved).not.toHaveBeenCalled()
+    invokeMock.mockResolvedValue(undefined)
+    fireEvent.click(screen.getByRole('button', { name: '重试清除' }))
+    await tick(0)
+    expect(initial.onResolved).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('节点重现或组件卸载会取消尚未发起的重试', async () => {
+    const { StatusDecisionDialog } = await import('../src/StatusDecisionDialog')
+    const clear = vi.fn().mockRejectedValue(new Error('busy'))
+    invokeMock.mockImplementation((cmd: string, args: unknown) =>
+      cmd === 'takeover_decision_clear' ? clear(args) : Promise.resolve({}))
+    const initial = props()
+    const { rerender, unmount } = render(<StatusDecisionDialog {...initial} />)
+    await tick(0)
+    expect(clear.mock.calls).toEqual([[{ execId: 'takeover' }]])
+    rerender(
+      <StatusDecisionDialog {...initial}
+        nodes={[{ id: 'T-1', type: 'ticket', status: 'open', title: '已恢复', priority: 1 }]}
+      />,
+    )
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    await tick(5000)
+    expect(clear.mock.calls).toEqual([[{ execId: 'takeover' }]])
+    rerender(<StatusDecisionDialog {...initial} />)
+    await tick(0)
+    unmount()
+    await tick(5000)
+    expect(clear.mock.calls).toEqual([[{ execId: 'takeover' }], [{ execId: 'takeover' }]])
+  })
+})
 
 // ── U10：store 的终端会话生命周期（R13/F2）───────────────────────────────
 describe('U10 store：终端重连与恢复', () => {

@@ -81,8 +81,8 @@ export function TerminalPane({
   onResumeSession,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
-  /** 快照内容中（SnapshotBegin..End）：偏移冻结、输入暂停 */
-  const inSnapshotRef = useRef(false)
+  /** 快照输入暂停持续到 SnapshotEnd 的 xterm 写回调。 */
+  const snapshotPausedRef = useRef(false)
   /** F-TERM-37：attach 起的回放暂停（ReplayEnd 落地解除）——与快照内容
    * 分开：回放的 Data 帧**仍推进偏移**（它们就是真实字节流），只是输入
    * 转发暂停；快照内容两者都冻结。 */
@@ -144,7 +144,7 @@ export function TerminalPane({
     if (!host) return
     const { terminal, fit } = acquireTerminal(execId, harness, host)
 
-    const paused = () => inSnapshotRef.current || replayPausedRef.current
+    const paused = () => snapshotPausedRef.current || replayPausedRef.current
     // F-TERM-25：disposable 在清理时释放——缓存实例复用不叠加监听
     const dataDisp = terminal.onData(data => {
       if (paused()) return
@@ -205,6 +205,8 @@ export function TerminalPane({
 
     const channel = new Channel<TerminalChannelMessage>()
     let channelCancelled = false
+    // 偏移只在接收快照帧时冻结。SnapshotEnd 后的实时字节可能早于写回调到达。
+    let receivingSnapshot = false
     channel.onmessage = message => {
       if (channelCancelled) return
       // Raw 帧 = ArrayBuffer（binary chunk）；Json 帧 = 带 `type` 字符串字
@@ -218,7 +220,7 @@ export function TerminalPane({
         const buffer = message as ArrayBuffer
         writeChunk(new Uint8Array(buffer))
         // 偏移推进只看快照内容标志——回放暂停期间的字节同样是真实流
-        if (!inSnapshotRef.current) {
+        if (!receivingSnapshot) {
           noteOffset(execId, offsetOf(execId) + buffer.byteLength)
         }
         return
@@ -238,18 +240,20 @@ export function TerminalPane({
           writeChunk('', () => { replayPausedRef.current = false })
           break
         case 'snapshotBegin':
-          inSnapshotRef.current = true
+          receivingSnapshot = true
+          snapshotPausedRef.current = true
           // F-TERM-38：控制序列走同一水位链（绕过链会打乱同步更新语义）
           writeChunk('\x1b[?2026h')
           break
         case 'snapshotEnd':
+          receivingSnapshot = false
           if (typeof control.offset === 'number') noteOffset(execId, control.offset)
           // F-TERM-38/85：解除暂停在**写回调**里——最后一屏真实落地后输入才
           // 恢复（此前固定 50ms，大快照时 DA 应答仍会被注入）。快照路径没有
           // ReplayEnd，回放暂停也在这里一并解除（否则快照 attach 后键盘
           // 输入永久失效）。
           writeChunk('\x1b[?2026l', () => {
-            inSnapshotRef.current = false
+            snapshotPausedRef.current = false
             replayPausedRef.current = false
             flushAck()
           })
@@ -292,7 +296,7 @@ export function TerminalPane({
       // 里恢复（非正常到达的 stale/error/exit 路径就地恢复）。开头先复位：
       // 上一连接若在快照中途被踢，接管不能继承暂停（旧 channel 排队的
       // ReplayEnd 回调还可能提前解除新 attach 的暂停，也一并清掉）。
-      inSnapshotRef.current = false
+      snapshotPausedRef.current = false
       replayPausedRef.current = true
       void terminalAttach({
         execId,
@@ -399,7 +403,7 @@ export function TerminalPane({
   }
 
   const dropAccepts = () =>
-    statusRef.current === 'attached' && !inSnapshotRef.current && !replayPausedRef.current
+    statusRef.current === 'attached' && !snapshotPausedRef.current && !replayPausedRef.current
   const handleDrop = (event: React.DragEvent) => {
     event.preventDefault()
     setDropArmed(false)

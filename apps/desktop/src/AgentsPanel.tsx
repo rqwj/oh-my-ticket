@@ -522,29 +522,35 @@ export function AgentsPanel({
   // 永远是当前 home。
   const homeIdRef = useRef(homeId)
   homeIdRef.current = homeId
+  // 本地 run 也可能来自外部执行者。跨工作区只允许当前索引中指向本 home
+  // 的子 agent 的最新 run；显示、轮询及迟到的响应共用这一范围。
+  const scanInputs = useMemo(() => {
+    const sigs = new Map<string, string>()
+    const note = (owner: string, agent: AgentRecord) => {
+      const exec = latestExecOf(agent)
+      if (!exec?.runId) return
+      const key = statKey(owner, exec.runId)
+      sigs.set(key, `${sigs.get(key) ?? ''}|${exec.execId}:${agent.status}`)
+    }
+    for (const agent of agents) note(homeId, agent)
+    for (const entry of crossHomeChildren) {
+      if (entry.agent.parent?.homeId === homeId) note(entry.homeId, entry.agent)
+    }
+    const includesRun = (key: string) => key.startsWith(`${homeId}/`) || sigs.has(key)
+    return { homeId, sigs, includesRun, fetchRun }
+  }, [agents, crossHomeChildren, fetchRun, homeId])
+  const scanInputsRef = useRef<typeof scanInputs | null>(null)
   // U14：全面板待裁决项（底部弹窗）——跨所有已拉取的 run 聚合。普通计算
   //（不得用 useMemo——须位于提前 return 之前且避免 hooks 位点抖动；stats 规模小）
   // F-TERM-151：键带 homeId 后每项保留所属 home——裁决必须发往那个 home。
   const awaitingItems: Array<{ homeId: string; runId: string; nodeId: string; title?: string }> = []
   for (const [key, stat] of Object.entries(stats)) {
+    if (!scanInputs.includesRun(key)) continue
     for (const item of stat.items) {
       if (item.state === 'awaiting_confirmation') {
         const { homeId: homeOfRun, runId } = splitStatKey(key)
         awaitingItems.push({ homeId: homeOfRun, runId, nodeId: item.nodeId, title: item.title })
       }
-    }
-  }
-
-  /** U14 弹窗动作后重拉对应 run（statsRef 缓存会使旧值滞留）。F-TERM-151：
-   * 键带 homeId——重拉也发往 item 所属的 home。 */
-  const refreshStat = async (homeOfRun: string, runId: string) => {
-    try {
-      const detail = await fetchRun(runId, homeOfRun)
-      const key = statKey(homeOfRun, runId)
-      statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
-      setStats(s => ({ ...s, [key]: statsOf(detail) }))
-    } catch {
-      // 刷新失败保留旧态——下次挂载/焦点重拉
     }
   }
 
@@ -555,7 +561,7 @@ export function AgentsPanel({
       await omtCall('run/report', {
         homeId: homeOfRun, runId, nodeId, outcome: 'done', note: '人工确认（信任门弹窗）',
       })
-      await refreshStat(homeOfRun, runId)
+      await pull(homeOfRun, runId, true)
     } catch (err) {
       setGateError(String(err))
     }
@@ -566,7 +572,7 @@ export function AgentsPanel({
     setGateError(null)
     try {
       await omtCall('node/update', { homeId: homeOfRun, nodeId, changes: { status: 'open' } })
-      await refreshStat(homeOfRun, runId)
+      await pull(homeOfRun, runId, true)
     } catch (err) {
       setGateError(String(err))
     }
@@ -581,6 +587,11 @@ export function AgentsPanel({
       {gateError && <p className="error-banner">{gateError}</p>}
       {awaitingItems.map(item => (
         <div className="trust-gate-popup-row" key={`${item.homeId}:${item.runId}:${item.nodeId}`}>
+          {item.homeId !== homeId && (
+            <span className="chip" title={item.homeId}>
+              {knownWorkspaces.find(w => w.homeId === item.homeId)?.name ?? item.homeId}
+            </span>
+          )}
           <span className="mono">{item.nodeId}</span>
           <span className="trust-gate-popup-title-text">{item.title ?? ''}</span>
           <button
@@ -619,8 +630,6 @@ export function AgentsPanel({
   // 轮」。决策经 ref 读最新输入，由 effect 与条件定时器（5s，仅在「有
   // 无 agent 的 running run / 待重试的 run / 缓存里有待确认项」时工作）
   // 共同驱动。
-  const scanInputsRef = useRef({ agents, crossHomeChildren, fetchRun, homeId })
-  scanInputsRef.current = { agents, crossHomeChildren, fetchRun, homeId }
   /** F-TERM-157/161：上一轮 run/list 发现的无 agent 的 running run 键 */
   const agentlessRunningRef = useRef<Set<string>>(new Set())
   /** F-TERM-158/161：存在拉取失败待重试的 run（scanOnce 开始清零，pull 的 catch 置位） */
@@ -628,53 +637,43 @@ export function AgentsPanel({
   /** F-TERM-165：失败退避——run 键 → { 连续失败次数, 下次可重试时刻(ms) }。
    * 长期失败（跨工作区 home 未打开等）不再每轮重发 run/get。 */
   const statBackoffRef = useRef<Record<string, { fails: number; retryAt: number }>>({})
+  // 同一签名的轮询复用在途请求，慢响应也能落账。裁决后强制刷新，并挡住
+  // 先前的迟到响应，避免把已处理的按钮放回来。
+  const pendingPulls = useRef(new Map<string, { signature: string }>())
+  const pull = useCallback(async (homeOfRun: string, runId: string, afterDecision = false) => {
+    const key = statKey(homeOfRun, runId)
+    const inputs = scanInputsRef.current
+    if (!inputs?.includesRun(key)) return
+    const token = { signature: statSigsRef.current[key] }
+    const pending = pendingPulls.current.get(key)
+    if (!afterDecision && pending && pending.signature === token.signature) return
+    pendingPulls.current.set(key, token)
+    const current = () => pendingPulls.current.get(key) === token && scanInputsRef.current?.includesRun(key)
+    try {
+      const detail = await inputs.fetchRun(runId, homeOfRun)
+      if (!current()) return
+      delete statBackoffRef.current[key]
+      statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
+      setStats(statsRef.current)
+    } catch {
+      if (!current()) return
+      // F-TERM-158/165：保留旧统计，清除签名并按 5s→10s→20s… 退避重拉。
+      const fails = (statBackoffRef.current[key]?.fails ?? 0) + 1
+      const delay = Math.min(RUN_SCAN_INTERVAL_MS * 2 ** (fails - 1), RUN_RETRY_BACKOFF_CAP_MS)
+      statBackoffRef.current[key] = { fails, retryAt: Date.now() + delay }
+      delete statSigsRef.current[key]
+      retryPendingRef.current = true
+    } finally {
+      if (pendingPulls.current.get(key) === token) pendingPulls.current.delete(key)
+    }
+  }, [])
   const scanOnce = useCallback(() => {
-    const { agents, crossHomeChildren, fetchRun, homeId } = scanInputsRef.current
+    const inputs = scanInputsRef.current
+    if (!inputs) return
+    const { sigs, homeId } = inputs
     retryPendingRef.current = false
     const throttled = (key: string) =>
       (statBackoffRef.current[key]?.retryAt ?? 0) > Date.now()
-    const pull = (homeOfRun: string, runId: string) =>
-      fetchRun(runId, homeOfRun)
-        .then(detail => {
-          // 缓存写入不受轮次限制：ref 跨轮次存续，同键的已完成请求结果
-          // 永远有效；statsRef.current 始终是最新快照，迟到轮次套用没有
-          // 害处（卸载后为 no-op）。
-          const key = statKey(homeOfRun, runId)
-          delete statBackoffRef.current[key]
-          statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
-          setStats(statsRef.current)
-        })
-        .catch(() => {
-          // F-TERM-158：签名在发起前已写入——失败时不清掉，「签名未变」
-          // 会让之后的轮次永不重试，行上停留在旧统计（如「未认领任何项」）。
-          // 删掉该键的签名并标记待重试（F-TERM-161：定时器据此继续工作）。
-          // F-TERM-165：记录退避（5s→10s→20s→40s… 封顶 60s）。
-          // 统计仍是展示增强：失败留白/保留旧值（F-TERM-151：跨工作区
-          // home 未打开、不在凭据范围内也走这里，行上保持空白、不报错）。
-          const key = statKey(homeOfRun, runId)
-          const fails = (statBackoffRef.current[key]?.fails ?? 0) + 1
-          const delay = Math.min(
-            RUN_SCAN_INTERVAL_MS * 2 ** (fails - 1),
-            RUN_RETRY_BACKOFF_CAP_MS,
-          )
-          statBackoffRef.current[key] = { fails, retryAt: Date.now() + delay }
-          delete statSigsRef.current[key]
-          retryPendingRef.current = true
-        })
-    // 签名表：run 键 → 该 run 下各 agent 最新 exec 的 `execId:status` 拼接
-    const sigs = new Map<string, string>()
-    const note = (homeOfAgent: string, runId: string, execId: string, status: string) => {
-      const key = statKey(homeOfAgent, runId)
-      sigs.set(key, `${sigs.get(key) ?? ''}|${execId}:${status}`)
-    }
-    for (const agent of agents) {
-      const exec = latestExecOf(agent)
-      if (exec?.runId) note(homeId, exec.runId, exec.execId, agent.status)
-    }
-    for (const entry of crossHomeChildren) {
-      const exec = latestExecOf(entry.agent)
-      if (exec?.runId) note(entry.homeId, exec.runId, exec.execId, entry.agent.status)
-    }
     for (const [key, sig] of sigs) {
       if (statsRef.current[key] && statSigsRef.current[key] === sig) continue
       if (throttled(key)) {
@@ -707,6 +706,7 @@ export function AgentsPanel({
     // `list:<status>` 落定后不再重拉。
     void omtCall<{ runs?: Array<{ runId?: string; status: string }> }>('run/list', { homeId })
       .then(list => {
+        if (scanInputsRef.current !== inputs) return
         // F-U14-6：daemon run/list 的键名是 `runId`（views.rs run_view 契约）——
         // 首版读 `run.id` 恒 undefined，测试 mock 同错自洽绿、真实数据静默失败
         const nextAgentless = new Set<string>()
@@ -740,10 +740,26 @@ export function AgentsPanel({
         agentlessRunningRef.current = nextAgentless
       })
       .catch(() => {})
-  }, [])
+  }, [pull])
   useEffect(() => {
+    scanInputsRef.current = scanInputs
+    for (const key of pendingPulls.current.keys()) {
+      if (!scanInputs.includesRun(key)) pendingPulls.current.delete(key)
+    }
+    const stale = Object.keys(statsRef.current).filter(key => !scanInputs.includesRun(key))
+    if (stale.length > 0) {
+      const next = { ...statsRef.current }
+      for (const key of stale) {
+        delete next[key]
+        delete statSigsRef.current[key]
+        delete statBackoffRef.current[key]
+      }
+      statsRef.current = next
+      setStats(next)
+    }
     scanOnce()
-  }, [agents, crossHomeChildren, fetchRun, homeId, scanOnce])
+    return () => { scanInputsRef.current = null }
+  }, [scanInputs, scanOnce])
   // F-TERM-161：条件定时器——只在还有需要跟进的 run 时工作（无 agent 的
   // running run：待确认项可能出现/收口；待重试的失败拉取；缓存里仍挂着
   // 待确认项的 run：结束后要收口）。全都收敛后停转，不空转 run/list。
@@ -983,7 +999,8 @@ export function AgentsPanel({
   }
   //（selected / viewedExec 声明已上移到 transcript 回载 effect 之前——
   // F-TERM-176：回载按实际显示的 exec 触发，须先于 effect 声明）
-  const selectedStat = selectedExec?.runId ? stats[statKey(homeId, selectedExec.runId)] : undefined
+  const viewingLatest = viewedExec?.execId === selectedExec?.execId
+  const selectedStat = viewingLatest && selectedExec?.runId ? stats[statKey(homeId, selectedExec.runId)] : undefined
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
   // U14：选中 agent 的 run 中待信任门裁决的 item 数（流尾提示条）
@@ -1344,13 +1361,16 @@ export function AgentsPanel({
             onOpenPolicySettings={onOpenHarnessSettings}
             onConnChange={(execId, conn, exit) => onTerminalConn?.(execId, conn, exit)}
             onResumeSession={
-              onResumeTerminalSession ? execId => void onResumeTerminalSession(execId) : undefined
+              selectedExec.canResume && onResumeTerminalSession
+                ? execId => void onResumeTerminalSession(execId)
+                : undefined
             }
           />
         ) : selected && viewedExec && selectedExec ? (
           <TranscriptView
             key={viewedExec.execId}
             agent={selected}
+            viewedExec={viewedExec}
             events={eventsOf(viewedExec.execId)}
             origin={<OriginChip origin={viewedExec.launchedBy} />}
             execSwitch={
@@ -1377,9 +1397,10 @@ export function AgentsPanel({
               ) : undefined
             }
             claimed={selectedClaimed}
-            onStopAgent={() => onStopAgent(selectedExec.execId)}
+            onStopAgent={viewingLatest ? () => onStopAgent(viewedExec.execId) : undefined}
             awaitingCount={selectedAwaiting}
             onDeleteAgent={
+              viewingLatest &&
               selected.status !== 'running' &&
               selected.status !== 'starting' &&
               selected.attachment !== 'orphan'
@@ -1395,6 +1416,7 @@ export function AgentsPanel({
               // F-EXEC-5：orphan（不受控、pid 存活）不可续跑——服务端守卫
               // 拒绝，UI 直接不给入口（改指路强制终止，见 TranscriptView）；
               // 结果就地报错（harness 未启用/未做知情确认/守卫拒绝等）
+              viewingLatest &&
               selected.status !== 'running' &&
               selected.status !== 'starting' &&
               selected.attachment !== 'orphan' &&
@@ -1414,7 +1436,7 @@ export function AgentsPanel({
         ) : (
           <TranscriptView agent={null} events={[]} />
         )}
-        {selected && selectedExec?.mode !== 'interactive' && selectedWorkerUnsupported && (
+        {selected && viewingLatest && selectedExec?.mode !== 'interactive' && selectedWorkerUnsupported && (
           <p className="empty-hint">{selectedWorkerUnsupported}</p>
         )}
         {gatePopup}

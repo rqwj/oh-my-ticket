@@ -366,6 +366,7 @@ export function App() {
                     </div>
                   )}
                   <AgentsPanel
+                    key={state.activeHome.homeId}
                     agents={state.agents}
                     parseFailed={state.parseFailed}
                     legacyUnmigrated={state.legacyUnmigrated}

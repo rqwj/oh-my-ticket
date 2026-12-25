@@ -12,11 +12,11 @@ members = ["crates/*", "apps/desktop/src-tauri"]
 # desktop app (package.json + tauri.conf.json) and these crates all carry
 # the SAME number. `pnpm sync-version` (scripts/sync-version.mjs) rewrites
 # every consumer from this canonical line, and the desktop「安装 DSH 插件」
-# flow installs `oh-my-ticket@<this version>` so surfaces never drift.
-version = "0.6.6"
+# flow installs `dsh-oh-my-ticket@<this version>` so surfaces never drift.
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/deepseek-ai/oh-my-ticket"
+repository = "https://github.com/rqwj/oh-my-ticket"
 
 # U1 (R22): release profile tuned for distributable binaries — stripped
 # symbols, thin LTO, single codegen unit for size.

@@ -1,5 +1,5 @@
 /**
- * U5 (R-E): TranscriptView —— 选中 agent 最新 exec 的尾窗渲染。
+ * U5 (R-E): TranscriptView —— 选中 agent 当前查看的 exec 的尾窗渲染。
  *
  * 虚拟化为手写实现（repo 无滚动依赖，不新增 npm 包）：固定行高 + 视口
  * 窗口切片（visibleRange 纯函数），滚动/事件到达时重算。行高固定换取
@@ -17,7 +17,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { TranscriptEvent } from './bridge'
-import type { AgentRecord } from './types'
+import type { AgentRecord, ExecRecord } from './types'
 import { agentDisplayName, ConfirmStopButton } from './agentUi'
 import { MarkdownText } from './MarkdownText'
 import {
@@ -31,345 +31,16 @@ import {
   IconWarn,
 } from './icons'
 
-export const ROW_HEIGHT_PX = 22
-export const OVERSCAN_ROWS = 10
-export const FOLLOW_THRESHOLD_PX = 40
-export const IDLE_THRESHOLD_MS = 60_000
-/** live 期间 idle 提示的重估周期（无新事件不触发渲染，必须定时强制重估） */
-export const IDLE_RECHECK_MS = 15_000
-
-/** 视口近底判定（纯函数——jsdom 无布局也能测跟随语义）。 */
-export function shouldFollow(
-  scrollTop: number,
-  scrollHeight: number,
-  clientHeight: number,
-  threshold: number = FOLLOW_THRESHOLD_PX,
-): boolean {
-  return scrollHeight - scrollTop - clientHeight <= threshold
-}
-
-/** 视口窗口切片（纯函数）：[start, end) 含 overscan，收拢到 [0, total]。 */
-export function visibleRange(
-  scrollTop: number,
-  clientHeight: number,
-  total: number,
-  rowHeight: number = ROW_HEIGHT_PX,
-  overscan: number = OVERSCAN_ROWS,
-): { start: number; end: number } {
-  if (total <= 0) return { start: 0, end: 0 }
-  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
-  const end = Math.min(total, start + Math.ceil(clientHeight / rowHeight) + overscan * 2)
-  return { start, end }
-}
-
-/** 距最后一条事件超过阈值（且 live）→ 「长时间无输出」。 */
-export function isIdle(
-  lastEventTsMs: number | undefined,
-  nowMs: number,
-  threshold: number = IDLE_THRESHOLD_MS,
-): boolean {
-  if (lastEventTsMs === undefined) return false
-  return nowMs - lastEventTsMs > threshold
-}
-
-/** 渲染行：虚拟化的原子单位，恰好一条单行文本（行高 22px 不变量）。 */
-export interface TranscriptLine {
-  key: string
-  kind: 'start' | 'exit' | 'out' | 'err' | 'think' | 'tool' | 'toolres' | 'usage'
-  /** 仅 exit 行：status === 'failed' 时加 t-failed 红显 */
-  failed?: boolean
-  /** 仅 toolres 行：isError 红显 */
-  toolError?: boolean
-  text: string
-}
-
-const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g
-// 裸 C0 控制符（含垂直制表等）一并剥除——pre 下不可见且扰动行高
-const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
-
-/** 剥 ANSI 转义（CSI/OSC 序列）与残留控制符；\r\n/\n/\r 留给 splitLines。 */
-export function stripAnsi(text: string): string {
-  return text.replace(ANSI_PATTERN, '').replace(CONTROL_PATTERN, '')
-}
-
-/** 按 \r\n / \n / \r 切行。CSS pre 会把 \r 渲染成换行——在数据层先展开，
- *  终端式 \r 覆盖重写按行展开呈现（不追踪最终帧，v1 语义）。 */
-export function splitLines(text: string): string[] {
-  return text.split(/\r\n|\n|\r/)
-}
-
-/** 事件流 → 渲染行流（纯函数）。多行来源：session_start 携带的完整
- *  DISPATCH_PROMPT（argv 内嵌 \n）、子进程输出中的 \r 进度重写。 */
-export function flattenEvents(events: TranscriptEvent[]): TranscriptLine[] {
-  const lines: TranscriptLine[] = []
-  for (const event of events) {
-    let kind: TranscriptLine['kind']
-    let failed = false
-    let toolError = false
-    let text: string
-    if (event.kind === 'session_start') {
-      kind = 'start'
-      text = `▶ ${event.program} ${event.args.join(' ')} · pid ${event.pid} · ${event.cwd}`
-    } else if (event.kind === 'exit') {
-      kind = 'exit'
-      failed = event.status === 'failed'
-      text = `■ ${event.status}${event.code !== null ? ` · code ${event.code}` : ''}${event.killReason ? ` · ${event.killReason}` : ''} · ${(event.durationMs / 1000).toFixed(1)}s`
-    } else if (event.kind === 'assistant_text') {
-      kind = 'out'
-      text = event.text
-    } else if (event.kind === 'assistant_thinking') {
-      kind = 'think'
-      text = event.text
-    } else if (event.kind === 'tool_call') {
-      kind = 'tool'
-      const input = JSON.stringify(event.input ?? {})
-      text = `⚙ ${event.name} ${input.length > 200 ? `${input.slice(0, 200)}…` : input}`
-    } else if (event.kind === 'tool_result') {
-      kind = 'toolres'
-      toolError = event.isError
-      text = `↳ ${event.summary}`
-    } else if (event.kind === 'usage') {
-      kind = 'usage'
-      const tokens = event.tokens != null ? ` · ${event.tokens.toLocaleString()} tok` : ''
-      const cost = event.cost != null ? ` · $${event.cost.toFixed(4)}` : ''
-      text = `⚡${tokens}${cost}`
-    } else if (event.kind === 'error') {
-      kind = 'err'
-      text = `⚠ ${event.message}`
-    } else {
-      kind = event.stream === 'stderr' ? 'err' : 'out'
-      text = event.text
-    }
-    for (const [i, line] of splitLines(stripAnsi(text)).entries()) {
-      // toolError 仅 toolres 行携带（深比较断言面保持最小）
-      lines.push({
-        key: `${event.kind}-${event.seq}-${i}`,
-        kind,
-        failed,
-        ...(kind === 'toolres' ? { toolError } : {}),
-        text: line,
-      })
-    }
-  }
-  return lines
-}
-
-/** 普通视图的消息分组（U-VIEW）：统一事件 → 聊天式消息块。
- * tool_call 与其后的 tool_result 配对一个条目；thinking 块独立可折叠；
- * start/exit 保持单行。纯函数供测试。 */
-export type MessageGroup =
-  | { kind: 'start'; text: string; fullText: string }
-  | { kind: 'exit'; text: string; failed: boolean }
-  | { kind: 'thinking'; text: string }
-  | { kind: 'text'; text: string }
-  | { kind: 'tool'; name: string; input: string; summary: string; isError: boolean; pendingResult?: boolean; toolId?: string }
-  | { kind: 'error'; text: string }
-  | { kind: 'raw'; stream: string; text: string }
-
-/**
- * F-TERM-212(3)：这些 flag 的**值**不是 prompt（model / resume 会话 /
- * output-format / mode / MCP 注入路径——与 harness.rs 描述符同源：pi 的
- * resume 是 --session、omp/claude 是 --resume/--session-id）。flag 值
- * 形如 --flag=value 时不占下一个参数位。
- */
-const PROMPT_VALUE_FLAGS = new Set([
-  '--model', '--mcp-config', '--settings', '--resume', '--session-id',
-  '--session', '--output-format', '--mode', '--format', '--list-models',
-])
-
-/** F-TERM-212(3)：argv 里的位置参数（不以 `-` 开头、且不是带值 flag 的
- * 值）——headless 的 prompt 是唯一的位置参数。 */
-const positionalArgs = (args: string[]): string[] => {
-  const out: string[] = []
-  let skipNext = false
-  for (const a of args) {
-    if (skipNext) {
-      skipNext = false
-      if (!a.startsWith('-')) continue // 带值 flag 的值：跳过
-    }
-    if (a.startsWith('-')) {
-      if (!a.includes('=')) skipNext = PROMPT_VALUE_FLAGS.has(a)
-      continue
-    }
-    out.push(a)
-  }
-  return out
-}
-
-/** F-TERM-210：普通视图启动行的缩略——程序名 + pid + prompt 开头（完整
- * argv 挂 fullText，可展开）。prompt 只在能确定时显示（位置参数，见
- * positionalArgs）——claude/pi 的 headless prompt 约 2300 字符，不缩略
- * 会占掉大半屏（§136）；无 prompt（交互式/续跑）时只显示程序名 + pid，
- * 不显示模型名、session ID 或路径。Raw 视图与 session_start 事件本身
- * 不受影响。 */
-const startHead = (program: string, args: string[], pid: number): string => {
-  const name = program.split('/').pop() ?? program
-  const prompt = positionalArgs(args).sort((a, b) => b.length - a.length)[0] ?? ''
-  if (prompt === '') return `▶ ${name} · pid ${pid}`
-  const head = prompt.split('\n')[0].slice(0, 60)
-  const clipped = head.length < prompt.length ? `${head}…` : head
-  return `▶ ${name} · pid ${pid} · ${clipped}`
-}
-
-
-/** 普通视图的轮次结构（U-VIEW2，对齐 dsh Turn 语义）：一轮 = 一段过程
- *（思考/工具/原始输出）+ 轮末回答（assistant_text）+ 可选用量。完成的轮
- * 折叠为摘要头（已思考 · N 次工具调用 · 用时——数据有就显示）；运行中
- * 轮平铺。session_start/exit 是轮外的顶层分隔行。纯函数供测试。 */
-export interface Turn {
-  /** 轮内过程与回答条目（MessageGroup 同构，含 text 终答） */
-  entries: MessageGroup[]
-  /** 过程行计数（thinking + tool） */
-  thinkingCount: number
-  toolCount: number
-  /** 首尾事件 ts 差（毫秒；事件缺 ts 时为 null——有就显示没有就空着） */
-  durationMs: number | null
-  /** 轮末用量（事件携带时） */
-  usage: { tokens?: number | null; cost?: number | null; scope?: 'message' | 'cumulative' } | null
-  /** 已收到 assistant_text（轮完成）——之后的事件开新轮 */
-  answered: boolean
-}
-
-export function groupTurns(events: TranscriptEvent[]): Turn[] {
-  const turns: Turn[] = []
-  let current: Turn = { entries: [], thinkingCount: 0, toolCount: 0, durationMs: null, usage: null, answered: false }
-  let firstTs: number | null = null
-  let lastTs: number | null = null
-  const sealTurn = () => {
-    if (current.entries.length === 0) {
-      return // 空轮不产出
-    }
-    current.durationMs =
-      firstTs !== null && lastTs !== null && lastTs >= firstTs ? lastTs - firstTs : null
-    turns.push(current)
-    current = { entries: [], thinkingCount: 0, toolCount: 0, durationMs: null, usage: null, answered: false }
-    firstTs = null
-    lastTs = null
-  }
-  for (const event of events) {
-    // 已答轮的延后封口（dsh 时序：usage 在回答之后到达，须归入本轮）——
-    // 新过程/新回答事件才真正开新轮。先于 ts 记账：新轮首事件的时间戳
-    // 不得污染上一轮时长。
-    if (
-      current.answered &&
-      (event.kind === 'assistant_thinking' ||
-        event.kind === 'tool_call' ||
-        (event.kind === 'assistant_text' && current.entries.some(e => e.kind === 'text')))
-    ) {
-      sealTurn()
-    }
-    const ts = Number(event.ts)
-    if (Number.isFinite(ts) && ts > 0) {
-      if (firstTs === null) firstTs = ts
-      lastTs = ts
-    }
-    // start/exit 是顶层分隔：封当前轮后单独成块（不进 Turn）
-    if (event.kind === 'session_start' || event.kind === 'exit') {
-      sealTurn()
-      current.entries.push(
-        event.kind === 'session_start'
-          ? {
-              kind: 'start',
-              // F-TERM-210：默认缩略行；fullText 是完整 argv（展开显示）
-              text: startHead(event.program, event.args, event.pid),
-              fullText: `▶ ${event.program} ${event.args.join(' ')} · pid ${event.pid}`,
-            }
-          : {
-              kind: 'exit',
-              text: `■ ${event.status}${event.code !== null ? ` · code ${event.code}` : ''}${event.killReason ? ` · ${event.killReason}` : ''} · ${(event.durationMs / 1000).toFixed(1)}s`,
-              failed: event.status === 'failed',
-            },
-      )
-      current.answered = true // 分隔块独立成「轮」展示（不折叠）
-      sealTurn()
-      continue
-    }
-    switch (event.kind) {
-      case 'assistant_text':
-        current.entries.push({ kind: 'text', text: event.text })
-        current.answered = true
-        break
-      case 'assistant_thinking':
-        current.thinkingCount += 1
-        current.entries.push({ kind: 'thinking', text: event.text })
-        break
-      case 'tool_call': {
-        current.toolCount += 1
-        const input = JSON.stringify(event.input ?? {})
-        current.entries.push({
-          kind: 'tool',
-          name: event.name,
-          input,
-          summary: '',
-          isError: false,
-          pendingResult: true,
-          // F-TERM-201：记下工具 ID，结果按 ID 配对（并行多工具不错位）
-          toolId: event.toolId,
-        })
-        break
-      }
-      case 'tool_result': {
-        // F-TERM-201：结果带 toolId 时按 ID 配对（一轮并行多个工具时结果
-        // 可能乱序，按顺序猜会错位）；无 ID 时保留既有行为——配对到本轮
-        // 最后一个待结果工具。F-TERM-207(2)：带 ID 但配不上（流截断/跨轮
-        // 残留）时**不得回退**顺序配对——错配比不配更糟，独立 raw 呈现。
-        // F-TERM-208：配不上时先查已封口的轮（结果晚到、轮已被文本封口；
-        // 子 agent 场景实测：Agent 工具的结果在内联文本/子工具之后的轮里
-        // 才回来），仍配不上才独立 raw
-        const entries = [...current.entries].reverse()
-        type ToolGroup = Extract<MessageGroup, { kind: 'tool' }>
-        const tools = entries.filter((g): g is ToolGroup => g.kind === 'tool')
-        const byId = (list: ToolGroup[]): ToolGroup | undefined =>
-          list.find(g => g.toolId === event.toolId && g.pendingResult)
-        // F-TERM-212(2)：封口轮的候选只在带 ID 且当前轮配不上时才构建
-        //（无 ID 的 harness 不付这份遍历开销，行为不变）
-        const sealedById = (): ToolGroup | undefined =>
-          byId(
-            [...turns]
-              .reverse()
-              .flatMap(t => [...t.entries].reverse())
-              .filter((g): g is ToolGroup => g.kind === 'tool'),
-          )
-        const pending: ToolGroup | undefined =
-          event.toolId !== undefined
-            ? byId(tools) ?? sealedById()
-            : tools.find(g => g.pendingResult)
-        if (pending) {
-          pending.summary = event.summary
-          pending.isError = event.isError
-          pending.pendingResult = false
-        } else {
-          current.entries.push({ kind: 'raw', stream: 'stdout', text: `↳ ${event.summary}` })
-        }
-        break
-      }
-      case 'usage':
-        current.usage = { tokens: event.tokens ?? null, cost: event.cost ?? null, scope: event.scope }
-        break
-      case 'error':
-        current.entries.push({ kind: 'error', text: `⚠ ${event.message}` })
-        break
-      default: {
-        // raw 行：JSON 形状（旧数据/未解析流）不进普通视图——Raw 视图
-        // 才是它的归属地；纯文本（echo 输出等）正常显示
-        const line = (event as { text: string }).text ?? ''
-        if (!line.trimStart().startsWith('{')) {
-          current.entries.push({
-            kind: 'raw',
-            stream: (event as { stream: string }).stream ?? 'stdout',
-            text: line,
-          })
-        }
-        break
-      }
-    }
-  }
-  sealTurn()
-  return turns
-}
+import {
+  ROW_HEIGHT_PX, IDLE_RECHECK_MS, shouldFollow, visibleRange, isIdle,
+  flattenEvents, groupTurns, usageLabel, prettyJson, firstLine, type TranscriptLine, type MessageGroup,
+} from '../../desktop-shared/transcript'
+export * from '../../desktop-shared/transcript'
 
 interface Props {
   agent: AgentRecord | null
+  /** 默认显示最新执行；切换历史时不能沿用 agent 的实时状态。 */
+  viewedExec?: ExecRecord
   events: TranscriptEvent[]
   /** 本 exec 已认领项数（两段式确认文案的 N；未知为 null） */
   claimed?: number | null
@@ -388,6 +59,7 @@ interface Props {
 
 export function TranscriptView({
   agent,
+  viewedExec,
   events,
   claimed = null,
   onStopAgent,
@@ -409,7 +81,10 @@ export function TranscriptView({
   // 求值会让「长时间无输出」在 60s 静默场景永不出现——live 期间用 interval
   // 定期 bump（cleanup 与 live 翻转时清理）。
   const [nowTick, setNowTick] = useState(() => Date.now())
-  const live = agent !== null && agent.attachment === 'live' && (agent.status === 'running' || agent.status === 'starting')
+  const latest = agent?.execs.find(e => e.execId === agent.lastExecId) ?? agent?.execs.at(-1)
+  const exec = viewedExec ?? latest
+  const historical = exec?.execId !== latest?.execId
+  const live = !historical && agent?.attachment === 'live' && (agent.status === 'running' || agent.status === 'starting')
   useEffect(() => {
     if (!live) return
     const timer = setInterval(() => setNowTick(Date.now()), IDLE_RECHECK_MS)
@@ -469,11 +144,8 @@ export function TranscriptView({
   const slice = lines.slice(range.start, range.end)
   // F-TERM-169：失败详情——行内单行截断后关键内容看不到（model_not_found、
   // 「重新派发」的操作提示都被截掉），详情面板要给完整 failureDetail
-  //（行内 title 悬停保留）。取最新 exec 的记录值，换行原样呈现。
-  const failureDetail =
-    agent !== null && agent.status === 'failed'
-      ? [...agent.execs].reverse().find(e => e.failureDetail != null)?.failureDetail ?? null
-      : null
+  //（行内 title 悬停保留）。只取当前查看的 exec 的记录值，换行原样呈现。
+  const failureDetail = historical || agent.status === 'failed' ? exec?.failureDetail ?? null : null
 
   return (
     <div className="transcript-view">
@@ -482,13 +154,15 @@ export function TranscriptView({
       <div className="t-header">
         <div className="t-header-main">
           <span className="agent-name">{agentDisplayName(agent)}</span>
-          <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>
+          {historical
+            ? <span className="chip agent-status">历史记录</span>
+            : <span className={`chip agent-status st-${agent.status}`}>{agent.status}</span>}
           {origin}
           <span className="row-spacer" />
           {/* F-EXEC-5：orphan（不受控、pid 存活）不可续跑——append 会把
               attachment 覆盖回 Live 丢失追踪；指路「请先强制终止」（入口在
               左侧列表行的「强制终止」按钮）。 */}
-          {!live && agent.attachment === 'orphan' && (
+          {!historical && !live && agent.attachment === 'orphan' && (
             <span
               className="orphan-badge"
               title="执行进程已丢失、harness 仍在运行：请先在列表中强制终止该 agent，再重新派发"
@@ -739,9 +413,7 @@ function NormalTranscriptView({ events, live, harness }: { events: TranscriptEve
                   <div className="msg-row msg-usage">
                     <span className="msg-icon"><IconBolt /></span>
                     <span className="msg-text-body">
-                      {harness === 'codex' && turn.usage.scope === 'cumulative' ? '会话累计用量' : '本轮用量'}
-                      {turn.usage.tokens != null ? ` · ${turn.usage.tokens.toLocaleString()} tok` : ''}
-                      {turn.usage.cost != null ? ` · $${turn.usage.cost.toFixed(4)}` : ''}
+                      {usageLabel(turn.usage, harness)}
                     </span>
                   </div>
                 ) : null}
@@ -753,19 +425,6 @@ function NormalTranscriptView({ events, live, harness }: { events: TranscriptEve
       </div>
     </div>
   )
-}
-
-function prettyJson(input: string): string {
-  try {
-    return JSON.stringify(JSON.parse(input), null, 2)
-  } catch {
-    return input
-  }
-}
-
-function firstLine(text: string): string {
-  const line = text.split('\n')[0] ?? ''
-  return line.length > 80 ? `${line.slice(0, 80)}…` : line
 }
 
 function TranscriptRow({ line, top }: { line: TranscriptLine; top: number }) {
