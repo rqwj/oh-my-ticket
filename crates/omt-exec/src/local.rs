@@ -288,7 +288,7 @@ pub fn policy_show(ctx: &Ctx) -> Result<Value, Problem> {
 /// §49「MCP 的 homeId 也按路径匹配」：路径匹配（及随后的按路径声明）是
 /// CLI 专属——MCP 的 `homeId` 出现路径形态（含路径分隔符）直接 INVALID_INPUT，
 /// 不再尝试按规范路径解析到已服务的 home。
-fn resolve_home(
+pub(crate) fn resolve_home(
     ctx: &Ctx,
     origin: LaunchOrigin,
     args: &Value,

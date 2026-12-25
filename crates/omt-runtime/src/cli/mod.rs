@@ -12,6 +12,8 @@
 //! - Ctrl-C during a call cancels it ($/cancelRequest semantics apply
 //!   server-side; the CLI aborts its socket read and exits 130).
 
+mod github;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,6 +54,20 @@ ONLINE VERBS (connect to the serving daemon; enrollment is persisted at
   daemon-start
   daemon-stop
   daemon-status
+
+GITHUB (explicit --home PATH|ID, local operator only, reads via gh on github.com):
+  github state
+  github configure OWNER/REPO --parent STORY_ID --code-dir DIR [--confirm]
+      Confirmation opts this home into schema v5. Older versions cannot open it.
+  github disable OWNER/REPO [--confirm]
+  github preview OWNER/REPO#42 [--parent STORY_ID | --ticket TICKET_ID]
+  github preview --ticket TICKET_ID
+      A GitHub.com Issue URL also works. Check the action and receipt, then use:
+  github create OWNER/REPO#42 [--parent STORY_ID] --confirm RECEIPT
+  github attach OWNER/REPO#42 --ticket TICKET_ID --confirm RECEIPT
+  github accept --ticket TICKET_ID --confirm RECEIPT
+  github unlink --ticket TICKET_ID [--confirm]
+  github localize --ticket TICKET_ID --stdin [--confirm]   (JSON title and body)
 
 LOCAL TOOLS (no daemon round-trip for reads; launches obey <runtime-dir>/exec/policy.json):
   harness list
@@ -113,7 +129,7 @@ fn real_run_with(local: Option<&dyn crate::local_tools::LocalTools>) -> i32 {
     let local_verb = split_globals(&args)
         .ok()
         .and_then(|split| split.rest.first().cloned())
-        .is_some_and(|verb| verb == "harness" || verb == "exec");
+        .is_some_and(|verb| matches!(verb.as_str(), "harness" | "exec" | "github"));
     if !local_verb {
         // Arm SIGINT/SIGTERM handling: the wake closure flips CANCELED and
         // shuts the active socket down so a blocked call aborts promptly.
@@ -380,8 +396,20 @@ fn dispatch_args(
         "reindex" => offline_reindex(&split.globals, rest.make_contiguous()),
         "doctor" => offline_doctor(&split.globals, rest.make_contiguous()),
         "takeover" => offline_takeover(&split.globals, rest.make_contiguous()),
-        // 子项目 2（A5）：本地工具族动词（harness / exec）。lib 只解析与转发；
+        // 子项目 2（A5）：本地工具族动词（harness / exec / github）。lib 只解析与转发；
         // 实现由 `omt` 二进制经 real_run_code_with 注入（Q-1 / KD-E9）。
+        "github" => {
+            let local = local.ok_or_else(|| usage_err("GitHub 操作需要 omt CLI"))?;
+            let args = github::parse(&split.globals, rest.make_contiguous())?;
+            let result = local
+                .call(
+                    crate::local_tools::LocalCaller::Cli,
+                    "github/operator",
+                    args,
+                )
+                .map_err(CliError::Problem)?;
+            github::print_result(result, split.globals.json)
+        }
         "harness" | "exec" => {
             let local = local.ok_or_else(|| usage_err("本地工具族只在 omt 二进制中可用"))?;
             let mut argv = vec![verb.clone()];

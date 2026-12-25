@@ -109,6 +109,13 @@ impl LocalTools for LocalImpl {
 
     fn call(&self, caller: LocalCaller, tool: &str, args: Value) -> Result<Value, Problem> {
         let ctx = &self.ctx;
+        // This entry point is intentionally absent from the MCP tool registry.
+        if tool == "github/operator" {
+            if caller != LocalCaller::Cli || actor_from_argv().is_some() {
+                return Err(Problem::new("FORBIDDEN", "GitHub 操作只允许本机用户发起"));
+            }
+            return omt_exec::github::operator::call(ctx, args);
+        }
         // 每次调用都重新校验（KTD6）：agent 记录与会话存活状态会变，启动时
         // 的一次性判定不够。
         let master = if matches!(tool, "exec/start" | "exec/stop") {
