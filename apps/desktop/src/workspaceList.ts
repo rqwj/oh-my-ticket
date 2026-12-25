@@ -86,8 +86,9 @@ export function workspaceColor(path: string): string {
 /**
  * 首次迁移（KTD14）：daemon 已打开的 home 在前，known-homes 里 open 且尚未
  * 收录的条目随后（homeId 用 lastHomeId——它是历史值，声明后可能轮换，由
- * selectWorkspace 回写）。按 path 去重；known 条目的 missing 不拦 open
- * （open 即 daemon 已持有），路径失效由读侧的 missingPaths 标记。
+ * selectWorkspace 回写）。按路径去重，已收录的当前 home 也按 id 排除
+ * known-homes 中的路径别名。known 条目的 missing 不拦 open（open 即
+ * daemon 已持有），路径失效由读侧的 missingPaths 标记。
  */
 export function migrateWorkspaces(
   homes: HomeInfo[],
@@ -102,9 +103,11 @@ export function migrateWorkspaces(
     out.push({ path, homeId, name: workspaceNameOf(path, homeDir) })
   }
   for (const home of homes) add(home.path ?? '', home.homeId)
+  const openIds = new Set(out.map(home => home.homeId))
   for (const known of knownHomes) {
-    if (!known.open) continue
-    add(known.path, known.lastHomeId ?? '')
+    const homeId = known.lastHomeId ?? ''
+    if (!known.open || openIds.has(homeId)) continue
+    add(known.path, homeId)
   }
   return out
 }

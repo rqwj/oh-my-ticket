@@ -1,23 +1,7 @@
-# Release pipeline (plan U11 / R19, KD1, KD5, R21): a pushed v* tag produces
-# the trusted facts on GitHub Releases AND the npm distribution surfaces —
-# macOS arm64 binaries as tar.gz + SHA256SUMS (job 1), the Tauri desktop
-# bundle .app/.dmg (job 2), npm platform packages filled from the same
-# release artifacts (job 3), and the oh-my-ticket DSH plugin package built
-# from a pinned deepseek-harness checkout, attached to the release and
-# published (job 4).
-#
-# Version lockstep (KTD1 unification): the tag, the Cargo workspace version
-# and every package.json / tauri.conf.json carry the SAME number — jobs 1
-# and 4 both verify it; `pnpm sync-version` is the single entry point that
-# keeps them aligned.
-#
-# Supply-chain hygiene (KTD8): third-party actions are referenced by tag for
-# bootstrap; policy is to pin every third-party action to an immutable commit
-# SHA before stable distribution use. No curl|bash steps anywhere; checksums
-# are always emitted by scripts/assemble-release-archive.sh; permissions are
-# least-privilege (contents:write only where assets are uploaded, tag push
-# only — no pull_request_target).
-
+# A v* tag assembles a verified macOS release. The draft remains private
+# until the two desktops, CLI/daemon and DSH archive are all present.
+# Publish the npm platform package before the plugin, using those exact bits.
+# Pin actions to commits. Never give build/test steps an npm publishing token.
 name: Release
 
 on:
@@ -27,30 +11,51 @@ on:
 permissions:
   contents: read
 
+concurrency: release-${{ github.ref }}
+
 jobs:
   binary-assets:
-    name: binaries (aarch64-apple-darwin)
+    name: binaries and NSH (aarch64-apple-darwin)
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
     runs-on: macos-latest
     permissions:
+      actions: read # require successful main CI on this exact commit
       contents: write # attach assets to the GitHub Release
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Require successful main CI before staging a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          result="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" --jq '.workflow_runs[0].conclusion')"
+          if [ "$result" != success ]; then
+            echo "::error::No successful main CI for $sha. Rerun after the checks pass."
+            exit 1
+          fi
 
-      - name: Verify tag matches workspace version (KTD1)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Verify tag and all product versions
         run: |
           version="$(bash scripts/assemble-release-archive.sh --print-version)"
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version v${version} (root Cargo.toml [workspace.package])"
             exit 1
           fi
+          node scripts/sync-version.mjs
+          git diff --exit-code -- package.json apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json apps/desktop-nsh/nsh.json
           echo "tag ok: ${GITHUB_REF_NAME} == v${version}"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin
 
       - name: Build release binaries
-        run: cargo build --release --target aarch64-apple-darwin -p omt-runtime --bin omt-daemon --bin omt
+        run: cargo build --release --locked --target aarch64-apple-darwin -p omt-runtime --bin omt-daemon --bin omt
 
       - name: Assemble archive + SHA256SUMS (ad-hoc codesign inside)
         run: bash scripts/assemble-release-archive.sh --target aarch64-apple-darwin --out-dir dist/release
@@ -60,8 +65,15 @@ jobs:
           smoke="$(mktemp -d)"
           tar -xzf dist/release/*.tar.gz -C "$smoke"
           "$smoke"/*/omt --version
+          echo "OMT_NSH_SIDECARS=$smoke/omt-aarch64-apple-darwin-$GITHUB_REF_NAME" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v5
+      - run: bash scripts/setup-nsh-ci.sh
+      - name: Package and test the NSH app from the release sidecars
+        run: |
+          node apps/desktop-nsh/desktop.mjs package
+          (cd apps/desktop-nsh/target/package && shasum -a 256 -c *.zip.sha256)
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: release-binaries-${{ github.ref_name }}
           path: |
@@ -69,14 +81,24 @@ jobs:
             dist/release/SHA256SUMS
           if-no-files-found: error
 
-      - name: Attach assets to GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: |
-            dist/release/*.tar.gz
-            dist/release/SHA256SUMS
-          fail_on_unmatched_files: true
+      - name: Stage CLI and NSH assets in a draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" --json databaseId >/dev/null 2>&1; then
+            notes="docs/releases/$tag.md"
+            if [ -f "$notes" ]; then
+              gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$notes"
+            else
+              gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+            fi
+          fi
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+          echo "release_id=$(gh release view "$tag" --json databaseId --jq .databaseId)" >> "$GITHUB_OUTPUT"
+          gh release upload "$tag" --clobber dist/release/*.tar.gz dist/release/SHA256SUMS \
+            apps/desktop-nsh/target/package/*.app.zip apps/desktop-nsh/target/package/*.app.zip.sha256
 
   desktop-bundle:
     name: desktop bundle (.app/.dmg)
@@ -85,14 +107,12 @@ jobs:
     permissions:
       contents: write # tauri-action uploads bundles to the same Release
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Signing/notarization is opt-in (KTD5). The secrets MUST NOT be passed
       # through job env directly: an unset secret expands to an EMPTY STRING,
-      # and tauri-bundler treats a present-but-empty APPLE_SIGNING_IDENTITY as
-      # an explicit identity (codesign: "no identity found"). Only a fully
-      # ABSENT variable triggers the bundler's ad-hoc path, so inject via
-      # $GITHUB_ENV solely when the identity is non-empty.
+      # and an empty identity is invalid. Leave the explicit ad-hoc identity
+      # in tauri.conf.json in effect unless a real identity is configured.
       - name: Configure signing mode
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -114,7 +134,7 @@ jobs:
 
       # KD5/R12: the desktop sidecar embeds exactly this Release's daemon
       # build, staged under the externalBin target-triple name.
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: release-binaries-${{ github.ref_name }}
           path: dist/release
@@ -124,63 +144,156 @@ jobs:
           stage="apps/desktop/src-tauri/binaries"
           mkdir -p "$stage"
           tmp="$(mktemp -d)"
+          (cd dist/release && shasum -a 256 -c SHA256SUMS)
           tar -xzf dist/release/*.tar.gz -C "$tmp"
           cp "$tmp"/*/omt-daemon "$stage/omt-daemon-aarch64-apple-darwin"
           cp "$tmp"/*/omt "$stage/omt-aarch64-apple-darwin"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
       - name: Build desktop bundle and attach to the same release
-        uses: tauri-apps/tauri-action@v1
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
           args: --target aarch64-apple-darwin
-          tagName: ${{ github.ref_name }}
-          releaseName: ${{ github.ref_name }}
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.binary-assets.outputs.release_id }}
+
+      - name: Check the app signature and embedded sidecars before promotion
+        run: |
+          app="target/aarch64-apple-darwin/release/bundle/macos/Oh My Ticket.app"
+          codesign --verify --strict --deep "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${GITHUB_REF_NAME#v}"
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            tmp="$(mktemp -d)"
+            tar -xzf dist/release/*.tar.gz -C "$tmp"
+            for bin in omt omt-daemon; do
+              cmp "$tmp"/*/"$bin" "$app/Contents/MacOS/$bin"
+            done
+          fi
+
+  plugin-asset:
+    name: DSH plugin archive
+    runs-on: macos-latest
+    needs: binary-assets
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # Version lockstep gate (KTD1): tag == Cargo workspace == plugin package.
+      - name: Verify tag matches product version
+        run: |
+          version="$(bash scripts/assemble-release-archive.sh --print-version)"
+          pkg="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ] || [ "${pkg}" != "${version}" ]; then
+            echo "::error::version lockstep broken — tag ${GITHUB_REF_NAME}, workspace v${version}, plugin package ${pkg}; run pnpm sync-version and re-tag"
+            exit 1
+          fi
+          echo "tag ok: ${GITHUB_REF_NAME} == workspace v${version} == plugin ${pkg}"
+
+      # pnpm test auto-builds the debug daemon through the fixture (cargo),
+      # so the unit suite doubles as a compile gate on the release tag.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # Prebuild the debug daemon OUTSIDE the test hooks (see ci.yml node
+      # job): fixture-time cargo builds blow the 10 s hookTimeout on a
+      # fresh runner and starve sibling workers' event windows.
+      - name: Prebuild debug daemon
+        run: pnpm build:daemon
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Build host + client bundles
+        run: pnpm build
+
+      - name: Pack and verify contents
+        id: pack
+        run: |
+          npm pack
+          tgz="dsh-oh-my-ticket-$(node -p "require('./package.json').version").tgz"
+          test -f "$tgz"
+          for entry in package/lib/index.js package/lib/client.js package/cordis.patch.yml; do
+            tar -tzf "$tgz" "$entry" >/dev/null || { echo "::error::$entry missing from $tgz"; exit 1; }
+          done
+          echo "sha256=$(shasum -a 256 "$tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the verified package to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --clobber dsh-oh-my-ticket-*.tgz
+
+  publish-release:
+    name: Publish complete GitHub Release
+    needs: [binary-assets, desktop-bundle, plugin-asset]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Require all release assets on this draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.binary-assets.outputs.release_id }}
+          DSH_SHA256: ${{ needs.plugin-asset.outputs.sha256 }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft,tagName,assets > "$RUNNER_TEMP/draft.json"
+          node scripts/verify-release-assets.mjs "$RUNNER_TEMP/draft.json" "$GITHUB_REF_NAME" "$RELEASE_ID" "$DSH_SHA256"
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
 
   npm-platform-packages:
     name: npm platform packages
     runs-on: macos-latest
-    needs: binary-assets
+    needs: publish-release
     # Fills the platform-package templates under npm/platform-packages/
     # (R21: packages are a thin DSH fallback filled from Release artifacts).
     env:
       # Same skip philosophy as code signing (KTD5): without the token the job
       # still fills and pack-verifies every package, then skips publishing
       # with an explicit notice — nothing hard-fails on the missing secret.
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # U13 ratification: no workspace install here — template filling,
-      # npm pack verification, and publishing are pure npm CLI work, and a
-      # frozen root install cannot resolve the @oh-my-ticket/* optional
-      # dependencies before THIS job publishes them for the first time
-      # (chicken-and-egg). setup-node still pins Node and wires the npm
-      # registry for NODE_AUTH_TOKEN below.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org/
 
       # Same-source binaries as job1 (KD5): download its artifact, verify the
       # checksums, then fill every package template with its triple's binaries.
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: release-binaries-${{ github.ref_name }}
           path: dist/release
@@ -217,8 +330,7 @@ jobs:
             fi
             mkdir -p "${pkg_dir}bin"
             cp "$src/omt-daemon" "$src/omt" "${pkg_dir}bin/"
-            # Platform packages carry this tag's product version (R22 dual
-            # track: npm root package stays independent).
+            # Publish the same workspace version across all surfaces.
             (cd "$pkg_dir" && npm version "$version" --allow-same-version --no-git-tag-version)
             FILLED="${FILLED} ${name}"
             echo "filled ${name} ← aarch64-apple-darwin"
@@ -232,11 +344,11 @@ jobs:
           done
 
       - name: Notice — publish skipped (NPM_TOKEN unset)
-        if: env.NPM_TOKEN == ''
+        if: env.HAS_NPM_TOKEN != 'true'
         run: echo "::notice::NPM_TOKEN is not configured — npm publish skipped cleanly; pack verification above still ran"
 
       - name: Publish platform packages
-        if: env.NPM_TOKEN != ''
+        if: env.HAS_NPM_TOKEN == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -256,91 +368,35 @@ jobs:
   npm-dsh-plugin:
     name: npm package (DSH plugin)
     runs-on: macos-latest
-    # Serialize AFTER the platform package publish: the plugin pins
-    # @oh-my-ticket/darwin-arm64@<same version> as an optionalDependency, and
-    # publishing it before its daemon exists on npm would let consumers
-    # silently skip the optional dep in the race window. Failure coupling is
-    # deliberate — never ship a plugin whose pinned daemon is missing.
-    needs: npm-platform-packages
-    permissions:
-      contents: write # attach the packed tgz to the GitHub Release
+    needs: [npm-platform-packages, plugin-asset]
     env:
-      # Same skip philosophy as job 3 (KTD5): without the token the job still
-      # builds, packs and attaches — only publishing is skipped, with notice.
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v5
-
-      # Version lockstep gate (KTD1): tag == Cargo workspace == plugin package.
-      - name: Verify tag matches product version
-        run: |
-          version="$(bash scripts/assemble-release-archive.sh --print-version)"
-          pkg="$(node -p "require('./package.json').version")"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ] || [ "${pkg}" != "${version}" ]; then
-            echo "::error::version lockstep broken — tag ${GITHUB_REF_NAME}, workspace v${version}, plugin package ${pkg}; run pnpm sync-version and re-tag"
-            exit 1
-          fi
-          echo "tag ok: ${GITHUB_REF_NAME} == workspace v${version} == plugin ${pkg}"
-
-      # pnpm test auto-builds the debug daemon through the fixture (cargo),
-      # so the unit suite doubles as a compile gate on the release tag.
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org/
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      # Prebuild the debug daemon OUTSIDE the test hooks (see ci.yml node
-      # job): fixture-time cargo builds blow the 10 s hookTimeout on a
-      # fresh runner and starve sibling workers' event windows.
-      - name: Prebuild debug daemon
-        run: pnpm build:daemon
-
-      - name: Unit tests
-        run: pnpm test
-
-      - name: Build host + client bundles
-        run: pnpm build
-
-      - name: Pack and verify contents
+      - name: Retrieve the exact DSH package from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DSH_SHA256: ${{ needs.plugin-asset.outputs.sha256 }}
         run: |
-          npm pack
-          tgz="dsh-oh-my-ticket-$(node -p "require('./package.json').version").tgz"
-          test -f "$tgz"
-          for entry in package/lib/index.js package/lib/client.js package/cordis.patch.yml; do
-            tar -tzf "$tgz" "$entry" >/dev/null || { echo "::error::$entry missing from $tgz"; exit 1; }
-          done
-          echo "packed $tgz"
-
-      - name: Attach package to the GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: dsh-oh-my-ticket-*.tgz
-          fail_on_unmatched_files: true
-
+          tgz="dsh-oh-my-ticket-${GITHUB_REF_NAME#v}.tgz"
+          gh release download "$GITHUB_REF_NAME" --pattern "$tgz"
+          echo "$DSH_SHA256  $tgz" | shasum -a 256 -c -
+          tar -xOf "$tgz" package/package.json | cmp - package.json
       - name: Notice — publish skipped (NPM_TOKEN unset)
-        if: env.NPM_TOKEN == ''
-        run: echo "::notice::NPM_TOKEN is not configured — npm publish skipped cleanly; build, tests, pack and release attachment above still ran"
-
-      - name: Publish the DSH plugin package
-        if: env.NPM_TOKEN != ''
+        if: env.HAS_NPM_TOKEN != 'true'
+        run: echo "::notice::NPM_TOKEN is not configured — npm publish skipped"
+      - name: Publish the verified DSH tarball
+        if: env.HAS_NPM_TOKEN == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          spec="$(node -p "require('./package.json').name + '@' + require('./package.json').version")"
-          # Idempotent re-runs (same rationale as the platform packages job).
+          spec="dsh-oh-my-ticket@${GITHUB_REF_NAME#v}"
           if npm view "$spec" version --silent >/dev/null 2>&1; then
             echo "::notice::$spec already published — skipping (idempotent re-run)"
           else
-            npm publish
+            npm publish "dsh-oh-my-ticket-${GITHUB_REF_NAME#v}.tgz"
           fi

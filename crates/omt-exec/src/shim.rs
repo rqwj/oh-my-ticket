@@ -7,7 +7,8 @@
 //! **约束（review F1）**：shim 绝不能运行在 `omt` CLI 的信号屏蔽之下——CLI 的
 //! `signal::install` 会在所有线程屏蔽 SIGTERM/SIGINT 并由 sigwait 线程消费，
 //! 本模块的处理函数将永远收不到信号。CLI 必须在安装信号处理**之前**分派
-//! `exec-shim`（见 Task 8 Step 6）。
+//! `exec-shim`（见 Task 8 Step 6）；屏蔽字还会从发起方继承（`omt mcp` 派发），
+//! 所以 `install_stop_handler` 必须自行解除（F-TERM-154）。
 //!
 //! home 保活（review F5）：desktop 关闭后没有别的面访问 workspace home，静默
 //! idleQuietMs 后会被 daemon 关闭，harness 经 `omt mcp` 的认领 / 汇报随之失败
@@ -108,6 +109,14 @@ fn install_stop_handler() {
             libc::SIGINT,
             on_stop_signal as *const () as libc::sighandler_t,
         );
+        // F-TERM-154：屏蔽字跨 fork/exec 继承——经 `omt mcp`（装了 sigwait）
+        // 派发的 shim 生来屏蔽 SIGTERM/SIGINT，处理函数永远收不到信号。这里
+        // 自行解除；harness 从 shim 继承，同样恢复默认。
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
     }
 }
 
@@ -297,18 +306,16 @@ fn run_inner(
     if spec.home_id != home_id || spec.agent_id != agent_id || spec.exec_id != exec_id {
         return Err("spec 与命令行参数不一致".into());
     }
-    let plan = omt_harness::harness::resolve_launch(runtime_dir, &spec.harness)?;
-    let prompt_file =
-        omt_harness::harness::prompt_file_path(&agent_dir, exec_id, plan.prompt_channel);
-    let args = omt_harness::harness::compose_launch_args(
-        &plan,
-        spec.unattended,
-        &spec.prompt,
-        prompt_file.as_deref(),
-        spec.model.as_deref(),
-        spec.resume_session.as_deref(),
-    );
-    let env_additions = plan.sanitized_env();
+    // Codex's authenticated supervisor resolves its plan exactly once, after
+    // login-shell startup, and applies that same snapshot to both children.
+    let plan = if spec.harness == "codex" && spec.mode.is_interactive() {
+        None
+    } else {
+        Some(omt_harness::harness::resolve_launch(
+            runtime_dir,
+            &spec.harness,
+        )?)
+    };
     // §41：launcher 的 SIGTERM（身份落档失败）可能在这里之前就到了——不做
     // MCP 注入、不拉起 harness
     if opts.stop.load(Ordering::SeqCst) {
@@ -316,6 +323,29 @@ fn run_inner(
         return Ok(());
     }
     let cwd = crate::executor::workspace_root_of(&spec.home_path);
+
+    // KTD4：交互式 spec 走 PTY 宿主（KTD1–KTD3），不经管道执行内核；没有
+    // run 可认领，也不落 prompt 文件——argv 由 run_interactive 自行组装
+    //（KTD11：注入的附加参数要追加进 argv，故先 prepare 再 compose）
+    if let crate::spec::LaunchMode::Interactive { cols, rows } = spec.mode {
+        return run_interactive(
+            runtime_dir,
+            home_id,
+            agent_id,
+            exec_id,
+            &spec,
+            plan.as_ref(),
+            cwd,
+            cols,
+            rows,
+            keepalive,
+            opts,
+        );
+    }
+
+    let plan = plan.expect("headless launch resolves its plan in the shim");
+    let prompt_file =
+        omt_harness::harness::prompt_file_path(&agent_dir, exec_id, plan.prompt_channel);
     let mcp = crate::mcp_injection::prepare(
         &spec.omt_path,
         runtime_dir,
@@ -324,6 +354,19 @@ fn run_inner(
         exec_id,
         false,
     )?;
+    // U14：headless argv 同样并入 claude 的 MCP 注入参数（--mcp-config /
+    // --settings）——此前只有交互路径带（shim 的 spawn_args 漏接），子
+    // agent 拿不到 omt 工具
+    let mut args = omt_harness::harness::compose_launch_args(
+        &plan,
+        spec.unattended,
+        &spec.prompt,
+        prompt_file.as_deref(),
+        spec.model.as_deref(),
+        spec.resume_session.as_deref(),
+    );
+    args.extend(mcp.spawn_args().iter().cloned());
+    let env_additions = plan.sanitized_env();
     if let Some(path) = &prompt_file {
         if let Err(e) = std::fs::write(path, &spec.prompt) {
             let _ = crate::mcp_injection::release(runtime_dir, &mcp);
@@ -331,8 +374,18 @@ fn run_inner(
         }
     }
 
-    let manager = ExecutionManager::with_max_duration(Duration::from_secs(spec.max_duration_secs));
+    // KTD5：spec.maxDurationSecs 为 null（交互式不限时）时 watchdog 不启动
+    let manager =
+        ExecutionManager::with_max_duration(spec.max_duration_secs.map(Duration::from_secs));
     manager.set_lease_release(lease_releaser(
+        runtime_dir.to_path_buf(),
+        spec.home_path.clone(),
+        lease.clone(),
+        opts.lease_timeout,
+    ));
+    // F-TERM-146：worker 未认领判定的 run 快照探针——与租约释放同一连接
+    // 机制（TempGrant + run_bounded）、同一 lease_timeout 有界等待
+    manager.set_unclaimed_probe(unclaimed_probe(
         runtime_dir.to_path_buf(),
         spec.home_path.clone(),
         lease,
@@ -387,6 +440,351 @@ fn run_inner(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// KTD10：登录 shell 绝对路径（$SHELL；缺省 zsh——只影响承载 shell，env
+/// 现场取值不落盘）。
+fn login_shell() -> PathBuf {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/bin/zsh"))
+}
+
+/// 交互式 exec 的 jsonl 事件落盘（KTD4：session_start / exit 与管道路径
+/// 同构——envelope 携带 execId/seq/ts；本路径单写线程，取号无需加锁）。
+fn append_interactive_event(
+    events_log: &Path,
+    exec_id: &str,
+    seq: u64,
+    mut event: serde_json::Value,
+) {
+    use std::io::Write as _;
+    event["execId"] = serde_json::json!(exec_id);
+    event["seq"] = serde_json::json!(seq);
+    event["ts"] = serde_json::json!(agents::now_epoch_ms());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_log)
+    {
+        let _ = writeln!(file, "{event}");
+    }
+}
+
+/// Own one workspace reference (or one pair of Claude files) until the PTY
+/// host returns. Early errors, including opening the event log, must release it.
+struct InteractiveMcp<'a> {
+    runtime_dir: &'a Path,
+    exec_id: &'a str,
+    injection: crate::mcp_injection::McpInjection,
+}
+
+impl Drop for InteractiveMcp<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = crate::mcp_injection::release(self.runtime_dir, &self.injection) {
+            eprintln!(
+                "MCP 注入释放失败（exec {}）：{err}（残留由启动 sweep 兜底）",
+                self.exec_id
+            );
+        }
+    }
+}
+
+/// 交互式 exec 主体（KTD1–KTD3 / KTD10）：PTY 宿主承载 harness TUI，本函数
+/// 负责记录面——session_header/session_start 落盘、pid 归档（Starting →
+/// Running）、终态分类与单事务回写、exit 事件、MCP 释放。租约释放跳过：
+/// 交互式 exec 不带 run（KTD4；接管的 headless 租约已随原 exec 释放）。
+#[allow(clippy::too_many_arguments)]
+fn run_interactive(
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+    spec: &LaunchSpec,
+    plan: Option<&omt_harness::harness::LaunchPlan>,
+    cwd: PathBuf,
+    cols: u16,
+    rows: u16,
+    keepalive: Connector,
+    opts: &ShimOptions<'_>,
+) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let mcp = InteractiveMcp {
+        runtime_dir,
+        exec_id,
+        injection: crate::mcp_injection::prepare_with_role(
+            &spec.omt_path,
+            runtime_dir,
+            &cwd,
+            &spec.harness,
+            exec_id,
+            false,
+            spec.role == crate::agents::ExecRole::Master,
+        )?,
+    };
+
+    // KTD11/KTD21：交互 argv——不带无人值守/headless/json flag；恢复用
+    // spec.resume_session（U10 的恢复流程传最新 harnessSessionRef），全新
+    // 启动且 harness 支持时预分配会话 ID；主 agent 上下文按 KTD21 注入。
+    // F-TERM-35/78：会话基线先落 harnessSessionRef——全新启动写预分配的
+    // UUID；恢复 exec 写 resume_session 本身（hook 再不触发时第二次恢复
+    // 仍有句柄，不会静默新开空会话）。hook 上报后覆盖。
+    // U13：takeover 同样落基线（resume 句柄经此字段续命）；不预分配——
+    // takeover 必然带 resume_session（launch 侧已拒绝无会话的接管）。
+    let baseline_session: Option<String> = if plan
+        .is_some_and(|p| !p.session_prealloc_args.is_empty())
+        && spec.role != crate::agents::ExecRole::Worker
+    {
+        let value = match spec.resume_session.as_deref() {
+            Some(resumed) => resumed.to_string(),
+            None => omt_harness::harness::new_session_uuid(),
+        };
+        let _ =
+            crate::agents::set_harness_session_ref(runtime_dir, home_id, agent_id, exec_id, &value);
+        Some(value)
+    } else {
+        None
+    };
+    // compose 只在全新启动时用预分配参数（恢复形态走 --resume）
+    let prealloc = if spec.resume_session.is_none() {
+        baseline_session
+    } else {
+        None
+    };
+    let (program, args) = if spec.harness == "codex" {
+        // Configuration is resolved and validated only by the authenticated
+        // supervisor; no user configuration values cross this PTY boundary.
+        let args = vec![
+            "--runtime-dir".into(),
+            runtime_dir.display().to_string(),
+            "codex-master".into(),
+            home_id.into(),
+            agent_id.into(),
+            exec_id.into(),
+        ];
+        (spec.omt_path.clone(), args)
+    } else {
+        let plan = plan.expect("other interactive harnesses resolve their plan in the shim");
+        let system_prompt = (!plan.system_prompt_args.is_empty()
+            && spec.role == crate::agents::ExecRole::Master)
+            .then(|| omt_harness::harness::master_context_prompt(&cwd, home_id));
+        let args = omt_harness::harness::compose_interactive_args(
+            plan,
+            spec.model.as_deref(),
+            spec.resume_session.as_deref(),
+            prealloc.as_deref(),
+            mcp.injection.spawn_args(),
+            system_prompt.as_deref(),
+        );
+        (plan.program.clone(), args)
+    };
+    let env_additions = plan.map(|p| p.sanitized_env()).unwrap_or_default();
+
+    // jsonl 事件日志（与管道路径同构；argv 脱敏）
+    let events_log = layout::exec_file(
+        &layout::agent_dir(runtime_dir, home_id, agent_id)?,
+        exec_id,
+        layout::ExecFile::Jsonl,
+    );
+    let sanitized_args = omt_harness::sanitize::sanitize_args(&args);
+    {
+        use std::io::Write as _;
+        std::fs::create_dir_all(events_log.parent().expect("jsonl 有父目录"))
+            .map_err(|e| format!("create agent dir: {e}"))?;
+        let header = serde_json::json!({
+            "kind": "session_header",
+            "execId": exec_id,
+            "agentId": agent_id,
+            "nodeId": spec.node_id,
+            "runId": spec.run_id,
+            "harness": spec.harness,
+            "argv": sanitized_args,
+            "startedAt": agents::now_epoch_ms(),
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&events_log)
+            .map_err(|e| format!("create events log: {e}"))?;
+        writeln!(file, "{header}").map_err(|e| format!("write events header: {e}"))?;
+    }
+
+    // KTD10：环境现场组装——TERM/COLORTERM/LANG 兜底、执行面注入键、MCP
+    // 注入条目、descriptor 的交互 env（KTD11：claude 的 NO_FLICKER）；不伪
+    // 装 TERM_PROGRAM。值不进 spec/记录/日志。
+    let mut env: BTreeMap<String, String> = env_additions;
+    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("COLORTERM".into(), "truecolor".into());
+    if !env.contains_key("LANG") {
+        env.insert("LANG".into(), "en_US.UTF-8".into());
+    }
+    if let Some(plan) = plan {
+        env.extend(plan.interactive_env.clone());
+    }
+    env.insert("OMT_RUNTIME_DIR".into(), runtime_dir.display().to_string());
+    // KTD6：master 用独立身份 OMT_MASTER_EXEC=<homeId>/<agentId>/<execId>
+    // （不设 OMT_EXEC_ID——其 omt mcp 桥凭校验过的 master 身份暴露本地工具
+    // 并派发）；takeover 照常带 Q-12 的嵌套标记，闸门照拦。
+    if spec.role == crate::agents::ExecRole::Master {
+        env.insert(
+            "OMT_MASTER_EXEC".into(),
+            format!("{home_id}/{agent_id}/{exec_id}"),
+        );
+    } else {
+        env.insert("OMT_EXEC_ID".into(), exec_id.to_string());
+    }
+    if let Some((key, value)) = mcp.injection.env_entry() {
+        env.insert(key, value);
+    }
+
+    let screen_path = layout::exec_file(
+        &layout::agent_dir(runtime_dir, home_id, agent_id)?,
+        exec_id,
+        layout::ExecFile::Screen,
+    );
+    let spawn_spec = crate::pty_host::PtySpawnSpec {
+        shell: login_shell(),
+        program: program.clone(),
+        args,
+        env,
+        cwd,
+        cols,
+        rows,
+        cleanup_process_group: spec.harness == "codex",
+    };
+    let started = Instant::now();
+    let events_log_clone = events_log.clone();
+    let (home_cb, agent_cb, exec_cb) = (
+        home_id.to_string(),
+        agent_id.to_string(),
+        exec_id.to_string(),
+    );
+    let sanitized_args_cb = sanitized_args.clone();
+    let on_spawned = move |pid: u32| {
+        // P3-ACC-5：pid + 起始身份与 Starting → Running 同一事务落盘
+        let process_start_id = crate::executor::process_start_identity(pid).ok();
+        let _ = agents::mark_exec_spawned(
+            runtime_dir,
+            &home_cb,
+            &agent_cb,
+            &exec_cb,
+            pid,
+            process_start_id,
+        );
+        // F-TERM-136：登记**实际**交互 argv——注册时写的是 dispatch 的
+        // headless 形态（compose_launch_args），对交互 exec 是错的：不含
+        // 预分配会话/MCP 注入，反而带无人值守参数。spawn 后用 shim 组装
+        // 的 argv（已脱敏）覆盖。
+        let _ = agents::update_exec(runtime_dir, &home_cb, &agent_cb, &exec_cb, |e| {
+            e.binary_path = Some(program.display().to_string());
+            e.binary_args = sanitized_args_cb.clone();
+        });
+        append_interactive_event(
+            &events_log_clone,
+            &exec_cb,
+            0,
+            serde_json::json!({
+                "kind": "session_start",
+                "harness": spec.harness,
+                "program": program.display().to_string(),
+                "args": sanitized_args,
+                "cwd": spec.home_path.display().to_string(),
+                "pid": pid,
+            }),
+        );
+    };
+
+    // KTD12：长时间运行的主 agent 保持 workspace home 在 daemon 打开——
+    // 交互模式下 keepalive 照常运行（desktop 关闭后无人访问该 home）
+    let keepalive_done = Arc::new(AtomicBool::new(false));
+    let keeper = spawn_keepalive(
+        keepalive_every(runtime_dir),
+        spec.home_path.clone(),
+        home_id.to_string(),
+        keepalive.clone(),
+        keepalive_done.clone(),
+    );
+    let outcome = crate::pty_host::run_host(
+        &spawn_spec,
+        runtime_dir,
+        exec_id,
+        &screen_path,
+        opts.stop,
+        spec.max_duration_secs.map(Duration::from_secs),
+        None,
+        &on_spawned,
+    );
+    keepalive_done.store(true, Ordering::SeqCst);
+    if !join_bounded(keeper, KEEPER_JOIN_TIMEOUT) {
+        eprintln!("exec-shim {exec_id}: keepalive 线程未在界内退出，detach");
+    }
+    drop(mcp);
+    let outcome = outcome?;
+
+    // 终态分类（classify 的交互式对应：kill_reason > 外部信号 > 退出码；
+    // 交互式不做起动窗判定——TUI 可能长时间无输出）
+    let terminal = if let Some(reason) = outcome.kill_reason {
+        crate::executor::Terminal::Killed(reason)
+    } else if let Some(detail) = outcome.failed_detail {
+        crate::executor::Terminal::Failed(detail)
+    } else if spec.harness == "codex" && outcome.code != Some(0) {
+        crate::executor::Terminal::Failed(format!(
+            "Codex supervisor/TUI 退出失败（code {}）；请查看终端诊断",
+            outcome.code.unwrap_or(-1)
+        ))
+    } else {
+        crate::executor::Terminal::Exited(outcome.code.unwrap_or(-1))
+    };
+    let status = match terminal {
+        crate::executor::Terminal::Exited(_) => AgentRecordStatus::Exited,
+        crate::executor::Terminal::Failed(_) => AgentRecordStatus::Failed,
+        crate::executor::Terminal::Killed(_) => AgentRecordStatus::Killed,
+    };
+    let _ = agents::finalize_agent_exec(runtime_dir, home_id, agent_id, exec_id, |agent| {
+        agent.status = status;
+        agent.attachment = AgentAttachment::None;
+        let Some(exec) = agent.execs.iter_mut().find(|e| e.exec_id == exec_id) else {
+            return;
+        };
+        match &terminal {
+            crate::executor::Terminal::Exited(code) => exec.exit_code = Some(*code),
+            crate::executor::Terminal::Failed(detail) => exec.failure_detail = Some(detail.clone()),
+            crate::executor::Terminal::Killed(reason) => exec.kill_reason = Some(reason.key()),
+        }
+        // KTD18/R23：接管会话结束——omt 不自动改 ticket 状态，标记留给
+        // 桌面端弹裁决对话框（裁决完成或节点已删除后清除）
+        if spec.role == crate::agents::ExecRole::Takeover {
+            exec.pending_status_decision = true;
+        }
+    });
+    append_interactive_event(
+        &events_log,
+        exec_id,
+        1,
+        serde_json::json!({
+            "kind": "exit",
+            "status": match status {
+                AgentRecordStatus::Exited => "exited",
+                AgentRecordStatus::Failed => "failed",
+                AgentRecordStatus::Killed => "killed",
+                _ => "exited",
+            },
+            "code": match &terminal {
+                crate::executor::Terminal::Exited(code) => Some(*code),
+                _ => None,
+            },
+            "killReason": match &terminal {
+                crate::executor::Terminal::Killed(reason) => Some(reason.key()),
+                _ => None,
+            },
+            "durationMs": started.elapsed().as_millis() as u64,
+        }),
+    );
+    Ok(())
 }
 
 /// review F5：harness 存活期间保持 workspace home 打开。连接按需建立，失败就
@@ -490,6 +888,43 @@ fn lease_releaser(
     })
 }
 
+/// F-TERM-146：worker 未认领判定的 run 快照探针——与 [`lease_releaser`]
+/// 同一结构（确定性 principal 的 TempGrant 先建、connect 与 run/get 在
+/// run_bounded 内、三条路径统一 drop(grant)），受**同一个 lease_timeout**
+/// 约束（F-EXEC-10/F-EXEC-15 的有界等待不因新增查询被破坏）。失败返回
+/// Err——executor 侧据此保持 Exited，不因查询失败误判。
+fn unclaimed_probe(
+    runtime_dir: PathBuf,
+    home_path: PathBuf,
+    leaser: Leaser,
+    timeout: Duration,
+) -> crate::executor::UnclaimedProbe {
+    Arc::new(move |home_id: &str, run_id: &str, _exec_id: &str| {
+        let principal = format!("cli:{}", std::process::id());
+        match TempGrant::add(&runtime_dir, &principal) {
+            Err(err) => Err(err),
+            Ok(grant) => {
+                let bounded = {
+                    let leaser = leaser.clone();
+                    let home_path = home_path.clone();
+                    let home_id = home_id.to_string();
+                    let run_id = run_id.to_string();
+                    move || {
+                        let rpc = leaser(&home_path, &home_id)?;
+                        rpc(
+                            "run/get",
+                            serde_json::json!({"homeId": home_id, "runId": run_id}),
+                        )
+                    }
+                };
+                let result = run_bounded(bounded, timeout);
+                drop(grant);
+                result
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,7 +974,9 @@ mod tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();
@@ -572,6 +1009,75 @@ mod tests {
     /// 保活在单测里不连 daemon（保活间隔远大于测试时长，不会触发）。
     fn idle_keepalive() -> Connector {
         Arc::new(|_: &Path, _: &str| Err("keepalive not used in unit tests".to_string()))
+    }
+
+    #[test]
+    fn interactive_startup_failure_releases_only_its_workspace_injection() {
+        for fail_at_bind in [true, false] {
+            let (_tmp, runtime, mut spec) = rig("exit 1", None);
+            spec.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+            spec.role = agents::ExecRole::Master;
+            let dir = layout::agent_dir(&runtime, &spec.home_id, &spec.agent_id).unwrap();
+            spec.write(&layout::exec_file(&dir, &spec.exec_id, ExecFile::Spec))
+                .unwrap();
+            let workspace = spec.home_path.parent().unwrap();
+            let config = workspace.join(".pi/mcp.json");
+            let original = r#"{"mcpServers":{"local":{"command":"local-server"}}}"#;
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, original).unwrap();
+
+            // A directory at the socket or log path reliably fails before any child is spawned.
+            let (blocked_path, expected) = if fail_at_bind {
+                (
+                    crate::pty_host::socket_path(&runtime, &spec.exec_id),
+                    "bind pty socket",
+                )
+            } else {
+                (
+                    layout::exec_file(&dir, &spec.exec_id, ExecFile::Jsonl),
+                    "create events log",
+                )
+            };
+            std::fs::create_dir_all(blocked_path).unwrap();
+            // Also exercise the shared case. A double release would restore too soon.
+            let other = (!fail_at_bind).then(|| {
+                crate::mcp_injection::prepare(
+                    &spec.omt_path,
+                    &runtime,
+                    workspace,
+                    "pi",
+                    "exec-other",
+                    false,
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                execute(
+                    &runtime,
+                    &spec.home_id,
+                    &spec.agent_id,
+                    &spec.exec_id,
+                    recording_leaser(Default::default(), &runtime),
+                    idle_keepalive(),
+                ),
+                1
+            );
+            let agent = agents::get_agent(&runtime, &spec.home_id, &spec.agent_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(agent.status, AgentRecordStatus::Failed);
+            assert!(agent.execs[0]
+                .failure_detail
+                .as_deref()
+                .unwrap()
+                .contains(expected));
+            if let Some(other) = other {
+                assert_ne!(std::fs::read_to_string(&config).unwrap(), original);
+                crate::mcp_injection::release(&runtime, &other).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert!(!runtime.join("harness/pi-launchers/exec-s.sh").exists());
+        }
     }
 
     /// F-EXEC-10：run_bounded——阻塞超过上限的闭包在界内按 Err 返回；
@@ -674,6 +1180,74 @@ mod tests {
         );
         let n = calls.load(Ordering::SeqCst);
         assert!(n <= 5, "不得忙等连接 daemon：350ms 内连了 {n} 次");
+    }
+
+    #[test]
+    fn c4_codex_worker_appends_injection_after_first_and_resume_prompt() {
+        for resume in [None, Some("thread-existing")] {
+            let (tmp, runtime, mut spec) = rig("exit 0", None);
+            let capture = tmp.path().join("argv");
+            let fake = write_script(tmp.path(), "fake-codex", &format!(
+                "printf '%s\\n' \"$@\" > {}\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}'",
+                crate::mcp_injection::posix_single_quote(capture.to_str().unwrap())
+            ));
+            omt_harness::harness::upsert_config(
+                &runtime,
+                "codex",
+                omt_harness::harness::HarnessUserConfig {
+                    enabled: true,
+                    binary: omt_harness::harness::BinarySource::Manual {
+                        path: fake.display().to_string(),
+                    },
+                    extra_args: vec![],
+                    env: Default::default(),
+                },
+            )
+            .unwrap();
+            spec.harness = "codex".into();
+            spec.prompt = "C4-PROMPT".into();
+            spec.resume_session = resume.map(str::to_string);
+            let dir = crate::layout::agent_dir(&runtime, "h_test", &spec.agent_id).unwrap();
+            spec.write(&crate::layout::exec_file(
+                &dir,
+                "exec-s",
+                crate::layout::ExecFile::Spec,
+            ))
+            .unwrap();
+            assert_eq!(
+                execute(
+                    &runtime,
+                    "h_test",
+                    &spec.agent_id,
+                    "exec-s",
+                    recording_leaser(Default::default(), &runtime),
+                    idle_keepalive()
+                ),
+                0
+            );
+            let actual: Vec<String> = std::fs::read_to_string(&capture)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let injection = crate::mcp_injection::prepare(
+                &spec.omt_path,
+                &runtime,
+                tmp.path(),
+                "codex",
+                "exec-s",
+                false,
+            )
+            .unwrap();
+            let prompt = actual.iter().position(|arg| arg == "C4-PROMPT").unwrap();
+            assert_eq!(&actual[prompt + 1..], injection.spawn_args());
+            assert_eq!(actual[0], "exec");
+            if let Some(id) = resume {
+                assert_eq!(&actual[prompt - 2..prompt], ["resume", id]);
+            } else {
+                assert!(!actual.iter().any(|arg| arg == "resume"));
+            }
+        }
     }
 
     #[test]

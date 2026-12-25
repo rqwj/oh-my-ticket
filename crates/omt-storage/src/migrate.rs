@@ -92,16 +92,55 @@ fn classify(version: i64) -> DetectedVersion {
 /// changes, no checkpointing, no DDL — the database, its WAL/SHM sidecars,
 /// and every other file stay byte-identical.
 pub fn preflight_read_only(db_path: &std::path::Path) -> Result<DetectedVersion> {
-    let conn =
-        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
-            Problem::with_details(error::IO, format!("preflight open failed: {err}"), |d| {
-                d.insert("db".into(), db_path.display().to_string().into());
-            })
-        })?;
-    // Diagnostic-only queries (read-only connection enforces this):
-    let detected = detect_version(&conn)?;
-    drop(conn); // close WITHOUT any checkpoint (read-only handles cannot anyway)
-    match detected {
+    checked_version(&open_read_only(db_path)?)
+}
+
+fn open_read_only(db_path: &std::path::Path) -> Result<Connection> {
+    Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
+        Problem::with_details(error::IO, format!("preflight open failed: {err}"), |d| {
+            d.insert("db".into(), db_path.display().to_string().into());
+        })
+    })
+}
+
+/// A read-only WAL open can create empty -wal/-shm sidecars. For a closed
+/// store use an immutable snapshot so even those files stay absent. After a
+/// crash the latest committed identity can still be in the WAL, so use a
+/// normal read-only connection in that case. Recheck under the home lock.
+pub(crate) fn preflight_restore(db_path: &std::path::Path, expected: &str) -> Result<()> {
+    if !db_path.is_file() {
+        return Err(Problem::new(error::NOT_FOUND, "workspace database missing"));
+    }
+    let conn = if db_path.with_extension("db-wal").exists() {
+        open_read_only(db_path)?
+    } else {
+        let path = db_path
+            .to_str()
+            .ok_or_else(|| Problem::new(error::IO, "invalid workspace path"))?;
+        let path = path
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        Connection::open_with_flags(
+            format!("file:{path}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|err| Problem::new(error::IO, format!("restore preflight failed: {err}")))?
+    };
+    verify_restore_identity(&conn, expected)
+}
+
+pub(crate) fn verify_restore_identity(conn: &Connection, expected: &str) -> Result<()> {
+    if checked_version(conn)? != DetectedVersion::Current
+        || store::get_home_id(conn)?.as_deref() != Some(expected)
+    {
+        return Err(Problem::new(error::CONFLICT, "workspace identity changed"));
+    }
+    Ok(())
+}
+
+fn checked_version(conn: &Connection) -> Result<DetectedVersion> {
+    match detect_version(conn)? {
         DetectedVersion::TooNew(found) => Err(Problem::with_details(
             error::SCHEMA_TOO_NEW,
             format!(

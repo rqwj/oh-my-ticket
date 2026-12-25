@@ -22,7 +22,7 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 fn main() {
     let provider = std::env::args()
         .nth(1)
-        .expect("用法: harness-capture <opencode|omp|pi>");
+        .expect("用法: harness-capture <provider>");
     let d = descriptor_of(&provider).unwrap_or_else(|| panic!("未知 provider: {provider}"));
     let bin = which_binary(d.binary_name).unwrap_or_else(|| {
         panic!(
@@ -53,8 +53,10 @@ fn main() {
     std::fs::write(dir.join("version.txt"), &version_raw).unwrap();
     let help = capture(&bin, &["--help"]);
     std::fs::write(dir.join("help.txt"), normalize(&help)).unwrap();
-    let models = capture(&bin, d.model_list_args);
-    std::fs::write(dir.join("models.txt"), normalize(&models)).unwrap();
+    if !d.model_list_args.is_empty() {
+        let models = capture(&bin, d.model_list_args);
+        std::fs::write(dir.join("models.txt"), normalize(&models)).unwrap();
+    }
 
     // F-BENCH-7：meta 合并——保留已有字段（出处/归一化说明），只补缺
     let meta_path = dir.join("meta.json");
@@ -77,6 +79,10 @@ fn main() {
 }
 
 fn capture(bin: &std::path::Path, args: &[&str]) -> String {
+    assert!(
+        !args.is_empty(),
+        "never start an interactive harness to capture fixtures"
+    );
     let mut child = std::process::Command::new(bin)
         .args(args)
         .stdout(std::process::Stdio::piped())

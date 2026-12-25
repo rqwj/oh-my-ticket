@@ -6,7 +6,7 @@
  * done/archived）。Mock 边界沿用 agents.spec 的 tauri 工厂（§3.6.8）。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, fireEvent, render, screen, act, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, act, waitFor, within } from '@testing-library/react'
 import type { AgentRecord, ExecRecord, HomeInfo, OmtNode } from '../src/types'
 import type { ExecStartOutcome } from '../src/bridge'
 
@@ -319,7 +319,7 @@ describe('执行弹窗 Agent 定向派发 (U11)', () => {
     title: null,
     harness: 'omp',
     status: 'exited',
-    attachment: 'none',
+    attachment: 'detached',
     lastExecId: 'exec-1',
     lastSessionId: 'ses_prev',
     execs: [{ execId: 'exec-1', model: 'kimi-coding/k3' }],
@@ -570,6 +570,55 @@ describe('U6 同节点运行中三选项', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看运行中 Agent' }))
     expect(props.onSelectExistingAgent).toHaveBeenCalledWith('a1')
     expect(props.onClose).toHaveBeenCalled()
+  })
+
+  it.each(['view', 'append'])('Codex-only 设置仍可操作已有 Pending run：%s', async action => {
+    const props = await renderDialog(
+      {
+        nodes: [{ id: 'T-1', type: 'ticket', title: '登录修复', status: 'open', priority: 0 }],
+        agents: [makeAgent('a1', { execs: [makeExec('exec-a1', 'RUN-1')] })],
+      },
+      invokeRoutesOf(conflictRoutes('pending', [{ nodeId: 'T-9' }]), [codexMasterOnly()]),
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看运行中 Agent' })).toBeTruthy())
+    expect(screen.queryByRole('button', { name: '配置 Harness' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '派发' })).toBeNull()
+    const append = screen.getByRole('button', { name: '追加到该 Agent 当前 run' }) as HTMLButtonElement
+    expect(append.disabled).toBe(false)
+    fireEvent.click(action === 'append' ? append : screen.getByRole('button', { name: '查看运行中 Agent' }))
+    await waitFor(() => expect(props.onSelectExistingAgent).toHaveBeenCalledWith('a1'))
+    expect(props.onClose).toHaveBeenCalled()
+    expect(props.startDispatch).not.toHaveBeenCalled()
+    const appendCalls = invokeMock.mock.calls.filter(c => c[0] === 'omt_call' && c[1].method === 'run/add-members')
+    if (action === 'append') {
+      expect(appendCalls).toHaveLength(1)
+      expect(appendCalls[0][1].params).toMatchObject({ homeId: 'h1', runId: 'RUN-1', nodeIds: ['T-1'] })
+    } else {
+      expect(appendCalls).toHaveLength(0)
+    }
+  })
+
+  it('切换节点后丢弃旧节点尚未返回的 run detail', async () => {
+    const { ExecutionDialog } = await import('../src/ExecutionDialog')
+    let resolveRun!: (value: unknown) => void
+    const routes = conflictRoutes('pending')
+    routes['node/get'] = (_method, params) => ({ runs: params.nodeId === 'T-1' ? [{ runId: 'RUN-1' }] : [] })
+    routes['run/get'] = () => new Promise(resolve => { resolveRun = resolve })
+    invokeMock.mockImplementation(invokeRoutesOf(routes))
+    const props: DialogProps = {
+      home: homeOf(), nodeId: 'T-1', nodeTitle: '旧节点', nodes: [],
+      agents: [makeAgent('a1', { execs: [makeExec('exec-a1', 'RUN-1')] })],
+      startDispatch: vi.fn(), onClose: vi.fn(), onDispatched: vi.fn(),
+      onSelectExistingAgent: vi.fn(), onOpenHarnessSettings: vi.fn(),
+    }
+    const { rerender } = render(<ExecutionDialog {...props} />)
+    await waitFor(() => expect(resolveRun).toBeTypeOf('function'))
+    rerender(<ExecutionDialog {...props} nodeId="T-2" nodeTitle="新节点" />)
+    await act(async () => {
+      resolveRun({ run: { status: 'pending' }, items: [] })
+    })
+    expect(screen.queryByRole('button', { name: '查看运行中 Agent' })).toBeNull()
+    expect(screen.getByRole('button', { name: '派发' })).toBeTruthy()
   })
 })
 
@@ -908,5 +957,301 @@ describe('U6 App 派发警告条随 workspace 切换清除', () => {
       await Promise.resolve()
     })
     await waitFor(() => expect(screen.queryByText(/绑定写入失败：boom/)).toBeNull())
+  })
+})
+
+
+// ── F-TERM-190：后台派发弹窗可选 claude ───────────────────────────────
+
+describe('F-TERM-198：主 agent 不能以后台派发续跑', () => {
+  it('含 master exec 的空闲 agent 选项置灰并写明原因；普通空闲 agent 可选', async () => {
+    const master = idleMasterAgent()
+    const worker = idleWorkerAgent()
+    await renderDialog(
+      { agents: [master, worker] },
+      invokeRoutesOf(baseDialogRoutes()),
+    )
+    const select = await waitFor(() => {
+      const el = document.querySelector('select.detail-select') as HTMLSelectElement
+      expect(el.querySelectorAll('option').length).toBeGreaterThan(0)
+      return el
+    })
+    const options = [...select.querySelectorAll('option')] as HTMLOptionElement[]
+    const masterOpt = options.find(o => o.value === `agent:${master.id}`)
+    expect(masterOpt, '主 agent 选项应渲染').toBeTruthy()
+    expect(masterOpt!.disabled, '主 agent 选项必须置灰').toBe(true)
+    expect(masterOpt!.title).toContain('主 agent')
+    expect(masterOpt!.title).toContain('终端')
+    // F-TERM-199(2)：选项文字不得写「续跑」——原生下拉不显示 title，
+    // 文字本身要写明不可后台续跑
+    expect(masterOpt!.textContent).not.toMatch(/·续跑/)
+    expect(masterOpt!.textContent).toContain('不可后台续跑')
+    const workerOpt = options.find(o => o.value === `agent:${worker.id}`)
+    expect(workerOpt!.disabled, '普通空闲 agent 不受影响').toBe(false)
+    expect(workerOpt!.textContent).toContain('续跑')
+  })
+})
+
+describe('F-TERM-202：知情确认与偏好记忆按实际派发的 harness', () => {
+  it('选 claude、定向 pi agent、勾记住——approvalAck 写 pi 不写 claude', async () => {
+    // bag 里预置 claude 未确认；pi 已确认过与否由 ackMap 体现——本用例
+    // 直接从空白开始
+    const piAgent = makeAgentRecord('agent-pi-202', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
+    ]
+    const writes: Array<Record<string, unknown>> = []
+    const startDispatch = vi.fn().mockImplementation((opts: { harness: string }) => {
+      // 实际派发的 harness 是 pi（定向 agent 的 harness）
+      expect(opts.harness).toBe('pi')
+      return Promise.resolve(outcomeOf())
+    })
+    const props = await renderDialog(
+      { agents: [piAgent], startDispatch },
+      async (cmd: string, args: { method?: string; params?: Record<string, unknown> }) => {
+        if (cmd === 'harness_list_models') return { models: [] }
+        if (cmd === 'omt_call' && args?.method === 'ui/filters-set') {
+          writes.push((args.params?.filters ?? {}) as Record<string, unknown>)
+          return {}
+        }
+        return invokeRoutesOf(baseDialogRoutes(), harnesses)(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '派发' })).toBeTruthy())
+    const select = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+    // 先选中 claude（harness 组），再定向 pi agent（agent 组）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    // 勾「我已知悉」+「记住」（定向 pi 未确认过 pi——ack 面板在场）
+    const ackBox = await waitFor(() => {
+      const el = document.querySelector('.ack-box') as HTMLElement | null
+      expect(el).toBeTruthy()
+      return el as HTMLElement
+    })
+    for (const cb of within(ackBox).getAllByRole('checkbox')) fireEvent.click(cb)
+    fireEvent.click(screen.getByRole('button', { name: '派发' }))
+    void props
+    await waitFor(() => expect(writes.length).toBeGreaterThan(0))
+    const bag = writes[0] as { approvalAck?: Record<string, boolean>; defaultHarness?: string; models?: Record<string, unknown> }
+    expect(bag.approvalAck, 'ack 只写实际派发的 pi').toMatchObject({ pi: true })
+    expect(bag.approvalAck?.claude, 'claude 从未被确认，不得写入').toBeUndefined()
+    expect(bag.defaultHarness).toBe('pi')
+    const models = bag.models ?? {}
+    expect(models).not.toHaveProperty('claude', '模型记忆不得写在 claude 名下')
+  })
+})
+
+describe('F-TERM-202：启动预览按实际派发的 harness 请求', () => {
+  it('定向 pi agent、下拉未选任何 harness（selected 空）也要能预览 pi', async () => {
+    const piAgent = makeAgentRecord('agent-pi-202p', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const previews: Array<string | undefined> = []
+    await renderDialog(
+      { agents: [piAgent] },
+      async (cmd: string, args: { harness?: string; method?: string; params?: Record<string, unknown> }) => {
+        // harness_list 挂起不 resolve——mount 的默认选中 effect 不落地，
+        // selected 维持空串（定向 agent 前后的真实竞态窗口）
+        if (cmd === 'harness_list') return new Promise(() => {})
+        if (cmd === 'harness_launch_preview') {
+          previews.push(args?.harness)
+          return { program: '/bin/fake-pi', args: [], envKeys: [], unattendedFlag: [] }
+        }
+        return invokeRoutesOf(baseDialogRoutes())(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    const select = await waitFor(() => {
+      const el = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+      expect([...el.querySelectorAll('option')].some(o => o.value === `agent:${piAgent.id}`)).toBe(true)
+      return el
+    })
+    // 只定向 agent，不选 harness——修复前 guard `!selected` 直接 return，
+    // 预览从不请求
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    fireEvent.click(screen.getByRole('button', { name: '详情' }))
+    await waitFor(() => expect(previews.length).toBeGreaterThanOrEqual(1))
+    expect(previews[0]).toBe('pi')
+  })
+
+  it('先选 claude 再定向 pi agent——预览请求 pi，不请求 claude', async () => {
+    const piAgent = makeAgentRecord('agent-pi-202q', 'pi', [
+      { role: 'worker', mode: 'interactive' },
+    ])
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
+    ]
+    const previews: Array<string | undefined> = []
+    await renderDialog(
+      { agents: [piAgent] },
+      async (cmd: string, args: { harness?: string; method?: string; params?: Record<string, unknown> }) => {
+        if (cmd === 'harness_launch_preview') {
+          previews.push(args?.harness)
+          return { program: '/bin/fake-pi', args: [], envKeys: [], unattendedFlag: [] }
+        }
+        return invokeRoutesOf(baseDialogRoutes(), harnesses)(cmd, args as { method: string; params: Record<string, unknown> })
+      },
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '派发' })).toBeTruthy())
+    const select = screen.getAllByRole('combobox')[0] as HTMLSelectElement
+    // 先选 claude（selected='claude'），再定向 pi agent——selected 保持
+    // 'claude' 但实际派发是 pi（effectiveHarness）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    fireEvent.change(select, { target: { value: `agent:${piAgent.id}` } })
+    fireEvent.click(screen.getByRole('button', { name: '详情' }))
+    await waitFor(() => expect(previews.length).toBeGreaterThanOrEqual(1))
+    expect(previews[previews.length - 1], '预览按实际派发的 harness 请求').toBe('pi')
+    expect(previews, '定向 agent 后预览不得请求下拉残留的 claude').not.toContain('claude')
+  })
+})
+
+describe('F-TERM-190：后台派发弹窗可选 claude', () => {
+  it('claude 出现在 harness 下拉中、可选并渲染知情确认勾选框', async () => {
+    const routes = baseDialogRoutes()
+    const harnesses = [
+      harnessWire({}),
+      harnessWire({ id: 'claude', label: 'Claude Code', state: 'ready' }),
+      harnessWire({ id: 'pi', label: 'Pi', state: 'ready' }),
+    ]
+    await renderDialog({}, invokeRoutesOf(routes, harnesses))
+    // 下拉里两个 harness 都在（修复前 claude 被过滤，只剩 omp）——先等
+    // harness 列表异步落地
+    const select = await waitFor(() => {
+      const el = document.querySelector('select.detail-select') as HTMLSelectElement
+      expect(el.querySelectorAll('option').length).toBeGreaterThan(0)
+      return el
+    })
+    const options = [...select.querySelectorAll('option')]
+      .map(o => o.getAttribute('value'))
+    expect(options).toContain('omp')
+    expect(options, 'claude 不得被过滤').toContain('claude')
+    // 选中 claude：知情确认勾选框渲染（selectedEntry 非空——修复前对
+    // claude 恒空，勾选框不出现、提交按钮无法启用）
+    fireEvent.change(select, { target: { value: 'claude' } })
+    await waitFor(() => {
+      expect(screen.getAllByRole('checkbox').length).toBeGreaterThan(0)
+    })
+  })
+})
+
+
+/**
+ * F-TERM-198 fixture：已退出的主 agent（含 master exec）。harness 用路由里
+ * 已启用的 omp——选项的置灰必须只归因于主 agent 角色，不能被
+ * `!harnessEnabled` 抢先挡住（§128：旧 fixture 用 claude 而路由只启用
+ * omp，删掉 isMasterAgent 用例仍绿）。
+ */
+function idleMasterAgent() {
+  return makeAgentRecord('agent-master-198', 'omp', [
+    { role: 'master', mode: 'interactive' },
+  ])
+}
+
+/** F-TERM-198 fixture：已退出的普通 worker agent。 */
+function idleWorkerAgent() {
+  return makeAgentRecord('agent-worker-198', 'omp', [
+    { role: 'worker', mode: 'interactive' },
+  ])
+}
+
+type ExecShape = { role: string; mode: string }
+
+function makeAgentRecord(
+  id: string,
+  harness: string,
+  execs: ExecShape[],
+): import('../src/types').AgentRecord {
+  return {
+    id,
+    displayName: `Agent ${id}`,
+    title: null,
+    harness,
+    status: 'exited',
+    attachment: 'detached',
+    lastExecId: `exec-${id}-0`,
+    lastSessionId: execs.some(e => e.mode === 'interactive') ? `ses-${id}` : null,
+    parent: null,
+    execs: execs.map((e, i) => ({
+      execId: `exec-${id}-${i}`,
+      nodeId: null,
+      runId: null,
+      startedAt: String(1000 + i),
+      exitCode: 0,
+      killReason: null,
+      failureDetail: null,
+      harnessSessionId: null,
+      transcriptFile: null,
+      binaryPath: null,
+      binaryArgs: [],
+      mode: e.mode as 'interactive' | 'headless',
+      role: e.role as 'master' | 'worker',
+    })),
+  }
+}
+
+const codexMasterOnly = () => harnessWire({
+  id: 'codex', label: 'Codex', masterUnsupported: null,
+  workerUnsupported: 'Codex worker 尚未验收', takeoverUnsupported: 'Codex 接管尚未验收',
+})
+
+describe('U17 worker capability', () => {
+  it('C3 future Codex worker confirmation explains read/write, commit and network limits', async () => {
+    // C3：生产仍仅支持主控；此处模拟未来验收通过的 worker 能力。
+    const routes = invokeRoutesOf(baseDialogRoutes(), [{ ...codexMasterOnly(), workerUnsupported: null }])
+    const props = await renderDialog({}, async (cmd, args) => cmd === 'harness_list_models' ? { models: [] } : routes(cmd, args))
+    const ack = await screen.findByRole('checkbox', { name: /我已知悉 Codex/ })
+    const note = screen.getByText(/可读工作区外的文件/)
+    expect(note.textContent).toContain('只能写入工作区')
+    expect(note.textContent).toContain('不能提交')
+    expect(note.textContent).toContain('不能联网')
+    expect(note.textContent).toContain('即使沙箱禁用联网，run__report 的 note 仍可将读到的内容带出')
+    expect(note.closest('.ack-box')?.contains(ack)).toBe(true)
+    expect((screen.getByRole('button', { name: '派发' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(ack)
+    fireEvent.click(screen.getByRole('button', { name: '派发' }))
+    await waitFor(() => expect(props.startDispatch).toHaveBeenCalledWith(expect.objectContaining({ harness: 'codex', unattended: true })))
+  })
+
+  it.each([undefined, 'codex'])('skips master-only first/default harness (%s)', async defaultHarness => {
+    await renderDialog({}, invokeRoutesOf(baseDialogRoutes({ defaultHarness }), [codexMasterOnly(), harnessWire()]))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    expect((screen.getByRole('option', { name: /Codex/ }) as HTMLOptionElement).disabled).toBe(true)
+  })
+
+  it('shows reason and no dispatch when only master harness is enabled', async () => {
+    await renderDialog({}, invokeRoutesOf(baseDialogRoutes(), [codexMasterOnly()]))
+    await waitFor(() => expect(screen.getByText(/Codex worker 尚未验收/)).toBeTruthy())
+    expect(screen.queryByRole('button', { name: '派发' })).toBeNull()
+  })
+
+  it('skips an unsupported bound agent and explains the fallback', async () => {
+    const agent = makeAgent('codex-bound', { harness: 'codex', status: 'exited', attachment: 'detached' })
+    const routes = invokeRoutesOf(baseDialogRoutes(), [codexMasterOnly(), harnessWire()])
+    await renderDialog({ agents: [agent], nodes: [{ id: 'T-1', type: 'ticket', title: 'test', status: 'open', priority: 0 }] }, async (cmd, args) => cmd === 'bindings_get'
+      ? { bindings: { 'T-1': agent.id }, parseFailed: false }
+      : routes(cmd, args))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    expect(screen.getByText(/绑定 Agent 的 harness 不可用于 worker/).textContent).toContain('Codex worker 尚未验收')
+    expect(screen.queryByText(/将派发至/)).toBeNull()
+  })
+
+  it('rejects manual and directed agent selection even when a disabled option is forced', async () => {
+    const agent = makeAgent('codex-idle', { harness: 'codex', status: 'exited', attachment: 'detached' })
+    const props = await renderDialog({ agents: [agent] }, invokeRoutesOf(baseDialogRoutes({ approvalAck: { codex: true, omp: true } }), [codexMasterOnly(), harnessWire()]))
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('omp'))
+    const agentOption = screen.getByRole('option', { name: /codex.*新开/ })
+    expect((agentOption as HTMLOptionElement).disabled).toBe(true)
+    for (const value of ['codex', `agent:${agent.id}`]) {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value } })
+      const submit = screen.getByRole('button', { name: '派发' })
+      expect((submit as HTMLButtonElement).disabled).toBe(true)
+      fireEvent.click(submit)
+    }
+    expect(props.startDispatch).not.toHaveBeenCalled()
   })
 })

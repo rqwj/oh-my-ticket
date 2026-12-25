@@ -115,7 +115,9 @@ cp "$REPO_ROOT/README.md" "$STAGE/$FOLDER/"
 
 echo "[assemble] ad-hoc codesigning binaries ..."
 for bin in omt-daemon omt; do
-  codesign --sign - --force "$STAGE/$FOLDER/$bin"
+  # Match Tauri's hardened runtime signature so re-signing the sidecars
+  # inside the ad-hoc app does not change the binaries in this archive.
+  codesign --force -s - --options runtime "$STAGE/$FOLDER/$bin"
   codesign --verify --strict "$STAGE/$FOLDER/$bin"
 done
 

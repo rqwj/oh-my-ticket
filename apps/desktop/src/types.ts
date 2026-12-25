@@ -41,6 +41,9 @@ export interface SavedFilters {
   showArchived?: boolean
   showId?: boolean
   sortOrder?: string
+  /** F-TERM-168：筛选面板折叠（默认展开；折叠时类型/状态/Archived/排序
+   * 隐藏，被隐藏的筛选仍生效，按钮带非默认标记）。随 bag 持久化。 */
+  collapsed?: boolean
 }
 
 export interface RunProgress {
@@ -143,6 +146,33 @@ export interface ExecRecord {
   /** A8 / Q-7：本次派发的发起方（desktop 派发 / CLI / MCP 主控）；旧记录为
    *  null/缺省。Agents 面板据此显示发起方标签（只标 cli / mcp）。 */
   launchedBy?: 'desktop' | 'cli' | 'mcp' | null
+  /** KTD4：承载形态（旧记录缺省 = headless）。interactive = 内嵌终端。 */
+  mode?: 'headless' | 'interactive'
+  /** KTD4：角色（旧记录缺省 = worker）。master = 终端主 agent，takeover =
+   *  接管子 agent 的交互会话。 */
+  role?: 'worker' | 'master' | 'takeover'
+  /** KTD4/R13：harness 当前的会话引用（恢复句柄；`/clear`、`/resume` 切换时
+   *  由可信 hook 或专属协议更新）。与终态归档的 harnessSessionId 分开。 */
+  harnessSessionRef?: string | null
+  /** agents_list 根据当前记录判断有无可恢复的终端会话引用。 */
+  canResume?: boolean
+  /** U18：Codex 协议选择与独立存储校验分别记录。 */
+  codexSession?: {
+    selection: 'unknown' | 'pending' | 'selected' | 'ambiguous'
+    persistence: 'unverified' | 'verified' | 'unavailable'
+    revision?: number
+    diagnostic?: string | null
+    /** Exact target retained when a resume attempt failed before session selection. */
+    resumeTarget?: string | null
+  } | null
+  /** KTD18/R23：接管结束后待用户裁决 ticket 状态。 */
+  pendingStatusDecision?: boolean
+}
+
+/** KTD8：父子关联——parent 是 agent 级，带 homeId 可定位另一个工作区的父。 */
+export interface AgentParent {
+  homeId: string
+  agentId: string
 }
 
 export interface AgentRecord {
@@ -156,8 +186,11 @@ export interface AgentRecord {
   lastExecId: string | null
   lastSessionId: string | null
   execs: ExecRecord[]
-  /** A8 / Q-7：新建该 agent 的显式派发参数写入的父 agent id；旧记录缺省。 */
+  /** A8 / Q-7：新建该 agent 的显式派发参数写入的父 agent id；旧记录缺省。
+   * KTD8 起读侧统一走 parent（旧值由后端折算）。 */
   parentAgentId?: string | null
+  /** U12/KTD8：父 agent（master 派发时由服务端写入）。 */
+  parent?: AgentParent | null
 }
 
 /** §41：未能迁移的旧版 home 级 agents.json（损坏 / 尚未迁移 / 只剩 .corrupt-* 留证）。 */
@@ -186,6 +219,15 @@ export interface AgentsListResult {
   legacyUnmigrated?: LegacyUnmigrated | null
   /** §41：缺省按空处理 */
   corruptAgents?: CorruptAgent[]
+  /** U12/KTD8：跨 home 子 agent 索引——其他 home 里 parent 指向本 home 的
+   * agent（R29 跨工作区派发的展示面）。缺省按空处理。 */
+  crossHomeChildren?: CrossHomeChild[] | null
+}
+
+/** 跨 home 子 agent：所在 homeId + 完整记录。 */
+export interface CrossHomeChild {
+  homeId: string
+  agent: AgentRecord
 }
 
 // ── U9 Bindings（R-C；wire 契约 = bindings_get / bindings_gc 的 json! 投影）──
@@ -223,6 +265,44 @@ export interface ExecPolicyView {
   source?: 'file' | 'default'
   path: string
   error?: string
+}
+
+// ── U8 内嵌终端会话（KTD15；R28 状态在面板/列表行/角标三处一致）─────────
+
+/** R28：终端连接状态。starting/attached/reconnecting 由 attach 流程维护；
+ * exited/failed/unrecoverable 是终态（面板保留最后一屏并提供「恢复会话」）。 */
+export type TerminalConn =
+  | 'starting'
+  | 'attached'
+  | 'reconnecting'
+  | 'evicted'
+  | 'exited'
+  | 'failed'
+  | 'unrecoverable'
+
+export interface TerminalSessionState {
+  execId: string
+  agentId: string
+  conn: TerminalConn
+  exit?: { code: number | null; killReason: string | null }
+}
+
+// ── U3 桌面端自有设置（exec/desktop.json，KTD5；与 policy.json 分开）──────
+
+/** null = 不限时（interactiveMaxDurationSec 的默认）。 */
+export interface DesktopSettings {
+  desktopMaxDurationSec: number | null
+  interactiveMaxDurationSec: number | null
+  terminalMasterDispatch: boolean
+}
+
+export interface DesktopSettingsView {
+  settings: DesktopSettings
+  defaults: DesktopSettings
+  source?: 'file' | 'default'
+  path: string
+  /** 文件损坏回落默认值时的警告（不阻塞使用） */
+  warning?: string | null
 }
 
 /** §47 release-results-hidden：强制删除时释放失败（被放弃）的租约——全局

@@ -5,7 +5,7 @@
  * 工厂形态）。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 afterEach(cleanup)
 
@@ -43,6 +43,43 @@ beforeEach(() => {
 })
 
 describe('U1：图标栏布局与全局设置', () => {
+  it('切换工作区后旧的信任门弹窗消失，迟到的外部 run 也不能恢复裁决入口', async () => {
+    const { App } = await import('../src/App')
+    let resolveLate!: (detail: unknown) => void
+    const late = new Promise(resolve => { resolveLate = resolve })
+    const approval = (id: string) => ({
+      run: { runId: id, status: 'running' },
+      items: [{ nodeId: `T-${id}`, state: 'awaiting_confirmation', attempts: 1 }],
+    })
+    invokeMock.mockImplementation(async (cmd: string, args?: {
+      method?: string; params?: { homeId?: string; runId?: string }
+    }) => {
+      if (cmd === 'daemon_homes') return {
+        homes: [
+          { homeId: 'h1', kind: 'workspace', path: '/tmp/alpha/.omt' },
+          { homeId: 'h2', kind: 'workspace', path: '/tmp/beta/.omt' },
+        ],
+      }
+      if (args?.method === 'run/list' && args.params?.homeId === 'h1') {
+        return { runs: ['first', 'late'].map(runId => ({ runId, status: 'running' })) }
+      }
+      if (args?.method === 'run/get') return args.params?.runId === 'late' ? late : approval('first')
+      return {}
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByText('Agents'))
+    expect((await screen.findByRole('alertdialog')).textContent).toContain('T-first')
+    expect(invokeMock).toHaveBeenCalledWith('omt_call', {
+      method: 'run/get', params: { homeId: 'h1', runId: 'late' },
+    })
+    const beta = await screen.findByRole('button', { name: 'beta' })
+    fireEvent.click(beta)
+    await waitFor(() => expect(beta.getAttribute('aria-current')).toBe('true'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    await act(async () => { resolveLate(approval('late')) })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
   it('树与 splitter 在详情/Agents/Runs/工作区各标签下常驻；⚙ 全局设置占满内容区，关闭恢复', async () => {
     const { App } = await import('../src/App')
     render(<App />)

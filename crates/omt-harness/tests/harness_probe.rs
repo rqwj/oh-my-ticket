@@ -23,6 +23,10 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// F-BENCH-10：带超时兜底的同步执行——超时 kill 并返回失败
 ///（flag 写错时 harness 可能起交互界面，裸 .output() 会永久挂起）。
 fn run_with_timeout(bin: &PathBuf, args: &[&str]) -> (bool, String, String) {
+    assert!(
+        !args.is_empty(),
+        "never start an interactive harness as a probe"
+    );
     let mut child = std::process::Command::new(bin)
         .args(args)
         .stdout(std::process::Stdio::piped())
@@ -85,11 +89,10 @@ fn probe_flag_surface_executable() {
         let d = descriptor_of(provider).expect("provider");
         let bin = resolve_binary(provider);
         let args = d.probe_args;
-        let (ok, out, err) = run_with_timeout(&bin, args);
+        let (ok, out, _) = run_with_timeout(&bin, args);
         assert!(
             ok && !out.trim().is_empty(),
-            "[red] {provider}: {args:?} 失败或空（flag 漂移 / 超时 30s？） stderr={}",
-            err.chars().take(200).collect::<String>()
+            "[red] {provider}: {args:?} 失败或空（flag 漂移 / 超时 30s？）"
         );
     }
 }
@@ -101,13 +104,18 @@ fn probe_flag_surface_executable() {
 fn probe_model_list_executable() {
     for provider in all_providers() {
         let d = descriptor_of(provider).expect("provider");
-        let bin = resolve_binary(provider);
-        let args: Vec<&str> = d.model_list_args.to_vec();
-        let (ok, out, err) = run_with_timeout(&bin, &args);
+        let args = d.model_list_args;
+        if args.is_empty() {
+            // No listing command. A bare executable could start a real session.
+            let dir = tempfile::tempdir().unwrap();
+            let result = omt_harness::harness::models_value(dir.path(), provider).unwrap();
+            assert_eq!(result, serde_json::json!({ "models": [] }));
+            continue;
+        }
+        let (ok, out, _) = run_with_timeout(&resolve_binary(provider), args);
         assert!(
             ok && !out.trim().is_empty(),
-            "[red] {provider}: model_list_args {args:?} 失败或空输出 stderr={}",
-            err.chars().take(200).collect::<String>()
+            "[red] {provider}: model_list_args {args:?} 失败或空输出"
         );
     }
 }

@@ -35,9 +35,19 @@ pub struct LaunchRequest<'a> {
     pub model: Option<&'a str>,
     pub resume_session: Option<&'a str>,
     pub target_agent_id: Option<&'a str>,
-    /// Q-7：父 agent（仅新建 agent 时写入）
-    pub parent_agent_id: Option<&'a str>,
-    pub max_duration: Duration,
+    /// KTD8：父 agent（master 派发时由服务端从已校验身份推导；仅新建
+    /// agent 时写入，续跑沿用既有父关系）
+    pub parent: Option<crate::agents::AgentParent>,
+    /// KTD5：`None` = 不限时（desktop.json 里对应项为 null 时）
+    pub max_duration: Option<Duration>,
+    /// KTD4：承载形态（interactive 携带初始 cols/rows；默认 headless）
+    pub mode: crate::spec::LaunchMode,
+    /// KTD4：角色（默认 worker）。
+    pub role: crate::agents::ExecRole,
+    /// KTD7：Mcp 来源且调用方是**已校验**的终端主 agent 身份（local::exec_start
+    /// 完成 KTD6 校验后置 true）——launch 闸门的授权读 desktop.json 的
+    /// terminalMasterDispatch 而非 allowFromMcp。
+    pub master_dispatch: bool,
 }
 
 enum Ready {
@@ -77,7 +87,52 @@ pub fn problem_from_launch_error(err: &str) -> (&'static str, String, Option<Str
     ("LAUNCH_FAILED", err.to_string(), None)
 }
 
+/// Every launch checks shared capabilities before daemon/persistence effects.
+/// Resume must check before stopping the existing exec.
+pub(crate) fn ensure_execution_supported(
+    mode: &crate::spec::LaunchMode,
+    role: crate::agents::ExecRole,
+    harness: &str,
+) -> Result<(), String> {
+    use crate::agents::ExecRole;
+    use crate::spec::LaunchMode;
+    use harness::HarnessExecution;
+    let execution = match (mode, role) {
+        (LaunchMode::Interactive { .. }, ExecRole::Master) => HarnessExecution::InteractiveMaster,
+        (LaunchMode::Interactive { .. }, ExecRole::Takeover) => {
+            HarnessExecution::InteractiveTakeover
+        }
+        // Legacy interactive workers must not bypass worker capabilities.
+        _ => HarnessExecution::HeadlessWorker,
+    };
+    if let Some(d) = harness::descriptor_of(harness) {
+        harness::check_execution_supported(d, execution)
+            .map_err(|reason| format!("{harness} 不支持此执行模式：{reason}"))?;
+    }
+    Ok(())
+}
+
 pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOutcome, String> {
+    start_inner(rpc, req, false)
+}
+
+fn preflight_resume(req: &LaunchRequest<'_>, resume_prevalidated: bool) -> Result<(), String> {
+    // U18 probes the interactive app-server session contract. Headless exec
+    // resume uses the provider's exec protocol and must not start app-server.
+    if req.harness == "codex" && req.mode.is_interactive() && !resume_prevalidated {
+        if let Some(reference) = req.resume_session {
+            crate::codex_session::probe(req.runtime_dir, req.home_path, reference)?;
+        }
+    }
+    Ok(())
+}
+
+fn start_inner(
+    rpc: DaemonRpc<'_>,
+    req: &LaunchRequest<'_>,
+    resume_prevalidated: bool,
+) -> Result<ExecStartOutcome, String> {
+    ensure_execution_supported(&req.mode, req.role, req.harness)?;
     if let Some(model) = req.model {
         harness::validate_model_id(model)?;
     }
@@ -86,9 +141,18 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
     }
     let runtime_dir = req.runtime_dir;
     let home_id = req.home_id;
-    // Q-4：policy 只约束 CLI/MCP；先于任何 daemon 调用判定（被拒不留痕）
+    // Q-4：policy 只约束 CLI/MCP；先于任何 daemon 调用判定（被拒不留痕）。
+    // KTD7 / §89 F-TERM-105：master 派发（调用方已完成 KTD6 校验，MCP 桥
+    // 或 master 自己的 CLI）**不论来源**都读 terminalMasterDispatch；其余照旧。
     let policy = match req.origin {
-        crate::policy::LaunchOrigin::Desktop => None,
+        crate::policy::LaunchOrigin::Desktop if !req.master_dispatch => None,
+        _ if req.master_dispatch => {
+            let policy = crate::policy::load(runtime_dir).map_err(policy_err)?;
+            let settings = crate::desktop_settings::load(runtime_dir).settings;
+            crate::policy::check_launch_master(&settings, &policy, req.harness)
+                .map_err(denial_err)?;
+            Some(policy)
+        }
         _ => {
             let policy = crate::policy::load(runtime_dir).map_err(policy_err)?;
             crate::policy::check_launch(&policy, req.origin, req.harness).map_err(denial_err)?;
@@ -96,9 +160,14 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         }
     };
     let max_duration = match &policy {
-        Some(p) => crate::policy::effective_max_duration(p, Some(req.max_duration)),
+        // CLI / MCP：policy.maxDurationSec 恒有值，结果恒为 Some（policy
+        // 上限不放大请求值）
+        Some(p) => Some(crate::policy::effective_max_duration(p, req.max_duration)),
+        // 桌面端：desktop.json 的 desktopMaxDurationSec（null = 不限时），
+        // 调用方已读好放进来
         None => req.max_duration,
     };
+    preflight_resume(req, resume_prevalidated)?;
     // Q-6：跨进程派发锁——并发计数与登记、spawn_shim、身份记录同在锁内；
     // wait_ready 之前释放（§39：锁不再覆盖 30s 就绪等待）
     let launch_lock = omt_harness::atomic_json::lock_exclusive(
@@ -127,7 +196,9 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         req.model,
         req.resume_session,
         req.target_agent_id,
-        req.parent_agent_id,
+        req.parent.clone(),
+        req.mode,
+        req.role,
     )?;
     // ⑤ 之后失败的补偿序列（补偿表：failure_detail 落档 + Agent 转 Failed +
     // 仅 cancel 本次新建 run）——⑦⑧ 两个失败点共用。
@@ -138,7 +209,7 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
             home_id,
             &plan.agent.id,
             &plan.exec_id,
-            &plan.run_id,
+            plan.run_id.as_deref(),
             plan.run_was_newly_created,
             err,
         )
@@ -153,13 +224,15 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         exec_id: plan.exec_id.clone(),
         harness: req.harness.to_string(),
         node_id: req.target.node_id().map(str::to_string),
-        run_id: Some(plan.run_id.clone()),
+        run_id: plan.run_id.clone(),
         unattended: req.unattended,
         model: req.model.map(str::to_string),
         resume_session: req.resume_session.map(str::to_string),
         prompt: plan.prompt,
-        max_duration_secs: max_duration.as_secs(),
+        max_duration_secs: max_duration.map(|d| d.as_secs()),
         omt_path: req.omt_bin.to_path_buf(),
+        mode: req.mode,
+        role: req.role,
     };
     if let Err(err) = spec.write(&layout::exec_file(
         &plan.agent_dir,
@@ -225,7 +298,12 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
             return Err(compensate(detail));
         }
         Ready::Stopped => {
-            compensate_new_run(rpc, home_id, &plan.run_id, plan.run_was_newly_created);
+            compensate_new_run(
+                rpc,
+                home_id,
+                plan.run_id.as_deref(),
+                plan.run_was_newly_created,
+            );
             return Err("执行在 harness 拉起前已被停止".into());
         }
         Ready::Timeout => warnings.push(format!(
@@ -240,6 +318,270 @@ pub fn start(rpc: DaemonRpc<'_>, req: &LaunchRequest<'_>) -> Result<ExecStartOut
         run_id: plan.run_id,
         warnings,
     })
+}
+
+fn terminal_resume_reference<'a>(
+    agent: &'a agents::AgentRecord,
+    exec: &'a agents::ExecRecord,
+) -> Result<&'a str, String> {
+    if agent.harness == "codex" {
+        if agent.last_exec_id.as_deref() != Some(&exec.exec_id)
+            || exec.mode != agents::ExecMode::Interactive
+        {
+            return Err("Codex 只能恢复当前交互主控 exec".into());
+        }
+        return crate::codex_session::reference(exec);
+    }
+    // Match start_inner's argv validation before stopping the old shim. Never
+    // include a malformed persisted reference in the error.
+    exec.harness_session_ref
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or(agent.last_session_id.as_deref())
+        .filter(|id| harness::validate_model_id(id).is_ok())
+        .ok_or_else(|| "未记录有效会话引用，无法恢复会话".into())
+}
+
+/// Desktop hint only. Resume re-reads the record and runs authorization and
+/// provider preflight before stopping the old shim.
+pub fn terminal_resume_available(agent: &agents::AgentRecord, exec: &agents::ExecRecord) -> bool {
+    exec.mode == agents::ExecMode::Interactive && terminal_resume_reference(agent, exec).is_ok()
+}
+
+/// U10 / R13 / AE5：恢复会话——旧 exec 的 shim 仍存活时先停掉（等待
+/// finalize，任何时刻不出现两个活着的 exec），再以 interactive/master 在
+/// **同一个 agent** 上追加一个 exec，resume 用最新的会话引用
+/// （harnessSessionRef 优先，回落 last_session_id）。
+#[allow(clippy::too_many_arguments)]
+pub fn resume_terminal(
+    rpc: DaemonRpc<'_>,
+    runtime_dir: &Path,
+    omt_bin: &Path,
+    home_id: &str,
+    home_path: &Path,
+    agent_id: &str,
+    exec_id: &str,
+    cols: u16,
+    rows: u16,
+    // KTD5/F-TERM-47：恢复沿用交互式上限（desktop.json 的
+    // interactiveMaxDurationSec 由调用方读入传入；None = 不限时）
+    max_duration: Option<Duration>,
+) -> Result<ExecStartOutcome, String> {
+    let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+        .ok_or_else(|| format!("agent {agent_id} 不存在（可能已被清理）"))?;
+    let exec = agent
+        .execs
+        .iter()
+        .find(|e| e.exec_id == exec_id)
+        .ok_or_else(|| format!("exec {exec_id} 不存在"))?;
+    // §89 F-TERM-106：恢复沿用被恢复 exec 的角色——takeover 恢复仍是
+    // takeover（保留 OMT_EXEC_ID、受嵌套闸门约束，拿不到 master 派发身份）；
+    // 恢复前查待裁决（裁决完成前不得再进入该 agent 的会话）
+    let role = exec.role;
+    if agent.execs.iter().any(|e| e.pending_status_decision) {
+        return Err(format!(
+            "agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态后再恢复"
+        ));
+    }
+    // F-TERM-214：交互支持判定必须在**停存活 shim 之前**——恢复被拒时
+    // 存活的 headless exec 不能已经被停掉（terminal_resume 不校验 exec
+    // 模式，这里是后端硬闸的顺序要求）
+    ensure_execution_supported(
+        &crate::spec::LaunchMode::Interactive {
+            cols: cols.max(1),
+            rows: rows.max(1),
+        },
+        role,
+        &agent.harness,
+    )?;
+    let session_ref = terminal_resume_reference(&agent, exec)?;
+    let _reservation = if agent.harness == "codex" {
+        if let Err(error) = crate::codex_session::probe(runtime_dir, home_path, session_ref) {
+            // U18：不改变选择/版本，也不覆盖并发写入的新结果。
+            agents::update_agent(runtime_dir, home_id, agent_id, |record| {
+                if record.last_exec_id.as_deref() != Some(exec_id) {
+                    return false;
+                }
+                crate::codex_session::recover_startup_target(runtime_dir, home_id, record);
+                let Some(current) = record.execs.last_mut() else {
+                    return false;
+                };
+                if current.codex_session == exec.codex_session
+                    && current.harness_session_ref == exec.harness_session_ref
+                {
+                    if let Some(state) = current.codex_session.as_mut() {
+                        state.persistence = crate::codex_session::Persistence::Unavailable;
+                        state.diagnostic = Some("preflightFailed".into());
+                        return true;
+                    }
+                }
+                false
+            })?;
+            return Err(error);
+        }
+        Some(crate::codex_session::ResumeGuard::acquire(
+            runtime_dir,
+            home_id,
+            agent_id,
+            exec,
+        )?)
+    } else {
+        None
+    };
+    // shim 仍存活 → 先停止并等 finalize（快路径：已终态直接跳过）
+    if crate::control::shim_alive(exec) {
+        let _ = crate::control::stop_exec_signaled(runtime_dir, exec_id)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+                .ok_or_else(|| format!("agent {agent_id} 不存在"))?;
+            // finalize 判定 = 记录进入终态（shim 收尾先落终态再退出；「不出现
+            // 两个活着的 exec」以记录口径成立——进程级的重叠是停止路径固有
+            // 的收尾窗口）
+            let settled = matches!(
+                agent.status,
+                agents::AgentRecordStatus::Exited
+                    | agents::AgentRecordStatus::Failed
+                    | agents::AgentRecordStatus::Killed
+            );
+            let dead = agent
+                .execs
+                .iter()
+                .find(|e| e.exec_id == exec_id)
+                .is_some_and(|e| !crate::control::shim_alive(e));
+            if settled && (agent.harness != "codex" || dead) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("旧 exec {exec_id} 未在 30s 内停止，恢复中止"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    start_inner(
+        rpc,
+        &LaunchRequest {
+            runtime_dir,
+            omt_bin,
+            home_id,
+            home_path,
+            target: crate::executor::LaunchTarget::Workspace,
+            origin: crate::policy::LaunchOrigin::Desktop,
+            harness: &agent.harness,
+            // R26：恢复的交互会话同样不带无人值守参数
+            unattended: false,
+            model: None,
+            resume_session: Some(session_ref),
+            target_agent_id: Some(agent_id),
+            parent: None,
+            max_duration,
+            mode: crate::spec::LaunchMode::Interactive {
+                cols: cols.max(1),
+                rows: rows.max(1),
+            },
+            // §89 F-TERM-106：沿用被恢复 exec 的角色（master 终端恢复仍为
+            // master；takeover 恢复仍为 takeover）
+            role,
+            master_dispatch: false,
+        },
+        true,
+    )
+}
+
+/// U13 / R22：接管已停止的子 agent——以 interactive/takeover 在**同一个
+/// agent** 上追加一个 exec，续接它的 harness 会话（`last_session_id`）。
+/// cwd 是子 agent 自己的工作区（home_path 由调用方按 homeId 解析）；argv
+/// 不带无人值守参数（R26），照常设置 OMT_EXEC_ID（受嵌套闸门约束，KTD6）。
+/// 会话结束时由 shim 落 `pendingStatusDecision`（KTD18/R23）。
+#[allow(clippy::too_many_arguments)]
+pub fn takeover_agent(
+    rpc: DaemonRpc<'_>,
+    runtime_dir: &Path,
+    omt_bin: &Path,
+    home_id: &str,
+    home_path: &Path,
+    agent_id: &str,
+    cols: u16,
+    rows: u16,
+    max_duration: Option<Duration>,
+) -> Result<ExecStartOutcome, String> {
+    let agent = agents::get_agent(runtime_dir, home_id, agent_id)?
+        .ok_or_else(|| format!("agent {agent_id} 不存在（可能已被清理）"))?;
+    // 忙碌硬校验先于一切（append_exec 还会再拦一次）：运行中 / 被接管中 /
+    // 上一次接管待用户裁决（R22：裁决完成前任何派发都被拒绝）
+    if matches!(
+        agent.status,
+        agents::AgentRecordStatus::Starting | agents::AgentRecordStatus::Running
+    ) {
+        return Err(format!("agent {agent_id} 正在运行或正被接管，不能进入会话"));
+    }
+    if agent.attachment == agents::AgentAttachment::Orphan {
+        return Err(format!(
+            "agent {agent_id} 不受控（执行进程已丢失），只能强制终止"
+        ));
+    }
+    if agent
+        .execs
+        .iter()
+        .rev()
+        .find(|e| e.pending_status_decision)
+        .is_some()
+    {
+        return Err(format!(
+            "agent {agent_id} 的上一次接管还在等待 ticket 状态裁决，完成裁决后才能再次进入会话"
+        ));
+    }
+    // §89 F-TERM-120(5)：主 agent 终端不是接管对象——它的会话用「恢复会话」
+    // 续接（takeover 会把终端子 agent 的语义套到主 agent 上）
+    if agent
+        .execs
+        .iter()
+        .any(|e| e.role == crate::agents::ExecRole::Master)
+    {
+        return Err(format!(
+            "agent {agent_id} 是终端主 agent——用「恢复会话」续接，不是接管对象"
+        ));
+    }
+    // R22：会话引用来自子 agent 归档的 last_session_id（没有就无从续接——
+    // 入口在前端置灰，这里是服务端兜底）
+    let session_ref = agent
+        .last_session_id
+        .clone()
+        .or_else(|| {
+            agent
+                .execs
+                .iter()
+                .rev()
+                .find_map(|e| e.harness_session_ref.clone())
+        })
+        .ok_or_else(|| {
+            format!("agent {agent_id} 没有可续接的 harness 会话（未记录会话 ID），无法进入会话")
+        })?;
+    start(
+        rpc,
+        &LaunchRequest {
+            runtime_dir,
+            omt_bin,
+            home_id,
+            home_path,
+            target: crate::executor::LaunchTarget::Workspace,
+            origin: crate::policy::LaunchOrigin::Desktop,
+            harness: &agent.harness,
+            // R26：接管不带无人值守参数——harness 自身的交互审批模式
+            unattended: false,
+            model: None,
+            resume_session: Some(session_ref.as_str()),
+            target_agent_id: Some(agent_id),
+            parent: None,
+            max_duration,
+            mode: crate::spec::LaunchMode::Interactive {
+                cols: cols.max(1),
+                rows: rows.max(1),
+            },
+            role: crate::agents::ExecRole::Takeover,
+            master_dispatch: false,
+        },
+    )
 }
 
 /// ⑧ 后半（F-EXEC-2 / §41）：记录 shim 身份。读取起始身份失败（重试一次，
@@ -353,6 +695,37 @@ fn wait_ready(
     }
 }
 
+/// F-TERM-139 / F-TERM-177：宿主 harness 的**会话类**环境变量名（精确
+/// 清单）。台账只点名会话类——此前按 `CLAUDE_CODE_` 前缀整体剔除会把
+/// 用户的配置类变量（`CLAUDE_CODE_USE_BEDROCK`、
+/// `CLAUDE_CODE_OAUTH_TOKEN` 等）一并吞掉，从终端启动桌面端时它们对该
+/// harness 是有效配置。OMT 经 interactive_env 的注入（如
+/// `CLAUDE_CODE_NO_FLICKER`）同样不在清单内。
+pub(crate) fn is_host_session_env(key: &str) -> bool {
+    matches!(
+        key,
+        "CLAUDECODE"
+            | "CODEX_THREAD_ID"
+            | "CLAUDE_PID"
+            | "CLAUDE_EFFORT"
+            | "CLAUDE_CODE_SESSION_ID"
+            | "CLAUDE_CODE_CHILD_SESSION"
+            | "CLAUDE_CODE_MESSAGING_SOCKET"
+            // F-TERM-178：真实 Claude Code 会话里的其余会话类变量——
+            // MESSAGING_TOKEN 是凭据，ENTRYPOINT/EXECPATH/SESSION_ATTENDED
+            // 描述宿主会话的启动形态
+            | "CLAUDE_CODE_MESSAGING_TOKEN"
+            | "CLAUDE_CODE_SESSION_ATTENDED"
+            | "CLAUDE_CODE_ENTRYPOINT"
+            | "CLAUDE_CODE_EXECPATH"
+            // F-TERM-183：宿主会话形态变量——PROJECT_DIR 在跨工作区派发时
+            // 指向主 agent 的项目而非子 agent 的工作区；AI_AGENT 标识
+            // 宿主 agent 本身（不是 CLAUDE 前缀，单列）
+            | "CLAUDE_PROJECT_DIR"
+            | "AI_AGENT"
+    )
+}
+
 /// 以新会话（setsid）拉起 shim；stdout/stderr 写 shim.log。发起方存活时由
 /// 收割线程 wait，避免僵尸；发起方先退出则由 init/launchd 收割。
 pub fn spawn_shim(
@@ -376,9 +749,27 @@ pub fn spawn_shim(
         .arg(runtime_dir)
         .args(["exec-shim", home_id, agent_id, exec_id])
         .env("OMT_RUNTIME_DIR", runtime_dir)
+        // KTD6：身份标记不随 shim 下传——master 派出的子 agent 不得继承
+        // OMT_MASTER_EXEC（launcher 可能跑在 master 的 mcp 进程里）；shim 的
+        // 目标 exec 一律经 argv 传递，环境里的旧标记只会污染其 harness。
+        .env_remove("OMT_MASTER_EXEC")
+        .env_remove("OMT_EXEC_ID")
+        .env_remove(crate::codex_master::TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_err);
+    // F-TERM-139：宿主 harness 的会话类环境变量不下传——桌面端若从运行着
+    // Claude Code 的终端启动（或 launcher 跑在 master 的 mcp 进程里），
+    // CLAUDECODE / CLAUDE_CODE_* / CLAUDE_PID / CLAUDE_EFFORT 漏给子
+    // harness 会让它把 transcript 挂到宿主会话（/resume 失效）并指向宿主
+    // 的消息 socket。剔除发生在 shim 之前；OMT 自己经 interactive_env
+    // 注入的 CLAUDE_CODE_*（如 NO_FLICKER）在 shim 内 spawn harness 时
+    // 才写入——先剔除、后注入，不受影响。
+    for (key, _) in std::env::vars_os() {
+        if is_host_session_env(&key.to_string_lossy()) {
+            cmd.env_remove(&key);
+        }
+    }
     // SAFETY: setsid 只在 fork 与 exec 之间调用
     unsafe {
         cmd.pre_exec(|| {
@@ -415,6 +806,48 @@ fn terminate_shim(pid: u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::is_host_session_env;
+
+    /// F-TERM-139：宿主会话类变量名判定——claude 一族命中（含
+    /// CLAUDE_CODE_ 前缀），其余变量不命中。
+    #[test]
+    fn host_session_env_predicate_matches_session_vars_only() {
+        // F-TERM-177：只剔除台账点名的会话类清单；配置类
+        // （USE_BEDROCK / OAUTH_TOKEN / OMT 注入的 NO_FLICKER）不命中
+        for hit in [
+            "CODEX_THREAD_ID",
+            "CLAUDECODE",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            // F-TERM-178：真实 Claude Code 会话里的另外四个会话类变量
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_ATTENDED",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_EXECPATH",
+            // F-TERM-183：宿主会话的另外两个形态变量——PROJECT_DIR 在跨
+            // 工作区派发时指向主 agent 的项目而非子 agent 的工作区
+            "CLAUDE_PROJECT_DIR",
+            "AI_AGENT",
+        ] {
+            assert!(is_host_session_env(hit), "{hit} 应命中");
+        }
+        for miss in [
+            "CODEX_HOME",
+            "CLAUDE",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_NO_FLICKER",
+            "ANTHROPIC_API_KEY",
+            "OMT_RUNTIME_DIR",
+            "HOME",
+        ] {
+            assert!(!is_host_session_env(miss), "{miss} 不应命中");
+        }
+    }
+
     use super::*;
     use crate::agents::{self, NewExec};
 
@@ -431,7 +864,9 @@ mod tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap()
@@ -609,9 +1044,258 @@ mod policy_gate_tests {
             model: None,
             resume_session: None,
             target_agent_id: None,
-            parent_agent_id: None,
-            max_duration: crate::executor::DEFAULT_MAX_DURATION,
+            parent: None,
+            max_duration: Some(crate::executor::DEFAULT_MAX_DURATION),
+            mode: crate::spec::LaunchMode::Headless,
+            role: crate::agents::ExecRole::Worker,
+            master_dispatch: false,
         }
+    }
+
+    #[test]
+    fn u17_codex_worker_and_takeover_rejected_before_rpc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("omt");
+        let calls = std::sync::Mutex::new(0);
+        let rpc = |_: &str, _: serde_json::Value| {
+            *calls.lock().unwrap() += 1;
+            Err::<serde_json::Value, String>("unexpected RPC".into())
+        };
+        std::fs::create_dir_all(crate::layout::exec_dir(tmp.path())).unwrap();
+        std::fs::write(
+            crate::layout::policy_file(tmp.path()),
+            r#"{"allowFromCli":true,"allowFromMcp":true,"harnesses":["codex"]}"#,
+        )
+        .unwrap();
+        for origin in [LaunchOrigin::Desktop, LaunchOrigin::Cli, LaunchOrigin::Mcp] {
+            let mut request = req(tmp.path(), tmp.path(), &bin, origin);
+            request.harness = "codex";
+            let error = start(&rpc, &request).unwrap_err();
+            assert!(
+                error.contains("Codex") && error.contains("worker"),
+                "{error}"
+            );
+            request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+            request.role = crate::agents::ExecRole::Takeover;
+            let error = start(&rpc, &request).unwrap_err();
+            assert!(error.contains("Codex") && error.contains("接管"), "{error}");
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert!(!tmp.path().join("agents").exists());
+    }
+
+    #[test]
+    fn u17_codex_master_resume_is_not_silently_relaunched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("omt");
+        let rpc = |_: &str, _: serde_json::Value| {
+            Err::<serde_json::Value, String>("unexpected RPC".into())
+        };
+        let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
+        request.harness = "codex";
+        request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+        request.role = crate::agents::ExecRole::Master;
+        request.resume_session = Some("thread-ref");
+        let err = start(&rpc, &request).unwrap_err();
+        assert!(err.contains("Codex") && err.contains("预检"), "{err}");
+    }
+
+    #[test]
+    fn c5_codex_headless_resume_does_not_use_interactive_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("omt");
+        // Pin a missing fake binary: the interactive branch must fail through
+        // the actual probe, without discovering or starting an installed Codex.
+        harness::upsert_config(
+            tmp.path(),
+            "codex",
+            harness::HarnessUserConfig {
+                enabled: true,
+                binary: harness::BinarySource::Manual {
+                    path: tmp.path().join("missing-codex").display().to_string(),
+                },
+                extra_args: vec![],
+                env: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
+        request.harness = "codex";
+        request.resume_session = Some("c5-thread");
+        assert!(preflight_resume(&request, false).is_ok());
+        request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+        request.role = crate::agents::ExecRole::Master;
+        let error = preflight_resume(&request, false).unwrap_err();
+        assert!(error.contains("Codex"), "{error}");
+        assert!(preflight_resume(&request, true).is_ok());
+        request.resume_session = None;
+        assert!(preflight_resume(&request, false).is_ok());
+    }
+
+    #[test]
+    fn terminal_resume_reference_prefers_current_and_rejects_invalid_targets() {
+        let mut agent = agents::AgentRecord {
+            harness: "pi".into(),
+            last_exec_id: Some("exec-current".into()),
+            last_session_id: Some("archived".into()),
+            ..Default::default()
+        };
+        let mut exec = agents::ExecRecord {
+            exec_id: "exec-current".into(),
+            mode: agents::ExecMode::Interactive,
+            role: agents::ExecRole::Master,
+            ..Default::default()
+        };
+        assert_eq!(
+            terminal_resume_reference(&agent, &exec).unwrap(),
+            "archived"
+        );
+        exec.harness_session_ref = Some("current".into());
+        assert_eq!(terminal_resume_reference(&agent, &exec).unwrap(), "current");
+        exec.harness_session_ref = Some("--invalid".into());
+        assert!(!terminal_resume_available(&agent, &exec));
+        exec.harness_session_ref = Some("  ".into());
+        agent.last_session_id = Some(String::new());
+        assert!(!terminal_resume_available(&agent, &exec));
+
+        // Codex may retry the exact startup target, never the archived ID.
+        agent.harness = "codex".into();
+        agent.last_session_id = Some("archived".into());
+        exec.harness_session_ref = None;
+        assert!(!terminal_resume_available(&agent, &exec));
+        exec.codex_session = Some(crate::codex_session::SessionState {
+            resume_target: Some("exact-target".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            terminal_resume_reference(&agent, &exec).unwrap(),
+            "exact-target"
+        );
+        agent.last_exec_id = Some("exec-newer".into());
+        assert!(!terminal_resume_available(&agent, &exec));
+    }
+
+    #[test]
+    fn terminal_resume_refusal_preserves_live_exec() {
+        use agents::ExecMode::{Headless, Interactive};
+        use agents::ExecRole::{Master, Takeover, Worker};
+        // Only a disposable sleep process is used; no real harness is started.
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        // Capability errors must still precede any session lookup.
+        for (harness, mode, role, expected_reason) in [
+            ("codex", Headless, Worker, "Codex worker 后台派发尚未验收"),
+            ("codex", Headless, Takeover, "Codex 接管尚未验收"),
+            ("codex", Headless, Master, "Codex 只能恢复当前交互主控 exec"),
+            ("pi", Interactive, Master, "未记录有效会话引用"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut child = ChildGuard(
+                std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap(),
+            );
+            let agent = agents::register_agent(
+                tmp.path(),
+                "h_test",
+                harness,
+                agents::NewExec {
+                    exec_id: "exec-u17".into(),
+                    node_id: None,
+                    run_id: None,
+                    binary_path: None,
+                    binary_args: vec![],
+                    model: None,
+                    launched_by: None,
+                    parent: None,
+                    mode,
+                    role,
+                },
+            )
+            .unwrap();
+            agents::update_exec(tmp.path(), "h_test", &agent.id, "exec-u17", |exec| {
+                exec.shim_pid = Some(child.0.id());
+                exec.shim_start_id =
+                    Some(crate::executor::process_start_identity(child.0.id()).unwrap());
+            })
+            .unwrap();
+            agents::mark_exec_spawned(
+                tmp.path(),
+                "h_test",
+                &agent.id,
+                "exec-u17",
+                child.0.id(),
+                Some(crate::executor::process_start_identity(child.0.id()).unwrap()),
+            )
+            .unwrap();
+            let before = agents::get_agent(tmp.path(), "h_test", &agent.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(before.status, agents::AgentRecordStatus::Running);
+            assert!(crate::control::shim_alive(&before.execs[0]));
+            let rpc = |_: &str, _: serde_json::Value| panic!("resume must not call daemon");
+            let err = resume_terminal(
+                &rpc,
+                tmp.path(),
+                &tmp.path().join("omt"),
+                "h_test",
+                tmp.path(),
+                &agent.id,
+                "exec-u17",
+                80,
+                24,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains(expected_reason), "{err}");
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "refused resume must not stop the live exec"
+            );
+            let after = agents::get_agent(tmp.path(), "h_test", &agent.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.status, agents::AgentRecordStatus::Running);
+            assert_eq!(
+                before, after,
+                "refused resume must not mutate the existing record"
+            );
+        }
+    }
+
+    /// U14：F-TERM-56 的 claude headless 闸门已移除——headless 派发不再
+    /// 以「后台派发」拒绝（原断言反向：拒绝发生在后续 daemon 调用的
+    /// unreachable 上，而非闸门文案）。
+    #[test]
+    fn headless_claude_no_longer_gated_before_daemon_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let rpc = |m: &str, _p: serde_json::Value| {
+            calls.lock().unwrap().push(m.to_string());
+            Err::<serde_json::Value, String>("unreachable".into())
+        };
+        let bin = tmp.path().join("omt");
+        let mut request = req(tmp.path(), tmp.path(), &bin, LaunchOrigin::Desktop);
+        request.harness = "claude";
+        let err = start(&rpc, &request).unwrap_err();
+        assert!(
+            !err.contains("后台派发"),
+            "U14 后 headless claude 不再有前置闸门：{err}"
+        );
+        assert!(
+            !calls.lock().unwrap().is_empty(),
+            "应继续走 daemon 调用（失败来自 unreachable 而非闸门）"
+        );
+        // 交互模式同样放行
+        request.mode = crate::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+        let err = start(&rpc, &request).unwrap_err();
+        assert!(!err.contains("后台派发"), "{err}");
     }
 
     /// MCP 默认被拒，且被拒时不发出任何 daemon 调用。
@@ -705,7 +1389,9 @@ mod policy_gate_tests {
                 binary_args: vec![],
                 model: None,
                 launched_by: None,
-                parent_agent_id: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Headless,
+                role: crate::agents::ExecRole::Worker,
             },
         )
         .unwrap();

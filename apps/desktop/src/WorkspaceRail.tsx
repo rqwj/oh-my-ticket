@@ -36,6 +36,8 @@ interface Props {
   /** 路径已失效的工作区（known-homes 的 missing 探测，按 path/homeId 双键）——置灰带警告 */
   isMissingWorkspace: (ws: WorkspaceEntry) => boolean
   settingsOpen: boolean
+  /** U8/R2：运行中终端数的角标（homeId → count；缺省不显示） */
+  terminalCounts?: Record<string, number>
   /** 添加弹窗由 App 托管（空状态的「添加工作区」按钮共用同一入口） */
   addOpen: boolean
   onSelect: (ws: WorkspaceEntry) => void
@@ -58,6 +60,7 @@ export function WorkspaceRail({
   errors,
   isMissingWorkspace,
   settingsOpen,
+  terminalCounts,
   addOpen,
   onSelect,
   onAdd,
@@ -139,6 +142,7 @@ export function WorkspaceRail({
           {workspaces.map(ws => {
             const missing = isMissingWorkspace(ws)
             const error = errors[ws.homeId]
+            const terminals = terminalCounts?.[ws.homeId] ?? 0
             const cls = [
               'rail-icon',
               ws.homeId === activeHomeId ? 'active' : '',
@@ -169,6 +173,11 @@ export function WorkspaceRail({
               >
                 <span className="rail-abbr">{abbreviationOf(ws.name)}</span>
                 {(missing || error) && <span className="rail-warn" aria-hidden>⚠</span>}
+                {terminals > 0 && (
+                  <span className="rail-badge" aria-label={`${terminals} 个运行中的终端`}>
+                    {terminals}
+                  </span>
+                )}
               </button>
             )
           })}

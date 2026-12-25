@@ -410,3 +410,67 @@ describe('U9 ExecutionDialog 绑定预选', () => {
     expect(screen.queryByText(/将派发至/)).toBeNull()
   })
 })
+
+
+// ── F-TERM-168：筛选面板折叠 ─────────────────────────────────────────────
+
+describe('F-TERM-168 筛选面板折叠', () => {
+  /** 受控渲染：onFilters 应用 patch 并 rerender（折叠状态在 filters 里，
+   * mock 不回写就什么都测不到——F-TERM-161 的稳定引用教训同类） */
+  const renderControlled = async (initial: Record<string, unknown> = {}) => {
+    const { TreePanel } = await import('../src/TreePanel')
+    let filters = { ...initial }
+    const updates: Array<Record<string, unknown>> = []
+    const apply = (patch: Record<string, unknown>) => {
+      updates.push(patch)
+      filters = { ...filters, ...patch }
+      tree.rerender(<TreePanel {...(baseProps(filters)) as never} />)
+    }
+    const baseProps = (f: Record<string, unknown>) => ({
+      nodes: [
+        { id: 'TICKET-1', type: 'ticket', title: 't1', status: 'open', priority: 0 },
+      ],
+      filters: f,
+      recentIds: [],
+      selectedId: null,
+      onSelect: vi.fn(),
+      onFilters: apply,
+    })
+    const tree = render(<TreePanel {...(baseProps(filters)) as never} />)
+    return { tree, updates }
+  }
+
+  it('默认展开；点「筛选」折叠——类型/状态/Archived/排序隐藏，搜索框、新建、# ID、P0–P3 保留', async () => {
+    const { updates } = await renderControlled()
+    // 展开态：Archived 与排序在场
+    expect(screen.getByText('🗃 Archived')).toBeTruthy()
+    expect(screen.getByText('No sorting')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
+    // 折叠状态经 filter bag 传递（collapsed patch）
+    expect(updates.at(-1)).toEqual({ collapsed: true })
+    // 折叠态：这些胶囊消失；搜索框 / 新建 / # ID / P0 保留
+    expect(screen.queryByText('🗃 Archived')).toBeNull()
+    expect(screen.queryByText('No sorting')).toBeNull()
+    expect(screen.getByPlaceholderText('Search id / title…')).toBeTruthy()
+    expect(screen.getByText('＋ 新建 Epic')).toBeTruthy()
+    expect(screen.getByText('# ID')).toBeTruthy()
+    expect(screen.getByText('P0')).toBeTruthy()
+    // 再点恢复展开
+    fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
+    expect(screen.getByText('🗃 Archived')).toBeTruthy()
+  })
+
+  it('折叠时被隐藏的筛选仍生效；有非默认筛选时按钮带标记', async () => {
+    await renderControlled({ types: ['ticket'], statuses: ['open'] })
+    fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
+    // 有收窄（types/statuses 显式设置）→ 折叠按钮带 ● 标记（列表变少的原因
+    // 折叠后要看得见）；filters 本身不被折叠重置（隐藏的筛选继续生效）
+    expect(screen.getByRole('button', { name: /●/ })).toBeTruthy()
+  })
+
+  it('全部默认时折叠按钮无标记', async () => {
+    await renderControlled()
+    fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
+    expect(screen.queryByRole('button', { name: /●/ })).toBeNull()
+  })
+})

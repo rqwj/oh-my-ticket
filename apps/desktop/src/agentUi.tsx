@@ -8,6 +8,26 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentRecord, LeaseNotice } from './types'
 
+/** U18：已选引用允许重试，持久化或认证状态可能已改变。 */
+export function codexResumeIssue(agent: AgentRecord): string | null {
+  if (agent.harness !== 'codex') return null
+  const exec = agent.execs.find(exec => exec.execId === agent.lastExecId)
+  if (exec?.mode !== 'interactive' || exec.role !== 'master') return null
+  const active = agent.status === 'starting' || agent.status === 'running'
+  const selection = exec.codexSession?.selection
+  if (active && (!selection || selection === 'unknown' || selection === 'pending')
+    && !exec.codexSession?.diagnostic) return null
+  if (selection === 'unknown' && exec.codexSession?.revision === 0
+    && exec.codexSession.resumeTarget && !exec.harnessSessionRef) return null
+  if (exec.codexSession?.selection !== 'selected' || !exec.harnessSessionRef) {
+    return '当前 Codex 会话引用尚未确认，无法恢复；不会使用其他会话。'
+  }
+  if (exec.codexSession.persistence === 'unavailable') {
+    return '当前会话尚未保存或预检失败；保存会话或修复配置后可再次恢复。'
+  }
+  return null
+}
+
 /** 两段式确认的自动还原窗口（ConfirmStopButton / ConfirmStopAllButton 与
  * F-EXEC-14(4) 删除的「放弃租约并删除」第二步共用）。 */
 export const CONFIRM_RESET_MS = 3000
@@ -24,9 +44,12 @@ export function agentDisplayName(agent: AgentRecord): string {
 export function ConfirmStopButton({
   claimed,
   onConfirm,
+  busy = false,
 }: {
   claimed: number | null
   onConfirm: () => void
+  /** F-TERM-140：exec_stop 在途——显示「停止中…」并禁用（优先于确认态） */
+  busy?: boolean
 }) {
   const [arming, setArming] = useState(false)
   useEffect(() => {
@@ -34,6 +57,13 @@ export function ConfirmStopButton({
     const timer = setTimeout(() => setArming(false), CONFIRM_RESET_MS)
     return () => clearTimeout(timer)
   }, [arming])
+  if (busy) {
+    return (
+      <button className="chip agent-stop-btn" disabled onClick={event => event.stopPropagation()}>
+        停止中…
+      </button>
+    )
+  }
   if (!arming) {
     return (
       <button

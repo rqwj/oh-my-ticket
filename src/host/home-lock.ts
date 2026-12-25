@@ -25,8 +25,8 @@
  * window remains TOCTOU-racy without a kernel flock; U5 closes it daemon-side
  * on this same path.
  */
-import { open, rename, rm, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { readFileSync, rmSync } from 'node:fs'
+import { open, rm, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { readFileSync, renameSync, rmSync } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -84,8 +84,9 @@ export interface HomeLockHandle {
   heartbeat(): Promise<void>
   /**
    * Stop heartbeating and unlink the lock — but only when the on-disk body
-   * still matches our token. Idempotent; never throws for a vanished or
-   * replaced lock.
+   * still matches our token. Relinquishes synchronously, then waits for all
+   * pending heartbeat writes and temporary-file cleanup. Idempotent; never
+   * throws for a vanished or replaced lock.
    */
   release(): Promise<void>
 }
@@ -125,10 +126,16 @@ async function readRaw(path: string): Promise<{ raw: string; mtimeMs: number } |
 }
 
 /** Atomic body rewrite (tmp + rename): readers never see a partial body. */
-async function writeBodyAtomic(path: string, body: HomeLockBody): Promise<void> {
+async function writeBodyAtomic(path: string, body: HomeLockBody, canPublish: () => boolean): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`
-  await writeFile(tmp, JSON.stringify(body), 'utf8')
-  await rename(tmp, path)
+  try {
+    await writeFile(tmp, JSON.stringify(body), 'utf8')
+    // No await between this check and publication: release must synchronously
+    // relinquish ownership even when a caller does not await its drain.
+    if (canPublish()) renameSync(tmp, path)
+  } finally {
+    await rm(tmp, { force: true })
+  }
 }
 
 type Inspection =
@@ -348,6 +355,8 @@ function buildHandle(
   let body: HomeLockBody = initialBody
   let released = false
   let lost = false
+  const pendingHeartbeats = new Set<Promise<void>>()
+  let releasePromise: Promise<void> | undefined
 
   const handle: HomeLockHandle = {
     home,
@@ -355,23 +364,29 @@ function buildHandle(
     get body(): Readonly<HomeLockBody> {
       return body
     },
-    async heartbeat(): Promise<void> {
-      if (released || lost) return
-      const current = await inspect(path)
-      // Lost ownership (stolen/replaced/removed): stop refreshing silently.
-      if (current.kind !== 'body' || current.body.token !== token) {
-        lost = true
-        stopTimer()
-        return
-      }
-      body = { ...body, heartbeatAt: iso(timing.now()) }
-      await writeBodyAtomic(path, body)
+    heartbeat(): Promise<void> {
+      if (released || lost) return Promise.resolve()
+      const pending = (async () => {
+        const current = await inspect(path)
+        if (released || lost) return
+        // Lost ownership (stolen/replaced/removed): stop refreshing silently.
+        if (current.kind !== 'body' || current.body.token !== token) {
+          lost = true
+          stopTimer()
+          return
+        }
+        body = { ...body, heartbeatAt: iso(timing.now()) }
+        await writeBodyAtomic(path, body, () => !released && !lost)
+      })()
+      pendingHeartbeats.add(pending)
+      const removePending = () => pendingHeartbeats.delete(pending)
+      void pending.then(removePending, removePending)
+      return pending
     },
-    async release(): Promise<void> {
-      if (released) return
+    release(): Promise<void> {
+      if (releasePromise !== undefined) return releasePromise
       released = true
       stopTimer()
-      liveHandles.delete(handle)
       // Synchronous handoff: release reads + unlinks OUR OWN lock with sync
       // fs so that an un-awaited `core.close()` followed immediately by a
       // fresh `OmtCore.open(home)` can never observe the stale file (the
@@ -384,6 +399,10 @@ function buildHandle(
       } catch {
         /* already gone or unreadable: nothing to release */
       }
+      releasePromise = Promise.allSettled(pendingHeartbeats).then(() => {
+        liveHandles.delete(handle)
+      })
+      return releasePromise
     },
   }
 

@@ -1,0 +1,11 @@
+{
+  "name": "Oh My Ticket · NSH",
+  "id": "com.ohmyticket.nsh",
+  "icon": "assets/oh-my-ticket.svg",
+  "version": "0.7.0",
+  "build": 1,
+  "capabilities": {
+    "process": { "execute": ["omt-nsh-bridge"], "env": ["OMT_HOME", "OMT_RUNTIME_DIR", "OMT_NSH_SAMPLE"] },
+    "windows": true
+  }
+}

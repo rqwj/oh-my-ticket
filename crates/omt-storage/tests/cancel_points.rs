@@ -131,6 +131,131 @@ fn count_events_total(conn: &rusqlite::Connection) -> i64 {
         .expect("events total")
 }
 
+fn recovery_records(storage: &Storage) -> (i64, i64) {
+    storage
+        .conn()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM journal WHERE command_id='cancel-cmd-1'),
+                (SELECT COUNT(*) FROM operations WHERE command_id='cancel-cmd-1')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn recovery_only_commands_converge_once_before_retirement() {
+    for point in [
+        "prepared",
+        "files_applied",
+        "db_committed",
+        "cleanup",
+        "success",
+    ] {
+        let (_dir, home) = temp_home();
+        let clock = fixed_clock();
+        seed_one_epic(&home, &clock);
+        let setup = open_storage(&home, &clock);
+        let before = count_events_total(setup.conn());
+        let plan = plan_update(&setup).recovery_only();
+        drop(setup);
+        let schedule = if point == "db_committed" {
+            FaultSchedule::at(plan.step_count() - 1)
+        } else {
+            FaultSchedule::never()
+        };
+        let mut storage = open_storage_armed(&home, &clock, schedule);
+        if point == "cleanup" {
+            // Abort the second delete and verify the first rolled back too.
+            storage
+                .conn()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_cleanup BEFORE DELETE ON operations
+                 BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
+                )
+                .unwrap();
+        }
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = storage.execute_cancellable(&plan, &|| {
+            matches!(
+                (
+                    point,
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                ),
+                ("prepared", 1) | ("files_applied", 2)
+            )
+        });
+        match point {
+            "success" => {
+                outcome.unwrap();
+                assert_eq!(recovery_records(&storage), (0, 0));
+            }
+            "prepared" | "files_applied" => {
+                assert_eq!(outcome.unwrap_err().code, "CANCELED");
+                assert_eq!(recovery_records(&storage), (1, 0));
+            }
+            _ => {
+                assert!(outcome.is_err());
+                assert_eq!(recovery_records(&storage), (1, 1));
+            }
+        }
+        drop(storage);
+        for _ in 0..2 {
+            let opened = open_storage(&home, &clock);
+            assert_eq!(recovery_records(&opened), (0, 0), "{point}");
+            assert_eq!(count_events_total(opened.conn()), before + 1, "{point}");
+            assert_eq!(
+                store::get_node(opened.conn(), "EPIC-0009")
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                "renamed by cancel test",
+                "{point}"
+            );
+            let keys: i64 = opened
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM operations WHERE command_id='seed-cancel-epic'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(keys, 1, "must not evict the explicit replay key");
+        }
+    }
+}
+
+#[test]
+fn old_pending_plans_keep_their_persistent_replay_result() {
+    let (_dir, home) = temp_home();
+    let clock = fixed_clock();
+    seed_one_epic(&home, &clock);
+    let mut storage = open_storage(&home, &clock);
+    let plan = plan_update(&storage);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let err = storage
+        .execute_cancellable(&plan, &|| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "CANCELED");
+    let mut old = serde_json::to_value(&plan).unwrap();
+    old.as_object_mut().unwrap().remove("recovery_only");
+    storage
+        .conn()
+        .execute(
+            "UPDATE journal SET plan_json=?1 WHERE command_id='cancel-cmd-1'",
+            [old.to_string()],
+        )
+        .unwrap();
+    drop(storage);
+    let mut opened = open_storage(&home, &clock);
+    assert_eq!(recovery_records(&opened), (1, 1));
+    let before = count_events_total(opened.conn());
+    assert_eq!(opened.execute(&plan).unwrap(), plan.result);
+    assert_eq!(count_events_total(opened.conn()), before);
+}
+
 /// Cancel AFTER prepared: the caller sees CANCELED, but the pending journal
 /// row rolls forward on the next open — convergence identical to a crash.
 #[test]

@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::executor::RpcFn;
 use crate::grants::TempGrant;
@@ -48,30 +48,11 @@ pub struct DaemonLink {
     handshake: serde_json::Value,
 }
 
-fn live_descriptor(runtime_dir: &Path) -> Option<omt_client::Descriptor> {
-    let d = omt_client::read_descriptor(runtime_dir)?;
-    (omt_client::pid_live(d.pid) && omt_client::endpoint_live(&d.endpoint)).then_some(d)
-}
-
-/// §39 daemon-link-stale-descriptor：轮询**存活**的 descriptor（pid 存活 +
-/// endpoint 可连，与 `live_descriptor` 同一判据）。`omt_client::
-/// wait_for_descriptor` 只看文件存在，会接受崩溃 daemon 残留的旧
-/// descriptor，拉起后的第一次 connect 因此必然失败。
-fn wait_for_live_descriptor(
-    runtime_dir: &Path,
-    timeout: Duration,
-) -> Option<omt_client::Descriptor> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(descriptor) = live_descriptor(runtime_dir) {
-            return Some(descriptor);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
+// §39 daemon-link-stale-descriptor / F-TERM-153：存活 descriptor 的判定与
+// 等待（pid 存活 + endpoint 可连）已下沉到 `omt_client::live_descriptor` /
+// `omt_client::wait_for_live_descriptor`，与桌面端 `daemon.rs::spawn_sidecar`
+// 共用同一实现。`omt_client::wait_for_descriptor` 只看文件存在，会接受崩溃
+// daemon 残留的旧 descriptor，拉起后的第一次 connect 因此必然失败。
 
 /// 以新会话拉起 daemon 并返回其 pid。§39 shim-daemon-zombie：起一个
 /// `wait()` 回收线程（同 `launch::spawn_shim`）——daemon 退出后不留僵尸
@@ -109,13 +90,14 @@ fn spawn_daemon_process(bin: &Path, runtime_dir: &Path) -> Result<u32, String> {
 
 fn spawn_daemon(bin: &Path, runtime_dir: &Path) -> Result<omt_client::Descriptor, String> {
     spawn_daemon_process(bin, runtime_dir)?;
-    wait_for_live_descriptor(runtime_dir, Duration::from_secs(10))
+    omt_client::wait_for_live_descriptor(runtime_dir, Duration::from_secs(10))
         .ok_or_else(|| "omt-daemon 10s 内未产出可用的 descriptor".to_string())
 }
 
 impl DaemonLink {
     fn enroll(runtime_dir: &Path, kind: &str, timeout: Duration) -> Result<Self, String> {
-        let descriptor = live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
+        let descriptor =
+            omt_client::live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
         // F-EXEC-10：自行 connect 并先在 socket 上装读写超时，再经 omt_client
         // 公开的 from_stream + enroll 组装连接——`connect_and_enroll` 不带
         // 超时，直接用会被 wedged daemon（accept 但永不回复）挂死。超时装在
@@ -185,7 +167,7 @@ impl DaemonLink {
         expected_home_id: Option<&str>,
         rpc_timeout: Duration,
     ) -> Result<Self, String> {
-        if live_descriptor(runtime_dir).is_none() {
+        if omt_client::live_descriptor(runtime_dir).is_none() {
             let bin = daemon_bin.ok_or("daemon 不在线，且没有可拉起的 omt-daemon")?;
             spawn_daemon(bin, runtime_dir)?;
         }
@@ -349,7 +331,7 @@ pub fn served_homes(
     runtime_dir: &Path,
     daemon_bin: Option<&Path>,
 ) -> Result<Vec<ServedHome>, String> {
-    if live_descriptor(runtime_dir).is_none() {
+    if omt_client::live_descriptor(runtime_dir).is_none() {
         let bin = daemon_bin.ok_or("daemon 不在线，且没有可拉起的 omt-daemon")?;
         spawn_daemon(bin, runtime_dir)?;
     }
@@ -433,42 +415,10 @@ mod tests {
         );
     }
 
-    fn write_descriptor(runtime: &Path, endpoint: &Path, pid: u32) {
-        std::fs::create_dir_all(runtime).unwrap();
-        std::fs::write(
-            omt_client::descriptor_path(runtime),
-            serde_json::json!({
-                "schemaVersion": 1,
-                "endpoint": endpoint.display().to_string(),
-                "generation": 1,
-                "pid": pid,
-                "bootToken": "test",
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    /// §39 daemon-link-stale-descriptor：崩溃 daemon 残留的 descriptor（pid
-    /// 已死、socket 不可连）不算就绪——等待必须超时返回 None；pid 存活且
-    /// socket 可连才返回。
-    #[test]
-    fn wait_for_live_descriptor_ignores_stale_descriptors() {
-        let tmp = tempfile::tempdir().unwrap();
-        let runtime = tmp.path().join("runtime");
-        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-        let dead_pid = gone.id();
-        gone.wait().unwrap();
-        write_descriptor(&runtime, &tmp.path().join("missing.sock"), dead_pid);
-        assert!(
-            wait_for_live_descriptor(&runtime, Duration::from_millis(300)).is_none(),
-            "陈旧 descriptor 不得被当成就绪"
-        );
-        let socket = tmp.path().join("live.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        write_descriptor(&runtime, &socket, std::process::id());
-        assert!(wait_for_live_descriptor(&runtime, Duration::from_millis(300)).is_some());
-    }
+    // §39 daemon-link-stale-descriptor / F-TERM-153：陈旧 descriptor 判定的
+    // 用例已随实现下沉到 omt-client（wait_for_live_descriptor_ignores_stale_
+    // descriptors / wait_for_live_descriptor_skips_stale_and_returns_the_
+    // late_live_one），此处不再重复。
 
     /// §39 shim-daemon-zombie：shim 拉起的 daemon 退出后必须被回收——僵尸
     /// 进程对 kill(pid, 0) 仍成功，pid_live 恒真。

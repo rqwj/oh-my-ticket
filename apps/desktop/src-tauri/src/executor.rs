@@ -141,6 +141,12 @@ pub async fn exec_start(
             let rpc = scope.rpc();
             let omt_bin = daemon::omt_sidecar_path()?;
             let runtime_dir = daemon::runtime_dir();
+            // KTD5：桌面端上限来自 exec/desktop.json（缺失/损坏回落默认值，
+            // 绝不阻塞派发——警告经 desktop_settings_get 在设置页显示）
+            let loaded = omt_exec::desktop_settings::load(&runtime_dir);
+            if let Some(warning) = &loaded.warning {
+                eprintln!("desktop.json 读取警告：{warning}");
+            }
             let outcome = omt_exec::launch::start(
                 &rpc,
                 &omt_exec::launch::LaunchRequest {
@@ -155,8 +161,13 @@ pub async fn exec_start(
                     model: model.as_deref(),
                     resume_session: resume_session.as_deref(),
                     target_agent_id: agent_id.as_deref(),
-                    parent_agent_id: None,
-                    max_duration: omt_exec::executor::DEFAULT_MAX_DURATION,
+                    parent: None,
+                    max_duration: omt_exec::desktop_settings::desktop_max_duration(
+                        &loaded.settings,
+                    ),
+                    mode: omt_exec::spec::LaunchMode::Headless,
+                    role: omt_exec::agents::ExecRole::Worker,
+                    master_dispatch: false,
                 },
             )?;
             follow(
@@ -278,6 +289,32 @@ pub fn exec_policy_get() -> Result<serde_json::Value, String> {
 pub fn exec_policy_set(policy: omt_exec::policy::ExecPolicy) -> Result<serde_json::Value, String> {
     omt_exec::policy::save(&daemon::runtime_dir(), &policy)?;
     exec_policy_get()
+}
+
+/// U3（KTD5）：设置页读取桌面端自有设置 exec/desktop.json。损坏回落默认值
+/// 并把警告带回界面，绝不报错阻塞。
+#[tauri::command(async)]
+pub fn desktop_settings_get() -> Result<serde_json::Value, String> {
+    let runtime_dir = daemon::runtime_dir();
+    let file = omt_exec::layout::desktop_settings_file(&runtime_dir);
+    let loaded = omt_exec::desktop_settings::load(&runtime_dir);
+    Ok(serde_json::json!({
+        "settings": loaded.settings,
+        "defaults": omt_exec::desktop_settings::DesktopSettings::default(),
+        "path": file.display().to_string(),
+        "source": if file.is_file() { "file" } else { "default" },
+        "warning": loaded.warning,
+    }))
+}
+
+/// U3（KTD5）：merge 语义保存（只覆盖 patch 里出现的键——旧前端没带上的
+/// 新字段不会被重置）。INVALID_INPUT 等结构化错误平铺成文本。
+#[tauri::command(async)]
+pub fn desktop_settings_set(patch: serde_json::Value) -> Result<serde_json::Value, String> {
+    let runtime_dir = daemon::runtime_dir();
+    omt_exec::desktop_settings::apply_patch(&runtime_dir, &patch)
+        .map_err(|p| format!("{}：{}", p.code, p.message))?;
+    desktop_settings_get()
 }
 
 #[cfg(test)]

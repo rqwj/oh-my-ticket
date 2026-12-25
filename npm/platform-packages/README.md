@@ -54,21 +54,13 @@ with them. On a `v*` tag push the job:
   consumes `bin/omt-daemon`, but both binaries ship so `npx omt doctor` works.
 - NO `exports` field: deep-file resolution
   (`@oh-my-ticket/<dir>/bin/omt-daemon`) must stay reachable.
-- Unknown directory names fail the workflow loudly (extend its
-  `dir_to_triple` mapping together with this table).
+- The release job currently fills only `darwin-arm64`. Other directories
+  are templates. Extend the archive matrix and the workflow together.
 
-The root package will list all four under `optionalDependencies` pinned to
-the workspace product version (`0.2.0` today): installing `oh-my-ticket` from
-npm pulls the matching triple automatically, while absence/404 stays
-non-fatal — resolution then falls back to PATH/prefixes and finally errors
-with product channel guidance.
-
-**Sequencing (frozen-lockfile constraint)**: the declaration lands in root
-`package.json` only AT the first platform publish. Before that, committed
-`package.json` omits it — pnpm silently drops unresolvable optional deps
-from the lockfile, which breaks `--frozen-lockfile` specifier parity in
-CI. The root-publish flow therefore must: (1) run the platform-package
-publish job first, (2) stamp the `optionalDependencies` block into
-`package.json` (same stamping pass as `npm version`), (3) pack/publish the
-root. Source checkouts are unaffected — they resolve the daemon from
-`target/` builds or product-channel installs either way.
+The published `dsh-oh-my-ticket` manifest declares
+`@oh-my-ticket/darwin-arm64` as an optional dependency. The platform
+package is published first. A workspace-only pnpm override excludes it
+from source installations so a new version can build with a frozen
+lockfile before it is published. The override does not enter the npm
+tarball. Check the packed manifest and run `node scripts/pack-smoke.mjs`
+before publishing.

@@ -1,7 +1,7 @@
 {
   "name": "oh-my-ticket-desktop",
   "private": true,
-  "version": "0.6.6",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,10 +12,13 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2",
+    "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-notification": "^2.7.0",
     "@tauri-apps/plugin-shell": "^2",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-unicode11": "0.9.0",
+    "@xterm/xterm": "6.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

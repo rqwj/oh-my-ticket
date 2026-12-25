@@ -133,6 +133,27 @@ fn wait_endpoint(ctx: &TestCtx) -> String {
     }
 }
 
+/// daemon 已服务 home 的 homeId（handshake homes[0]）。
+fn served_home_id(ctx: &TestCtx) -> String {
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("live daemon descriptor");
+    let mut client = common::TestClient::connect(&descriptor.endpoint).expect("connect");
+    let handshake = client
+        .call(
+            "handshake/request",
+            json!({
+                "protocolVersion": "1.0",
+                "client": { "kind": "cli", "name": "mcp-spec-home-id" },
+            }),
+        )
+        .expect("helper handshake");
+    handshake["homes"][0]["homeId"]
+        .as_str()
+        .expect("served homeId")
+        .to_string()
+}
+
 fn initialize(mcp: &mut McpProcess) {
     let response = mcp.request(
         "initialize",
@@ -289,7 +310,7 @@ fn mcp_tools_list_matches_parity_matrix_minus_home_family() {
     assert!(!stderr.contains("token"), "stderr token-free: {stderr}");
 }
 
-/// Full CRUD + run claim/report through MCP tools, then clean cancel.
+/// Full CRUD and claim/report, late cancel rejection and a valid pending cancel.
 #[test]
 fn mcp_crud_and_run_flows_work_end_to_end() {
     let ctx = TestCtx::spawn();
@@ -473,6 +494,36 @@ fn mcp_crud_and_run_flows_work_end_to_end() {
         "run__control",
         json!({ "homeId": home_id, "runId": run_id, "action": "cancel" }),
     );
+    // The only item was reported done. A delayed cancel must leave that
+    // terminal result intact, including when it comes through MCP.
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("CONFLICT"));
+    let completed = call_tool(
+        &mut mcp,
+        "run__get",
+        json!({ "homeId": home_id, "runId": run_id }),
+    );
+    assert_eq!(tool_payload(&completed)["run"]["status"], "completed");
+
+    let other = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({ "homeId": home_id, "type": "ticket", "title": "待取消项", "parentId": story_id }),
+    );
+    let pending = call_tool(
+        &mut mcp,
+        "run__create",
+        json!({ "homeId": home_id, "title": "cancel me", "nodeIds": [tool_payload(&other)["node"]["nodeId"]] }),
+    );
+    let pending_id = tool_payload(&pending)["run"]["runId"].clone();
+    let response = call_tool(
+        &mut mcp,
+        "run__control",
+        json!({ "homeId": home_id, "runId": pending_id, "action": "cancel" }),
+    );
     assert_eq!(
         response
             .pointer("/result/isError")
@@ -480,6 +531,12 @@ fn mcp_crud_and_run_flows_work_end_to_end() {
         Some(false),
         "cancel: {response}"
     );
+    let canceled = call_tool(
+        &mut mcp,
+        "run__get",
+        json!({ "homeId": home_id, "runId": pending_id }),
+    );
+    assert_eq!(tool_payload(&canceled)["run"]["status"], "canceled");
 
     let stderr = mcp.shutdown();
     daemon.kill();
@@ -938,4 +995,805 @@ fn mcp_ping_stays_responsive_while_a_local_tool_call_blocks() {
         "ticket 不存在 → exec__start 报错（证明响应确实来自被阻塞的那个调用）: {exec_reply}"
     );
     mcp.shutdown();
+}
+
+// ── U11 / KTD6·KTD7·KTD12：终端主 agent 的独立派发身份 ───────────────────
+
+/// §97 F-TERM-133：把派发出的 exec 在测试结束时停掉并等 shim 收口——
+/// drop 守卫保证断言 panic 时也执行（否则 shim 会在测试杀 daemon 后
+/// discover-or-spawn 拉起无 --home 的孤儿 daemon）。
+struct StopWorkersOnDrop<'a> {
+    runtime_dir: &'a std::path::Path,
+    home_id: &'a str,
+}
+
+impl Drop for StopWorkersOnDrop<'_> {
+    fn drop(&mut self) {
+        let Ok((workers, _)) = omt_exec::agents::list_agents(self.runtime_dir, self.home_id) else {
+            return;
+        };
+        let ids: Vec<_> = workers
+            .into_iter()
+            .filter_map(|worker| worker.last_exec_id)
+            .collect();
+        for id in &ids {
+            let _ = omt_exec::control::stop_exec(self.runtime_dir, id);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            let alive = ids.iter().any(|id| {
+                omt_exec::control::find_exec(self.runtime_dir, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|loc| omt_exec::control::shim_alive(&loc.exec))
+            });
+            if !alive {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        eprintln!("测试工作区的 worker 未在 20s 内停止");
+    }
+}
+
+/// KTD6：坐实一个 master exec 记录（interactive + master 角色），shim 身份
+/// 指向本测试进程（存活、起始身份可查）。`shim_pid` 传 `None` 时写一个不可
+/// 能存活的 pid——伪造 / 已死形态。返回 agentId。
+fn seed_master_exec(ctx: &TestCtx, exec_id: &str, live: bool) -> String {
+    let agent = omt_exec::agents::register_agent(
+        &ctx.runtime_dir,
+        "h_master",
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: exec_id.into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .expect("register master agent");
+    let pid = if live {
+        std::process::id()
+    } else {
+        999_999 // 不可能存活的 pid → shim_alive 严格判定为死
+    };
+    let start = omt_exec::executor::process_start_identity(pid).ok();
+    omt_exec::agents::update_exec(&ctx.runtime_dir, "h_master", &agent.id, exec_id, |e| {
+        e.shim_pid = Some(pid);
+        e.shim_start_id = start;
+    })
+    .expect("record shim identity");
+    agent.id
+}
+
+/// KTD6：校验过的 master 桥暴露本地工具；headless 子 agent（OMT_EXEC_ID）
+/// 照旧不暴露（既有 Q-12 测试覆盖），master 桥是其对偶。
+#[test]
+fn master_bridge_exposes_local_tools() {
+    let ctx = TestCtx::spawn_named("mcp-master-tools");
+    let _daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    wait_endpoint(&ctx);
+    let agent_id = seed_master_exec(&ctx, "exec-m1", true);
+    let marker = format!("h_master/{agent_id}/exec-m1");
+    let mut mcp = McpProcess::spawn_with(
+        &ctx,
+        &["--actor", "master:exec-m1"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    initialize(&mut mcp);
+    let names = tool_names(&mut mcp);
+    assert!(
+        names.iter().any(|n| n == "exec__start"),
+        "master 桥必须看到 exec__start：{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "exec__stop"),
+        "master 桥必须看到 exec__stop：{names:?}"
+    );
+    mcp.shutdown();
+}
+
+/// KTD6：伪造 / 已死的 master 标记，以及没有环境标记的 master actor 声明，
+/// 一律按嵌套处理——本地工具不暴露。
+#[test]
+fn forged_or_unbacked_master_claims_expose_no_local_tools() {
+    let ctx = TestCtx::spawn_named("mcp-master-forged");
+    let _daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    wait_endpoint(&ctx);
+    // 已死的 master exec（shim_pid 不存活）
+    let dead_agent = seed_master_exec(&ctx, "exec-dead", false);
+    let dead_marker = format!("h_master/{dead_agent}/exec-dead");
+    let mut mcp = McpProcess::spawn_with(
+        &ctx,
+        &["--actor", "master:exec-dead"],
+        &[("OMT_MASTER_EXEC", &dead_marker)],
+    );
+    initialize(&mut mcp);
+    let names = tool_names(&mut mcp);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("exec__") || n.starts_with("harness__")),
+        "已死 master 标记不得暴露本地工具：{names:?}"
+    );
+    mcp.shutdown();
+
+    // 无环境标记的 master actor 声明（裸跑 --actor master:…）
+    let mut mcp = McpProcess::spawn_with(&ctx, &["--actor", "master:exec-ghost"], &[]);
+    initialize(&mut mcp);
+    let names = tool_names(&mut mcp);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("exec__") || n.starts_with("harness__")),
+        "无标记的 master actor 声明不得暴露本地工具：{names:?}"
+    );
+    // 存活的 master 标记 + 错配的 worker actor（exec:）→ 嵌套闸门照拦
+    let live_agent = seed_master_exec(&ctx, "exec-live", true);
+    let live_marker = format!("h_master/{live_agent}/exec-live");
+    let mut mcp = McpProcess::spawn_with(
+        &ctx,
+        &["--actor", "exec:exec-live"],
+        &[("OMT_MASTER_EXEC", &live_marker)],
+    );
+    initialize(&mut mcp);
+    let names = tool_names(&mut mcp);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("exec__") || n.starts_with("harness__")),
+        "worker actor 配 master 标记属于身份错配：{names:?}"
+    );
+    mcp.shutdown();
+}
+
+/// KTD6：master actor 超过 daemon 的 64 字符 actorNamespace 上限——启动时
+/// 显式拒绝（而不是被 Registry::issue 静默降级成 mcp:<pid>）。
+#[test]
+fn master_actor_over_64_chars_fails_at_startup() {
+    let ctx = TestCtx::spawn_named("mcp-master-actor-cap");
+    let _daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    wait_endpoint(&ctx);
+    let long_exec = format!("exec-{}", "x".repeat(60));
+    let stderr_path = ctx.dir.path().join("mcp-long-actor.stderr");
+    let stderr = std::fs::File::create(&stderr_path).expect("create stderr");
+    let mut child = std::process::Command::new(std::path::PathBuf::from(env!("CARGO_BIN_EXE_omt")))
+        .arg("--runtime-dir")
+        .arg(ctx.runtime_dir_str())
+        .arg("--actor")
+        .arg(format!("master:{long_exec}"))
+        .arg("mcp")
+        .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn omt mcp");
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait mcp");
+    assert!(
+        !status.success(),
+        "超限的 master actor 必须启动失败：{status}"
+    );
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(stderr.contains("64"), "错误必须点名 64 字符上限：{stderr}");
+}
+
+/// F-TERM-149：master 凭据读不到目标工作区的工单时，home-not-scoped 的
+/// 拒绝信息要写明「跨工作区派发不需要先读工单」——验收第 12 项里 claude
+/// 先调 node__get 被拒、据此推断 exec__start 也会被拒而自我放弃。提示只
+/// 给 master 命名空间；普通 MCP 会话（无 actor）不加（读取范围不扩大，
+/// F-TERM-113 的收紧不变）。
+#[test]
+fn home_scope_denial_hints_masters_to_dispatch_directly() {
+    let ctx = TestCtx::spawn_named("f149-hint");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    // 先起桥（凭据 mint 时只有 A），再声明第二个工作区 B——A 的凭据读
+    // 不到 B（home-not-scoped 的形态；验收第 12 项的时序同此：ws2 由
+    // exec__start 的 KTD13 路径事后声明）
+    let mut master = McpProcess::spawn_with(&ctx, &["--actor", "master:exec-f149"], &[]);
+    initialize(&mut master);
+    let mut plain = McpProcess::spawn(&ctx);
+    initialize(&mut plain);
+    let home_b_dir = ctx.dir.path().join("ws-b");
+    std::fs::create_dir_all(home_b_dir.join(".omt")).expect("mk ws-b");
+    let descriptor =
+        common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+            .expect("descriptor");
+    let (mut client, cred) = common::connected_client(&descriptor.endpoint, "cli").expect("cli");
+    let declared = client
+        .call(
+            "home/declare",
+            common::authed(json!({ "path": home_b_dir.join(".omt") }), &cred),
+        )
+        .expect("declare ws-b");
+    let home_b = declared["homeId"].as_str().expect("homeId B").to_string();
+
+    // master 命名空间的 MCP 桥：拒绝信息带提示
+    let result = call_tool(
+        &mut master,
+        "node__get",
+        json!({ "homeId": home_b, "nodeId": "TICKET-0001" }),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("home-not-scoped") || text.contains("FORBIDDEN"),
+        "{text}"
+    );
+    assert!(
+        text.contains("不需要先读"),
+        "master 的拒绝要写明跨工作区派发不需要先读工单：{text}"
+    );
+    assert!(
+        text.contains("exec__start"),
+        "提示要指向 exec__start：{text}"
+    );
+    master.shutdown();
+
+    // 普通 MCP 会话（无 actor 命名空间）：不带提示
+    let result = call_tool(
+        &mut plain,
+        "node__get",
+        json!({ "homeId": home_b, "nodeId": "TICKET-0001" }),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !text.contains("不需要先读"),
+        "非 master 的拒绝不加派发提示：{text}"
+    );
+    plain.shutdown();
+    daemon.kill();
+}
+
+/// KTD7 / AE3：终端主 agent 的派发授权读 terminalMasterDispatch——关闭时
+/// POLICY_DENIED 并指向派发策略；开启后**同一会话**（不重启 mcp）下一次
+/// 派发即可成功；外部 MCP 客户端（无 master 身份）此时仍被 allowFromMcp
+/// 拦下。派发成功路径用假 pi 全链路（真 daemon + 真 shim）。
+#[test]
+fn master_dispatch_gates_on_terminal_master_dispatch() {
+    let ctx = TestCtx::spawn_named("mcp-master-dispatch");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    // 假 pi：退出前把环境快照落进工作区根（验证 KTD6 的不继承）
+    install_fake_pi(
+        &ctx,
+        // §91 F-TERM-127(1)：先写临时文件再 rename，轮询 is_file() 后读到的必是完整内容
+        r#"env | grep -E '^OMT_(MASTER_EXEC|EXEC_ID)=' > env-snapshot.txt.tmp || true; mv env-snapshot.txt.tmp env-snapshot.txt; exec sleep 60"#,
+    );
+    let ticket = create_ticket_chain(&ctx);
+    let home_id = served_home_id(&ctx);
+    // 主控记录在 h_master，单独的目标工作区仅有本测试派出的 workers。
+    // 即使本应拒绝的请求错误地启动了进程，也在退出路径收口。
+    let workers = StopWorkersOnDrop {
+        runtime_dir: &ctx.runtime_dir,
+        home_id: &home_id,
+    };
+    let agent_id = seed_master_exec(&ctx, "exec-dispatch", true);
+    let marker = format!("h_master/{agent_id}/exec-dispatch");
+    let mut mcp = McpProcess::spawn_with(
+        &ctx,
+        &["--actor", "master:exec-dispatch"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    initialize(&mut mcp);
+    // AE3：默认关闭 → POLICY_DENIED / terminalMasterDispatch，信息指向设置
+    let result = call_tool(
+        &mut mcp,
+        "exec__start",
+        json!({"homeId": home_id, "harness": "pi", "nodeId": ticket}),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.starts_with("POLICY_DENIED"), "POLICY_DENIED：{text}");
+    assert!(
+        text.contains("terminalMasterDispatch") && text.contains("派发策略"),
+        "拒绝信息点名开关并指向设置入口：{text}"
+    );
+    // §89 F-TERM-111（M5a）：allowFromMcp=true 也不放行关着开关的 master
+    //（变异「闸门回落到全局开关」在此失败）
+    std::fs::create_dir_all(ctx.runtime_dir.join("exec")).unwrap();
+    std::fs::write(
+        ctx.runtime_dir.join("exec/policy.json"),
+        r#"{"allowFromMcp": true, "harnesses": ["pi"]}"#,
+    )
+    .unwrap();
+    let result = call_tool(
+        &mut mcp,
+        "exec__start",
+        json!({"homeId": home_id, "harness": "pi", "nodeId": ticket}),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("terminalMasterDispatch"),
+        "master 授权只看 terminalMasterDispatch（allowFromMcp=true 不放行）：{text}"
+    );
+    // 打开独立开关（不重启终端 / mcp），同时关闭普通 MCP 派发。
+    std::fs::write(
+        ctx.runtime_dir.join("exec/desktop.json"),
+        r#"{"terminalMasterDispatch": true}"#,
+    )
+    .unwrap();
+    // F-TERM-113：master 派发的目标工作区必须在图标栏镜像 rail.json 里
+    omt_exec::rail::save(&ctx.runtime_dir, std::slice::from_ref(&ctx.home))
+        .expect("seed rail.json");
+    // U19：同一主控仍受目标白名单、并发和时长限制。先拒绝已安装的假 pi，
+    // 再放行一次，检查 shim 实得的上限，并在这个 worker 运行时再派一次。
+    let request =
+        json!({"homeId": home_id, "harness": "pi", "nodeId": ticket, "maxDurationSec": 3600});
+    let mut policy = omt_exec::policy::ExecPolicy {
+        harnesses: vec!["omp".into()],
+        max_concurrent: 1,
+        max_duration_sec: 60,
+        ..Default::default()
+    };
+    omt_exec::policy::save(&ctx.runtime_dir, &policy).unwrap();
+    let denied = call_tool(&mut mcp, "exec__start", request.clone());
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let message = denied["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        message.starts_with("POLICY_DENIED") && message.contains("白名单"),
+        "{message}"
+    );
+
+    policy.harnesses = vec!["pi".into()];
+    omt_exec::policy::save(&ctx.runtime_dir, &policy).unwrap();
+    let result = call_tool(&mut mcp, "exec__start", request.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let outcome = tool_payload(&result);
+    assert!(
+        outcome["execId"].as_str().is_some_and(|v| !v.is_empty()),
+        "派发成功返回 execId：{outcome}"
+    );
+    let dispatched_exec = outcome["execId"].as_str().unwrap().to_string();
+    let dir = omt_exec::layout::agent_dir(
+        &ctx.runtime_dir,
+        &home_id,
+        outcome["agentId"].as_str().unwrap(),
+    )
+    .unwrap();
+    let spec = omt_exec::spec::LaunchSpec::read(&omt_exec::layout::exec_file(
+        &dir,
+        &dispatched_exec,
+        omt_exec::layout::ExecFile::Spec,
+    ))
+    .unwrap();
+    assert_eq!(spec.max_duration_secs, Some(60));
+    let denied = call_tool(&mut mcp, "exec__start", request);
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let message = denied["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        message.starts_with("POLICY_DENIED") && message.contains("达到 policy 上限 1"),
+        "{message}"
+    );
+    // KTD6 / §89 F-TERM-108：master 派出的子 agent 不得继承 master 标记。
+    // cwd = workspace_root_of(home)（执行器同款推导——测试 home 目录名不是
+    // `.omt` 时根就是 home 本身）；OMT_EXEC_ID 是子 agent 自己的嵌套标记，
+    // 必须在（删掉清洗的变异在「不得出现 OMT_MASTER_EXEC」与「必须在
+    // OMT_EXEC_ID」两处都被咬住）
+    let workspace_root =
+        omt_exec::executor::workspace_root_of(std::path::Path::new(ctx.home_str()));
+    let snapshot = workspace_root.join("env-snapshot.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !snapshot.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let snapshot = std::fs::read_to_string(&snapshot).unwrap_or_default();
+    assert!(
+        !snapshot.contains("OMT_MASTER_EXEC"),
+        "子 agent 环境不得继承 master 标记：{snapshot}"
+    );
+    assert!(
+        snapshot.lines().any(|l| l.starts_with("OMT_EXEC_ID=")),
+        "子 agent 必须带自己的嵌套标记：{snapshot}"
+    );
+    // 外部 MCP 客户端（无 master 身份）：terminalMasterDispatch=true 不放行
+    // allowFromMcp=false 的普通会话（KTD7：两个开关相互独立）
+    let mut outsider = McpProcess::spawn(&ctx);
+    initialize(&mut outsider);
+    let result = call_tool(
+        &mut outsider,
+        "exec__start",
+        json!({"homeId": home_id, "harness": "pi", "nodeId": ticket}),
+    );
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let text = result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("allowFromMcp"),
+        "外部 MCP 客户端仍被 allowFromMcp 拦下：{text}"
+    );
+    outsider.shutdown();
+    // §97 F-TERM-133：正常路径在杀 daemon **之前**停等 shim——shim 的收尾
+    //（租约释放）会对死 daemon 做 discover-or-spawn 拉起无 --home 的孤儿
+    //（先杀 daemon 再等 shim 的时序留了 ~1-2s 的窗口）。守卫只兜断言
+    // panic 的早退（那时 daemon 还活着，finalize 不触发拉起）。
+    drop(workers);
+    mcp.shutdown();
+    daemon.kill();
+}
+
+/// §97 F-TERM-133：只读分支的「全退避重连 + **重试**」行为守卫——用
+/// OMT_DELAY_BEFORE_METHOD 让 daemon 收到 node/list 后先睡：请求已送达、
+/// 响应未回时杀掉 daemon，制造**响应阶段**失败（陈旧 socket 重启场景只会
+/// 打到写入阶段分支，测不到这里）。重连的退避等出新 daemon，重试成功；
+/// 「重连但不重试」（R4）的变异在此返回错误。
+#[test]
+fn read_failure_waits_out_restart_window_and_retries() {
+    let ctx = TestCtx::spawn_named("mcp-read-phase-retry");
+    let mut daemon = common::DaemonProcess::spawn_with_env(
+        &ctx,
+        &["--home", ctx.home_str()],
+        &[("OMT_DELAY_BEFORE_METHOD", "node/list:8000".to_string())],
+    );
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    let mut mcp = McpProcess::spawn(&ctx);
+    initialize(&mut mcp);
+    // 发出 node/list（手工 id，不等应答）——daemon 已收到、睡在延迟钩子上
+    mcp.send_raw(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "tools/call",
+            "params": { "name": "node__list", "arguments": {} }
+        })
+        .to_string(),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    // 杀 daemon（请求已送达、响应未回 → 客户端读到 EOF = 响应阶段失败），
+    // 随后起一个无延迟的新 daemon——退避重连应等出它并重试
+    daemon.kill();
+    assert!(common::wait_descriptor_gone(
+        &ctx.runtime_dir,
+        std::time::Duration::from_secs(20)
+    ));
+    let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon 回来");
+    // 读行直到 id 9001 的应答（重连 + 重试后到达）；R4 变异会把原始 IO
+    // 错误写回（isError=true）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut reply = None;
+    while std::time::Instant::now() < deadline {
+        let mut line = String::new();
+        use std::io::BufRead as _;
+        let n = mcp.stdout.read_line(&mut line).expect("read line");
+        assert!(n > 0, "mcp stdout closed");
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if value["id"].as_u64() == Some(9001) {
+                reply = Some(value);
+                break;
+            }
+            mcp.skipped.push(line.trim().to_string());
+        }
+    }
+    let reply = reply.expect("20s 内应收到 id 9001 的应答（重连+重试）");
+    assert_eq!(
+        reply["result"]["isError"], false,
+        "响应阶段失败的只读调用应经全退避重连后重试成功：{reply}"
+    );
+    mcp.shutdown();
+}
+
+/// U19 / F-TERM-134(1)：daemon 已创建节点，但 MCP 没收到应答。此时重连
+/// 必须可用，才能区分「只重连」和「重放了、碰巧没连上」。
+#[test]
+fn lost_create_response_reconnects_without_duplicating_the_node() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    let ctx = TestCtx::spawn_named("mcp-committed-write");
+    let _daemon = DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    let home = served_home_id(&ctx);
+    let backend = omt_client::read_descriptor(&ctx.runtime_dir).unwrap();
+    let front = TestCtx::spawn_named("mcp-lost-reply");
+    let socket = front.dir.path().join("reply.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let front_descriptor = omt_client::descriptor_path(&front.runtime_dir);
+    std::fs::write(
+        &front_descriptor,
+        serde_json::to_vec(&omt_client::Descriptor {
+            endpoint: socket.to_str().unwrap().to_owned(),
+            ..backend.clone()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 仅首个连接经中转。握手直接转发；等真 daemon 成功应答 create 才关闭
+    // 连接，精确模拟丢应答窗口，不依赖 sleep 或调度顺序。
+    let proxy = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut front = BufReader::new(stream.unwrap());
+            let mut request = String::new();
+            if front.read_line(&mut request).unwrap() == 0 {
+                continue; // 初始 endpoint_live 探活
+            }
+            front
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut daemon = BufReader::new(UnixStream::connect(&backend.endpoint).unwrap());
+            daemon
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            for method in ["handshake/request", "node/create"] {
+                let incoming: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(incoming["method"], method);
+                daemon.get_mut().write_all(request.as_bytes()).unwrap();
+                let mut reply = String::new();
+                assert!(daemon.read_line(&mut reply).unwrap() > 0);
+                let result: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(result["id"], incoming["id"]);
+                if method == "node/create" {
+                    return result["result"]["node"]["nodeId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+                front.get_mut().write_all(reply.as_bytes()).unwrap();
+                request.clear();
+                assert!(front.read_line(&mut request).unwrap() > 0);
+            }
+        }
+        panic!("MCP 未建立业务连接");
+    });
+    let agent_id = seed_master_exec(&front, "exec-lost-reply", true);
+    let marker = format!("h_master/{agent_id}/exec-lost-reply");
+    let mut mcp = McpProcess::spawn_with(
+        &front,
+        &["--actor", "master:exec-lost-reply"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    initialize(&mut mcp);
+    assert!(tool_names(&mut mcp)
+        .iter()
+        .any(|name| name == "exec__start"));
+    std::fs::copy(
+        omt_client::descriptor_path(&ctx.runtime_dir),
+        &front_descriptor,
+    )
+    .unwrap();
+    let result = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home, "type": "epic", "title": "lost-create-response"}),
+    );
+    let committed = proxy.join().unwrap();
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(
+        result["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("connection closed before response"),
+        "{result}"
+    );
+    // 只撤下测试客户端的描述符。下一次读只能复用丢应答时已重建的连接；
+    // 若错误路径只是上抛，让后续读自己重连，这里也能查出。
+    std::fs::remove_file(front_descriptor).unwrap();
+    let list = call_tool(&mut mcp, "node__list", json!({"homeId": home}));
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    let payload = tool_payload(&list);
+    let nodes = payload["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{payload}");
+    assert_eq!(nodes[0]["nodeId"], committed);
+    mcp.shutdown();
+}
+
+/// KTD12：daemon 重启掐断 socket 后，主 agent 桥的下一次调用自动重连
+///（重读 descriptor + 重新握手）并成功。
+#[test]
+fn daemon_restart_reconnects_on_next_call() {
+    let ctx = TestCtx::spawn_named("mcp-master-reconnect");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon");
+    let home_id = served_home_id(&ctx);
+    let agent_id = seed_master_exec(&ctx, "exec-recon", true);
+    let marker = format!("h_master/{agent_id}/exec-recon");
+    let mut mcp = McpProcess::spawn_with(
+        &ctx,
+        &["--actor", "master:exec-recon"],
+        &[("OMT_MASTER_EXEC", &marker)],
+    );
+    initialize(&mut mcp);
+    // 先来一次成功的读调用
+    let result = call_tool(&mut mcp, "node__list", json!({}));
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    // daemon 重启（descriptor 轮换）
+    daemon.kill();
+    assert!(common::wait_descriptor_gone(
+        &ctx.runtime_dir,
+        std::time::Duration::from_secs(20)
+    ));
+    // §97 F-TERM-133：重启后的**首个调用是写**——陈旧 socket 的写入阶段
+    // 失败（请求未送达）经「立即重连 + 重放」应一次成功并恰好创建一个节点
+    //（「只重放只读动词」「不重连」的变异在此失败）。只读分支的行为由
+    // read_failure_waits_out_restart_window_and_retries 单独守。
+    let backoff_total: u64 = omt_runtime::mcp::RECONNECT_BACKOFF_MS.iter().sum();
+    let write_started = std::time::Instant::now();
+    let write_result = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
+    );
+    let write_elapsed = write_started.elapsed();
+    assert_eq!(
+        write_result["result"]["isError"], true,
+        "断线期间的写调用必须报错：{write_result}"
+    );
+    assert!(
+        write_elapsed < std::time::Duration::from_millis(backoff_total / 2),
+        "daemon 不在时写不得吃退避（{write_elapsed:?}；阈值 = 退避总和 {backoff_total}ms 的一半）"
+    );
+    let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    common::wait_for_descriptor(&ctx.runtime_dir, std::time::Duration::from_secs(20))
+        .expect("daemon 回来");
+    // 重启后第一个调用就是写：立即重连 + 重放，一次成功
+    let write2 = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type": "epic", "title": "replay-probe"}),
+    );
+    assert_eq!(
+        write2["result"]["isError"], false,
+        "重启后未送达的写应立即重连并重放、一次成功：{write2}"
+    );
+    // 后续读写照常（通道已修复）
+    let list = call_tool(&mut mcp, "node__list", json!({}));
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    // 恰好一个 replay-probe：断线期的写未落库，成功的写只落一次
+    let serialized = serde_json::to_string(&tool_payload(&list)).unwrap_or_default();
+    assert_eq!(
+        serialized.matches("replay-probe").count(),
+        1,
+        "只应创建一个 replay-probe：{serialized}"
+    );
+    mcp.shutdown();
+}
+
+#[test]
+fn restarted_bridge_recovers_original_home_scope_without_reading_new_homes() {
+    let ctx = TestCtx::spawn_named("mcp-original-scope");
+    let mut daemon = common::DaemonProcess::spawn(&ctx, &["--home", ctx.home_str()]);
+    let home_id = served_home_id(&ctx);
+    let mut mcp = McpProcess::spawn(&ctx);
+    initialize(&mut mcp);
+    assert_eq!(
+        call_tool(&mut mcp, "node__list", json!({"homeId": home_id}))["result"]["isError"],
+        false
+    );
+    daemon.kill();
+    assert!(common::wait_descriptor_gone(
+        &ctx.runtime_dir,
+        std::time::Duration::from_secs(20)
+    ));
+    let _daemon2 = common::DaemonProcess::spawn(&ctx, &["--home", ctx.global_home_str()]);
+    let endpoint = wait_endpoint(&ctx);
+    // The bridge reconnects before the desktop has reopened the workspace.
+    let unavailable = call_tool(&mut mcp, "node__list", json!({"homeId": home_id}));
+    assert_eq!(unavailable["result"]["isError"], true, "{unavailable}");
+    let (mut desktop, credential) =
+        common::connected_client(&endpoint, "desktop").expect("desktop");
+    desktop
+        .call(
+            "home/declare",
+            common::authed(json!({"path": ctx.home}), &credential),
+        )
+        .expect("reopen original home");
+    let new_path = ctx.dir.path().join("new-workspace");
+    std::fs::create_dir_all(&new_path).unwrap();
+    let new_home = desktop
+        .call(
+            "home/declare",
+            common::authed(json!({"path": new_path}), &credential),
+        )
+        .expect("declare new home")["homeId"]
+        .clone();
+    let recovered = call_tool(
+        &mut mcp,
+        "node__create",
+        json!({"homeId": home_id, "type":"epic", "title":"original-scope-recovered"}),
+    );
+    assert_eq!(
+        recovered["result"]["isError"], false,
+        "original scope must recover: {recovered}"
+    );
+    let listed = call_tool(&mut mcp, "node__list", json!({"homeId": home_id}));
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert_eq!(
+        tool_payload(&listed)["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|node| node["title"] == "original-scope-recovered")
+            .count(),
+        1,
+        "a denied write is retried once, without duplication"
+    );
+    let denied = call_tool(&mut mcp, "node__list", json!({"homeId": new_home}));
+    assert_eq!(
+        denied["result"]["isError"], true,
+        "reconnect must not expand into a new home: {denied}"
+    );
+    assert!(denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("FORBIDDEN"));
+    mcp.shutdown();
+}
+
+/// mcp_spec 侧的假 pi 与 ticket 链（与 local_tools_cli 的同名脚手架同构）。
+fn install_fake_pi(ctx: &TestCtx, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = ctx.dir.path().join("fake-pi");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    omt_harness::harness::upsert_config(
+        &ctx.runtime_dir,
+        "pi",
+        omt_harness::harness::HarnessUserConfig {
+            enabled: true,
+            binary: omt_harness::harness::BinarySource::Manual {
+                path: path.display().to_string(),
+            },
+            extra_args: vec![],
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+}
+
+fn create_ticket_chain(ctx: &TestCtx) -> String {
+    let mut parent = String::new();
+    for (kind, title) in [
+        ("epic", "master dispatch epic"),
+        ("story", "master dispatch story"),
+        ("ticket", "master dispatch ticket"),
+    ] {
+        let mut args = vec!["create", "--type", kind, "--title", title];
+        if !parent.is_empty() {
+            args.extend(["--parent", parent.as_str()]);
+        }
+        let out = std::process::Command::new(std::path::PathBuf::from(env!("CARGO_BIN_EXE_omt")))
+            .arg("--runtime-dir")
+            .arg(ctx.runtime_dir_str())
+            .args(&args)
+            .env("OMT_RUNTIME_DIR", ctx.runtime_dir_str())
+            .output()
+            .expect("run omt");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        parent = value["node"]["nodeId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create 未返回 nodeId：{value}"))
+            .to_string();
+    }
+    parent
 }

@@ -3,6 +3,11 @@
   "version": "0.0.0-semantically-released",
   "description": "macOS arm64 (aarch64-apple-darwin) omt-daemon + omt binaries for oh-my-ticket — DSH adapter fallback channel; filled from GitHub Releases by CI.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rqwj/oh-my-ticket.git",
+    "directory": "npm/platform-packages/darwin-arm64"
+  },
   "os": [
     "darwin"
   ],

@@ -4,9 +4,9 @@
 
 | 版本 | 位置 | 语义 |
 |------|------|------|
-| **产品版本** | 根 `Cargo.toml` `[workspace.package] version`（当前 0.6.6） | 唯一事实源。`omt`/`omt-daemon` 二进制、release tag（`v<X.Y.Z>`）、桌面包、npm 平台包全部由此派生（release workflow 校验 tag==版本，不一致 fail）。 |
-| **npm 根包 SemVer** | 根 `package.json` `version` | DSH 插件分发节奏独立演进；声明 runtime 兼容下限而非锁步。 |
-| **协议版本** | 握手 `protocolVersion`（当前 1.0） | MAJOR 断裂才升级；MINOR/特性以 `features` 开放映射追加（如 `homeDeclare`）。 |
+| **产品版本** | 根 `Cargo.toml` 的 `[workspace.package] version` | 该版本决定 CLI、daemon、两款桌面、GitHub 标签和 npm 平台包的版本。以仓库版本文件为准。 |
+| **npm 根包 SemVer** | 根 `package.json` 的 `version` | DSH 插件与产品同步发布。可选平台包使用同一小版本的兼容范围。参阅[同步脚本](../../scripts/sync-version.mjs)。 |
+| **协议版本** | 握手 `protocolVersion` | 破坏兼容的变化需升级主版本。新增能力通过 `features` 开放映射协商。 |
 
 ## 版本漂移行为（F4）
 
@@ -14,7 +14,8 @@
   报错文案（不再指向 --home，而是提示升级 daemon）。
 - `omt doctor` 在线前导输出 `runtime.match: true|false|"unknown"`——
   升级后第一时间可核对「已装二进制 vs 运行中 daemon」（R10）。
-- daemon 空闲退出后，下一次 spawn 自然换代到新二进制。
+- 自动恢复已知工作区需要 `homeDeclareExpectedId`。旧 daemon 缺少这一能力时，桌面跳过自动重开，避免误写替换后的目录。详见[声明与重连](protocol.md)。
+- daemon 空闲退出后，下一次拉起使用新二进制。可用[跨版升级演练](../plans/2026-12-25-2330-omt-stable-release-review.md#复现升级演练)核对真实配套程序。
 
 ## 平台支持
 

@@ -88,8 +88,11 @@ fn request<'a>(
         model: None,
         resume_session: None,
         target_agent_id: None,
-        parent_agent_id: None,
-        max_duration: Duration::from_secs(60),
+        parent: None,
+        max_duration: Some(Duration::from_secs(60)),
+        mode: omt_exec::spec::LaunchMode::Headless,
+        role: omt_exec::agents::ExecRole::Worker,
+        master_dispatch: false,
     }
 }
 
@@ -108,7 +111,7 @@ fn launch_returns_once_harness_is_spawned_and_exec_finishes_later() {
         &request(&runtime, &home_path, &omt),
     )
     .unwrap();
-    assert_eq!(outcome.run_id, "RUN-1");
+    assert_eq!(outcome.run_id.as_deref(), Some("RUN-1"));
     let at_return = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
         .unwrap()
         .unwrap();
@@ -154,6 +157,90 @@ fn launch_returns_once_harness_is_spawned_and_exec_finishes_later() {
             break;
         }
         assert!(Instant::now() < shim_deadline, "shim 未在 30s 内退出");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::process::Command::new(&omt)
+        .args(["--runtime-dir", runtime.to_str().unwrap(), "daemon-stop"])
+        .status();
+}
+
+/// KTD4 / U4：Workspace 目标 + interactive 模式（内嵌终端主 agent 的启动
+/// 路径）：不碰任何 run RPC、不创建 run；记录与 spec 里 mode/role 如实落盘；
+/// 同一 agent 活跃期间追加 exec 被 busy 规则拒绝（AE2 后端部分）。PTY 宿主
+/// 在 U5 落地——此处 shim 仍走管道路径，假 harness 照常 spawn/退出。
+#[test]
+fn workspace_interactive_launch_skips_runs_and_rejects_concurrent_append() {
+    let (t, runtime, home_path) = setup("sleep 5\nexit 0");
+    let _serial = isolated(t.path());
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon {
+        calls: Mutex::new(vec![]),
+    };
+    let mut req = request(&runtime, &home_path, &omt);
+    req.target = omt_exec::executor::LaunchTarget::Workspace;
+    req.mode = omt_exec::spec::LaunchMode::Interactive {
+        cols: 120,
+        rows: 36,
+    };
+    req.role = omt_exec::agents::ExecRole::Master;
+    req.unattended = false;
+    let outcome = omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req)
+        .expect("Workspace 目标应可启动");
+
+    assert_eq!(outcome.run_id, None, "Workspace 目标不创建 run");
+    let calls = fake.calls.lock().unwrap();
+    assert!(
+        calls.is_empty(),
+        "Workspace 目标不得发起任何 daemon RPC（run/node 全跳过）：{calls:?}"
+    );
+    drop(calls);
+
+    let agent = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
+        .unwrap()
+        .unwrap();
+    let exec = &agent.execs[0];
+    assert_eq!(exec.mode, omt_exec::agents::ExecMode::Interactive);
+    assert_eq!(exec.role, omt_exec::agents::ExecRole::Master);
+    assert_eq!(exec.run_id, None);
+
+    // spec 落盘形态：v2 + interactive（初始尺寸）+ master
+    let spec_path = runtime
+        .join("agents/h_test")
+        .join(&outcome.agent_id)
+        .join(format!("{}.spec.json", outcome.exec_id));
+    let spec_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path).unwrap()).unwrap();
+    assert_eq!(spec_raw["schemaVersion"], 2, "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["kind"], "interactive", "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["cols"], 120, "{spec_raw}");
+    assert_eq!(spec_raw["mode"]["rows"], 36, "{spec_raw}");
+    assert_eq!(spec_raw["role"], "master", "{spec_raw}");
+    assert_eq!(spec_raw["runId"], serde_json::Value::Null, "{spec_raw}");
+
+    // AE2 后端：同一 agent 的交互式 exec 仍活跃，任何再追加都被 busy 规则拒绝
+    let mut again = request(&runtime, &home_path, &omt);
+    again.target = omt_exec::executor::LaunchTarget::Workspace;
+    again.mode = omt_exec::spec::LaunchMode::Interactive { cols: 80, rows: 24 };
+    again.role = omt_exec::agents::ExecRole::Master;
+    again.target_agent_id = Some(&outcome.agent_id);
+    let err = omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &again)
+        .unwrap_err();
+    assert!(
+        err.contains("仍在运行") || err.contains("并发"),
+        "活跃 agent 的追加 exec 必须被 busy 规则拒绝：{err}"
+    );
+
+    // 收尾：停止 → 等 shim 退出 → 停 daemon
+    let _ = omt_exec::control::stop_exec(&runtime, &outcome.exec_id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let agent = omt_exec::agents::get_agent(&runtime, "h_test", &outcome.agent_id)
+            .unwrap()
+            .unwrap();
+        if !omt_exec::control::shim_alive(&agent.execs[0]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "shim 未在 30s 内退出");
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = std::process::Command::new(&omt)
@@ -228,4 +315,109 @@ fn cli_launches_respect_max_concurrent_across_calls() {
     let _ = std::process::Command::new(&omt)
         .args(["--runtime-dir", runtime.to_str().unwrap(), "daemon-stop"])
         .status();
+}
+
+// ── §91 F-TERM-123：launch 层守卫直测 ─────────────────────────────────────
+
+/// §91 F-TERM-123(a)：launch::start 的 master 闸门独立于 local.rs 层成立——
+/// master_dispatch=true 且开关关闭时拒绝、零 daemon RPC；单删 launch 层
+/// 分支的变异在此失败。Cli 来源同样读 terminalMasterDispatch（F-TERM-105）。
+#[test]
+fn launch_gate_denies_master_dispatch_regardless_of_origin() {
+    let (t, runtime, home_path) = setup("sleep 5\nexit 0");
+    let _serial = isolated(t.path());
+    let omt = PathBuf::from(env!("CARGO_BIN_EXE_omt"));
+    let fake = FakeDaemon {
+        calls: Mutex::new(vec![]),
+    };
+    // 默认无 desktop.json（开关关闭）
+    let mut req = request(&runtime, &home_path, &omt);
+    req.origin = omt_exec::policy::LaunchOrigin::Cli;
+    req.master_dispatch = true;
+    req.harness = "pi";
+    let err =
+        omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req).unwrap_err();
+    assert!(err.contains("terminalMasterDispatch"), "{err}");
+    {
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls.is_empty(), "闸门拒绝先于任何 daemon RPC：{calls:?}");
+    }
+
+    // 开关开启 → 闸门放行（用白名单外的 harness 让失败落在白名单检查上，
+    // 不发起真实 spawn）：错误不再指向 terminalMasterDispatch
+    omt_exec::desktop_settings::save(
+        &runtime,
+        &omt_exec::desktop_settings::DesktopSettings {
+            terminal_master_dispatch: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut req = request(&runtime, &home_path, &omt);
+    req.origin = omt_exec::policy::LaunchOrigin::Cli;
+    req.master_dispatch = true;
+    req.harness = "harness-ghost";
+    let err =
+        omt_exec::launch::start(&|m: &str, p: serde_json::Value| fake.rpc(m, p), &req).unwrap_err();
+    assert!(err.contains("白名单"), "{err}");
+    assert!(
+        !err.contains("terminalMasterDispatch"),
+        "开关开启后不再被该闸门拒绝：{err}"
+    );
+    let calls = fake.calls.lock().unwrap();
+    assert!(calls.is_empty(), "两段都零 daemon RPC：{calls:?}");
+}
+
+/// §91 F-TERM-123(c)：takeover_agent 拒绝含 master 角色 exec 的 agent——
+/// 终端主 agent 用「恢复会话」，不是接管对象。
+#[test]
+fn takeover_rejects_master_role_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path();
+    let agent = omt_exec::agents::register_agent(
+        runtime,
+        "h_tk_m",
+        "claude",
+        omt_exec::agents::NewExec {
+            exec_id: "exec-masterish".into(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: omt_exec::agents::ExecMode::Interactive,
+            role: omt_exec::agents::ExecRole::Master,
+        },
+    )
+    .unwrap();
+    omt_exec::agents::update_agent_status(
+        runtime,
+        "h_tk_m",
+        &agent.id,
+        omt_exec::agents::AgentRecordStatus::Exited,
+        omt_exec::agents::AgentAttachment::None,
+    )
+    .unwrap();
+    // 手工补会话引用（update_exec 不写 agent 级字段——直接改 JSON）
+    let path = omt_exec::layout::agent_file(runtime, "h_tk_m", &agent.id).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["lastSessionId"] = serde_json::json!("s-master");
+    std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+    let dummy = |_m: &str, _p: serde_json::Value| Ok(serde_json::json!({}));
+    let err = omt_exec::launch::takeover_agent(
+        &dummy,
+        runtime,
+        std::path::Path::new("/bin/true"),
+        "h_tk_m",
+        std::path::Path::new("/tmp/ws/.omt"),
+        &agent.id,
+        80,
+        24,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("主 agent"), "{err}");
 }

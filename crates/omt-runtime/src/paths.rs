@@ -2,8 +2,10 @@
 //!
 //! The resolution contract (precedence table, multi-surface agreement,
 //! descriptor invariants, daemon-binary override order) is authored in
-//! `docs/runtime/config.md`; this module is the Rust half of the three
-//! implementations that document pins (U2/R2 backlink).
+//! `docs/runtime/config.md`; the implementation lives in
+//! `omt_client::runtime_dir` (CF7：桌面端与 CLI 必须解析到同一目录，
+//! 漂移的副本会让 `<rt>` 键控的产物互相找不到)，本模块委托并保留
+//! daemon 专属的布局常量。
 //!
 //! Choice (documented in README.md): the per-user runtime directory is
 //! `$OMT_RUNTIME_DIR` when set (tests + sandboxes), otherwise
@@ -35,16 +37,7 @@ pub const SOCKET_REL: &str = "omt/daemon.sock";
 /// Resolve the per-user runtime dir. Precedence:
 /// `--runtime-dir` argument > `OMT_RUNTIME_DIR` env > `~/.omt/run`.
 pub fn resolve(explicit: Option<&str>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return PathBuf::from(dir);
-    }
-    if let Ok(dir) = std::env::var("OMT_RUNTIME_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".omt").join("run")
+    omt_client::runtime_dir::resolve(explicit)
 }
 
 /// Absolute path of the IPC endpoint inside the runtime dir.

@@ -117,49 +117,50 @@ export function SettingsPanel({ homes, legacyDshByHome, activeHome, homeDir }: P
       ) : section === 'policy' ? (
         <ExecPolicySection />
       ) : (
-        <>
-          <section>
-            <h3>Daemon</h3>
+        <div className="settings-page">
+          <section className="settings-card">
+            <h4>Daemon</h4>
             {status ? (
-              <dl className="status-grid">
-                <dt>状态</dt><dd>{status.running ? '运行中' : '未运行'}</dd>
-                <dt>pid</dt><dd>{status.pid ?? '—'}</dd>
-                <dt>代际</dt><dd>{status.generation ?? '—'}</dd>
+              <dl className="settings-kv">
+                <dt>状态</dt>
+                <dd><span className={`status-dot ${status.running ? 'on' : 'off'}`} />{status.running ? '运行中' : '未运行'}</dd>
+                <dt>pid</dt><dd className="mono">{status.pid ?? '—'}</dd>
+                <dt>代际</dt><dd className="mono">{status.generation ?? '—'}</dd>
                 <dt>endpoint</dt><dd className="mono">{status.endpoint ?? '—'}</dd>
               </dl>
             ) : (
-              <p className="empty-hint">读取中…</p>
+              <p className="settings-hint">读取中…</p>
             )}
           </section>
-          <section>
-            <div className="section-header">
-              <h3>DSH 集成</h3>
-              <button className="chip active" disabled={installing} onClick={() => void installPlugin()}>
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <h4>DSH 集成</h4>
+              <button className="chip primary" disabled={installing} onClick={() => void installPlugin()}>
                 {installing ? '安装中…' : '安装 DSH 插件…'}
               </button>
             </div>
-            <p className="empty-hint">
+            <p className="settings-hint">
               把 oh-my-ticket 插件装进本机 dsh（web profile）。版本与本桌面 app 保持一致；
               未装全局 dsh 时可改用 dsh 源码开发环境安装。
             </p>
             {installMessage && <p className="info-banner">{installMessage}</p>}
+            {/* U1b / §64 遗留：旧 dsh harness 条目保留在 bag，不静默丢弃
+                （dsh 接入属后续版本）——按 home 逐条提示，不只看当前 home */}
+            {homes
+              .filter(h => legacyDshByHome[h.homeId])
+              .map(h => (
+                <p key={h.homeId} className="info-banner">
+                  「{workspaceNameOf(h.path ?? '', homeDir)}」：dsh harness 后续版本支持，当前配置已保留
+                </p>
+              ))}
           </section>
-          {/* U1b / §64 遗留：旧 dsh harness 条目保留在 bag，不静默丢弃
-              （dsh 接入属后续版本）——按 home 逐条提示，不只看当前 home */}
-          {homes
-            .filter(h => legacyDshByHome[h.homeId])
-            .map(h => (
-              <p key={h.homeId} className="info-banner">
-                「{workspaceNameOf(h.path ?? '', homeDir)}」：dsh harness 后续版本支持，当前配置已保留
-              </p>
-            ))}
           {isAdmin && (
-            <section>
-              <h3>Admin</h3>
-              <p className="empty-hint">管理操作区（凭据已授权 admin 族）</p>
+            <section className="settings-card">
+              <h4>Admin</h4>
+              <p className="settings-hint">管理操作区（凭据已授权 admin 族）</p>
             </section>
           )}
-        </>
+        </div>
       )}
     </div>
   )

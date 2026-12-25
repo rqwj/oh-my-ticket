@@ -23,8 +23,16 @@
 //! （`local_tools::LOCAL_TOOLS`——harness / exec 族）；`exec__start` 的 policy
 //! 在调用时检查。注入桥（`--actor exec:*`）与带 `OMT_EXEC_ID` 的进程（被
 //! 派发的 harness 自己起的 `omt mcp`）不暴露任何本地工具（Q-12 权限放大闸门）。
+//! U11（KTD6）：终端主 agent 桥（环境 `OMT_MASTER_EXEC` + `--actor
+//! master:<execId>`）经服务端校验后**例外放行**本地工具；伪造 / 已死 / 错配
+//! 的标记与无标记的 master actor 声明一律按嵌套处理。校验经
+//! `LocalTools::master_gate` 缝进行——本模块被 daemon 链接，不得直接引用
+//! omt_exec（KD-E9）。
+//! KTD12：daemon 调用经 `DaemonLink` 有界重连（daemon 重启 / 升级后重读
+//! descriptor、重新握手），不重放结果未知的写请求。
 
 use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
 
 use omt_domain::error::Problem;
 
@@ -143,19 +151,25 @@ pub fn serve(
     // Restricted enrollment: node/run/events only — home administration
     // and adapter UI bags stay outside the agent surface (R7).
     let (actor, name) = enroll_identity(globals);
+    // KTD6：master actor 受 daemon 64 字符 actorNamespace 上限约束——超限会被
+    // Registry::issue 静默降级成 mcp:<pid>，主 agent 的 daemon 身份就再也对
+    // 不上号。与其静默，启动时显式拒绝（execId 由执行面生成、长度可控，
+    // 这条断言只在生成规则漂移时触发）。
+    if actor.contains("/master:") && actor.chars().count() > 64 {
+        return Err(Problem::new(
+            "INVALID_INPUT",
+            format!("master MCP actor 超过 daemon 的 64 字符上限（{actor}）——execId 过长"),
+        ));
+    }
     let requested_actor = actor.clone();
     let options = omt_client::EnrollOptions {
         kind: "mcp".into(),
         name: Some(name),
         actor_namespace: Some(actor),
-        operations: None,
+        operations: Some(vec!["node".into(), "run".into(), "events".into()]),
         credential_path: None,
     };
-    let mut enrollment = omt_client::Client::connect_and_enroll_with_operations(
-        &descriptor,
-        &options,
-        &["node", "run", "events"],
-    )?;
+    let enrollment = omt_client::Client::connect_and_enroll(&descriptor, &options)?;
 
     // F-U3-14: `Registry::issue` (auth.rs) downgrades an out-of-policy
     // actorNamespace request SILENTLY (never errors) — a length overflow
@@ -169,15 +183,52 @@ pub fn serve(
     }
 
     // Q-5 / Q-12：注入给 harness 的桥（actor exec:*），或被派发 harness 自己起的
-    // omt mcp（进程环境带 OMT_EXEC_ID）都不暴露本地工具——被派发的 agent 不能再派发
+    // omt mcp（进程环境带 OMT_EXEC_ID）都不暴露本地工具——被派发的 agent 不能再派发。
+    // KTD6：master 桥（环境 OMT_MASTER_EXEC + actor master:<execId>）经服务端
+    // 校验（agent 记录坐实 interactive+master、shim 存活、actor 同指）后暴露；
+    // 伪造 / 已死 / 错配的标记，以及没有环境标记的 master actor 声明，一律按
+    // 嵌套处理。校验经 LocalTools::master_gate 缝进行（实现只在 omt 二进制——
+    // 本文件被 daemon 链接，不得直接引用 omt_exec，KD-E9）。调用时
+    // （exec/start、exec/stop）LocalImpl 还会逐次重校验。
     let nested = globals
         .actor
         .as_deref()
         .is_some_and(|a| a.starts_with("exec:"))
         || std::env::var("OMT_EXEC_ID").is_ok_and(|v| !v.is_empty());
-    let local = local.filter(|_| !nested);
+    let claimed_master_actor = globals
+        .actor
+        .as_deref()
+        .is_some_and(|a| a.starts_with("master:"));
+    let local_tools_allowed = !nested
+        && match local {
+            None => false,
+            Some(tools) => match tools.master_gate() {
+                Ok(validated) => validated || !claimed_master_actor,
+                Err(reason) => {
+                    log_line("warning: master 标记校验失败，本地工具不暴露（按嵌套处理）");
+                    eprintln!("[omt-mcp] {reason}");
+                    false
+                }
+            },
+        };
+    let local = local.filter(|_| local_tools_allowed);
 
     log_line("mcp server ready (scoped grant: node/run/events)");
+
+    // KTD12：daemon 连接的有界重连壳。daemon 重启 / 升级会掐断 socket——
+    // 长时间运行的主 agent 桥在下一次调用时重读 descriptor、重新握手；
+    // 写操作仅在确认未执行时重试，结果未知则交还给调用方。
+    let mut link = DaemonLink {
+        runtime_dir: runtime_dir.clone(),
+        original_homes: enrollment.handshake["credential"]["homes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|home| home.as_str().map(str::to_string))
+            .collect(),
+        options,
+        client: enrollment.client,
+    };
 
     // §49 mcp-stdio-worker：本地工具调用（exec__start 最长 60s 锁等待 + 30s
     // 就绪握手、harness__list ~14s 探测）放到**单个工作线程**上顺序执行——
@@ -243,9 +294,7 @@ pub fn serve(
                     let name = request["params"]["name"].as_str().unwrap_or_default();
                     let arguments = request["params"]["arguments"].clone();
                     match action_of(name) {
-                        Some(action) => {
-                            Some(call_tool(&mut enrollment.client, action, arguments, &id))
-                        }
+                        Some(action) => Some(call_tool(&mut link, action, arguments, &id)),
                         None => match (&local_worker, local_action_of(name)) {
                             // §49：派给工作线程——本线程立刻回到读循环（ping
                             // 不被本地调用阻塞）；响应由工作线程按 id 写出。
@@ -305,6 +354,181 @@ struct LocalCall {
     arguments: serde_json::Value,
     id: serde_json::Value,
     is_notification: bool,
+}
+
+/// KTD12：daemon 调用经此壳进行。传输层失败（omt_client 标记
+/// `details.transport` 的 IO——daemon 业务层的 IO 不算）的处置见
+/// [`TransportRoute`]（§97 F-TERM-133 决策：只读动词**不论失败阶段**都走
+/// 全退避重连 + 重试——读幂等，且要等出 daemon 的重启窗口；写动词按阶段
+/// 分流——写入阶段失败（请求未送达）立即重连一次并重放，响应阶段失败
+/// 只立即重连修通道、不重放，原始错误交还调用方）。
+struct DaemonLink {
+    runtime_dir: std::path::PathBuf,
+    options: omt_client::EnrollOptions,
+    client: omt_client::Client,
+    /// Preserve the initial grant across reconnects; newly declared workspaces
+    /// must not become readable as a side effect of recovering the connection.
+    original_homes: Vec<String>,
+}
+
+/// 重连尝试的退避间隔（总计 ≤ ~3s；成功即返回）。pub 供集成测试按总和
+/// 推导耗时阈值（§95 F-TERM-131(2)）。
+pub const RECONNECT_BACKOFF_MS: &[u64] = &[200, 700, 2000];
+/// Backoff and all enrollment attempts share a single recovery window.
+const RECONNECT_BUDGET: Duration = Duration::from_secs(3);
+
+/// 重连后即使响应丢失也可安全重放的只读动词。
+const READ_ONLY_ACTIONS: &[&str] = &[
+    "node/get",
+    "node/list",
+    "node/tree",
+    "node/search",
+    "run/get",
+    "run/list",
+    "events/resume",
+];
+
+/// §97 F-TERM-133：传输层失败后的处置路由（纯函数——决策表由单测锁定，
+/// e2e 只守行为）。只读动词幂等：不论失败阶段都全退避重连后重试（等出
+/// daemon 重启窗口）；写动词按失败阶段分流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportRoute {
+    /// 全退避重连后重试一次（只读动词——写入或响应阶段失败都适用）
+    BoundedRetry,
+    /// 立即重连一次（daemon 不在时不吃退避），连上**即重放**——写入阶段
+    /// 失败意味着请求未送达，对端不可能执行过，重放安全
+    ImmediateReplay,
+    /// 立即重连一次修好通道，**不重放**（响应阶段失败 = 请求可能已执行），
+    /// 原始错误交还调用方
+    ReconnectOnly,
+    /// 非传输层失败（含 daemon 业务层 IO——不带 transport 标记）——原样交还
+    PassThrough,
+}
+
+fn route_transport(problem: &Problem, action: &str) -> TransportRoute {
+    if problem.code != "IO" {
+        return TransportRoute::PassThrough;
+    }
+    let Some(details) = problem.details.as_ref() else {
+        return TransportRoute::PassThrough;
+    };
+    if details["transport"] != serde_json::json!(true) {
+        return TransportRoute::PassThrough;
+    }
+    let read_only = READ_ONLY_ACTIONS.contains(&action);
+    match (details["phase"].as_str(), read_only) {
+        (Some("write"), true) | (Some("read"), true) => TransportRoute::BoundedRetry,
+        (Some("write"), false) => TransportRoute::ImmediateReplay,
+        (Some("read"), false) => TransportRoute::ReconnectOnly,
+        _ => TransportRoute::PassThrough,
+    }
+}
+
+impl DaemonLink {
+    fn call(
+        &mut self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, Problem> {
+        let problem = match self.client.call(action, params.clone()) {
+            Ok(value) => return Ok(value),
+            Err(problem) => problem,
+        };
+        let deadline = Instant::now() + RECONNECT_BUDGET;
+        match route_transport(&problem, action) {
+            TransportRoute::BoundedRetry => self.reconnect_bounded(deadline)?,
+            TransportRoute::ImmediateReplay => {
+                self.reconnect_once(deadline).map_err(|_| problem)?;
+            }
+            TransportRoute::ReconnectOnly => {
+                let _ = self.reconnect_once(deadline);
+                return Err(problem);
+            }
+            TransportRoute::PassThrough
+                if omt_client::is_unknown_credential(&problem)
+                    || self.can_refresh_home_scope(&problem, &params) =>
+            {
+                self.reconnect_once(deadline)?;
+            }
+            TransportRoute::PassThrough => return Err(problem),
+        }
+        // Never feed the retry back through recovery, even if the failure
+        // changes from an authorization denial to a lost write response.
+        self.client.call(action, params)
+    }
+
+    fn can_refresh_home_scope(&self, problem: &Problem, params: &serde_json::Value) -> bool {
+        // Authorization rejects before execution, so a single retry is safe
+        // even for writes. Never retry operation denials or unknown homes.
+        crate::cli::home_scope_rehandshake_hint(problem)
+            && params["homeId"]
+                .as_str()
+                .is_some_and(|home| self.original_homes.iter().any(|h| h == home))
+    }
+
+    /// 有界退避重连：重读存活 descriptor（daemon 重启后 endpoint / 令牌注册表
+    /// 都是新的，旧连接与旧 token 都不可用），重新握手成功后替换客户端。
+    fn reconnect_bounded(&mut self, deadline: Instant) -> Result<(), Problem> {
+        let mut attempts = 0;
+        for backoff in RECONNECT_BACKOFF_MS {
+            let delay = Duration::from_millis(*backoff);
+            if delay >= deadline.saturating_duration_since(Instant::now()) {
+                break;
+            }
+            std::thread::sleep(delay);
+            attempts += 1;
+            if self.reconnect_once(deadline).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(Problem::new(
+            "IO",
+            format!("daemon 连接断开且重连失败（已重试 {attempts} 次）"),
+        ))
+    }
+
+    /// 单次立即重连（不睡）：descriptor 存活 + enroll 成功即替换客户端。
+    fn reconnect_once(&mut self, deadline: Instant) -> Result<(), Problem> {
+        if Instant::now() >= deadline {
+            return Err(Problem::new("IO", "daemon 重连超时"));
+        }
+        // The enrollment connection itself is the endpoint liveness probe.
+        let descriptor = omt_client::read_descriptor(&self.runtime_dir)
+            .filter(|d| crate::descriptor::pid_live(d.pid))
+            .ok_or_else(|| Problem::new("IO", "daemon descriptor 不可用"))?;
+        let stream = std::os::unix::net::UnixStream::connect(&descriptor.endpoint)
+            .map_err(|err| Problem::new("IO", format!("endpoint connect: {err}")))?;
+        // Interrupt both reads and writes at the absolute deadline. A per-read
+        // timeout would restart on every partial line or notification. Keep
+        // this guard local to enrollment so it cannot interrupt a later write.
+        let interrupt = stream
+            .try_clone()
+            .map_err(|err| Problem::new("IO", format!("stream clone: {err}")))?;
+        let mut client = omt_client::Client::from_stream(stream);
+        let enrollment = std::thread::scope(|scope| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        wait.recv_timeout(remaining)
+                    {
+                        let _ = interrupt.shutdown(std::net::Shutdown::Both);
+                    }
+                })
+                .map_err(|err| Problem::new("IO", format!("enrollment timer: {err}")))?;
+            let result = client.enroll_with_homes(&self.options, &self.original_homes);
+            drop(done);
+            result.map_err(|err| Problem::new("IO", format!("重连失败: {err}")))
+        });
+        if Instant::now() >= deadline {
+            return Err(Problem::new("IO", "daemon 重连超时"));
+        }
+        enrollment?;
+        self.client = client;
+        log_line("daemon 连接已重连（KTD12）");
+        Ok(())
+    }
 }
 
 /// 单行写 stdout 并 flush——serve 线程与本地工具工作线程共用（各自的锁在
@@ -437,9 +661,9 @@ fn resolve_refs_in(
 
 /// One tool invocation → one daemon call; the daemon Problem maps onto an
 /// MCP structured error (isError content + code in the message), never a
-/// transport-level failure.
+/// transport-level failure. KTD12：传输层失败经 DaemonLink 有界重连。
 fn call_tool(
-    client: &mut omt_client::Client,
+    link: &mut DaemonLink,
     action: &str,
     arguments: serde_json::Value,
     id: &serde_json::Value,
@@ -449,7 +673,7 @@ fn call_tool(
     } else {
         serde_json::json!({})
     };
-    match client.call(action, params) {
+    match link.call(action, params) {
         Ok(result) => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -590,7 +814,191 @@ fn identity_downgraded(requested: &str, granted: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// §97 F-TERM-133：路由决策表——阶段 × 只读/写 全组合 + 非传输失败。
+    ///（e2e 守行为；「阶段标反」「业务 IO 算断线」这类分类变异在此失败。）
+    #[test]
+    fn transport_route_table() {
+        let problem = |phase: Option<&str>| {
+            let mut p = Problem::new("IO", "probe");
+            p.details = Some(serde_json::json!({
+                "transport": true,
+                "phase": phase,
+            }));
+            p
+        };
+        use TransportRoute::*;
+        // 只读动词：任一阶段都全退避重试（幂等，且等出重启窗口）
+        assert_eq!(
+            route_transport(&problem(Some("write")), "node/list"),
+            BoundedRetry
+        );
+        assert_eq!(
+            route_transport(&problem(Some("read")), "node/list"),
+            BoundedRetry
+        );
+        // 写动词：写入阶段（请求未送达）立即重连后重放；响应阶段只修通道
+        assert_eq!(
+            route_transport(&problem(Some("write")), "node/create"),
+            ImmediateReplay
+        );
+        assert_eq!(
+            route_transport(&problem(Some("read")), "node/create"),
+            ReconnectOnly
+        );
+        // 非传输失败：daemon 业务层 IO（无标记）、其他 code、未知 phase
+        let mut business = Problem::new("IO", "backup failed");
+        business.details = Some(serde_json::json!({}));
+        assert_eq!(route_transport(&business, "node/list"), PassThrough);
+        assert_eq!(
+            route_transport(&Problem::new("NOT_FOUND", "x"), "node/list"),
+            PassThrough
+        );
+        assert_eq!(
+            route_transport(&problem(Some("garbage")), "node/list"),
+            PassThrough
+        );
+        assert_eq!(route_transport(&problem(None), "node/list"), PassThrough);
+    }
+
     use super::*;
+    use serde_json::{json, Value};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn recovery_fixture(dir: &std::path::Path) -> (DaemonLink, UnixStream, UnixListener) {
+        let socket = dir.join("renew.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::write(
+            omt_client::descriptor_path(dir),
+            json!({"schemaVersion":1, "endpoint":socket, "generation":1,
+                "pid":std::process::id(), "bootToken":"test"})
+            .to_string(),
+        )
+        .unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let mut client = omt_client::Client::from_stream(stream);
+        client.set_token("old".into());
+        let link = DaemonLink {
+            runtime_dir: dir.to_owned(),
+            options: omt_client::EnrollOptions {
+                kind: "mcp".into(),
+                actor_namespace: Some("mcp:1/exec:test".into()),
+                operations: Some(vec!["node".into(), "run".into(), "events".into()]),
+                ..Default::default()
+            },
+            original_homes: vec!["h_original".into()],
+            client,
+        };
+        (link, peer, listener)
+    }
+
+    fn read_request(reader: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn expired_mcp_credential_retries_write_once_with_original_scopes() {
+        for outcome in ["created", "denied-again", "lost-response"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut link, peer, listener) = recovery_fixture(tmp.path());
+            let server = std::thread::spawn(move || {
+                let denial = |id: &Value| {
+                    crate::server::error_response_for_problem(
+                        id,
+                        crate::auth::unauthorized("unknown-credential"),
+                    )
+                };
+                let mut old = BufReader::new(peer);
+                let first = read_request(&mut old);
+                assert_eq!(first["method"], "node/create");
+                assert_eq!(first["params"]["credential"]["token"], "old");
+                writeln!(old.get_mut(), "{}", denial(&first["id"])).unwrap();
+
+                let (stream, _) = listener.accept().unwrap();
+                drop(listener);
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut fresh = BufReader::new(stream);
+                let handshake = read_request(&mut fresh);
+                assert_eq!(handshake["method"], "handshake/request");
+                assert_eq!(handshake["params"]["client"]["kind"], "mcp");
+                assert_eq!(
+                    handshake["params"]["requestedScopes"],
+                    json!({"homes":["h_original"], "actorNamespace":"mcp:1/exec:test",
+                        "operations":["node","run","events"]})
+                );
+                let grant = json!({"id":handshake["id"], "result":{
+                    "credential":{"token":"fresh","homes":["h_original"]}
+                }});
+                writeln!(fresh.get_mut(), "{grant}").unwrap();
+                let retry = read_request(&mut fresh);
+                assert_eq!(retry["method"], "node/create");
+                assert_eq!(retry["params"]["homeId"], "h_original");
+                assert_eq!(retry["params"]["credential"]["token"], "fresh");
+                let reply = match outcome {
+                    "created" => json!({"id":retry["id"], "result":{"created":true}}).to_string(),
+                    "denied-again" => denial(&retry["id"]),
+                    _ => return,
+                };
+                writeln!(fresh.get_mut(), "{reply}").unwrap();
+                assert_eq!(fresh.read_line(&mut String::new()).unwrap(), 0);
+            });
+            let result = link.call("node/create", json!({"homeId":"h_original"}));
+            assert_eq!(link.client.token(), "fresh");
+            drop(link);
+            server.join().unwrap();
+            match outcome {
+                "created" => assert_eq!(result.unwrap()["created"], true),
+                "denied-again" => assert_eq!(result.unwrap_err().code, "UNAUTHORIZED"),
+                _ => assert_eq!(result.unwrap_err().code, "IO"),
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_reconnect_enrollment_uses_remaining_recovery_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut link, _peer, listener) = recovery_fixture(tmp.path());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // The peer never replies. A timeout here fails the test instead
+            // of hanging the suite if enrollment stops enforcing its deadline.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut stalled = BufReader::new(stream);
+            assert_eq!(read_request(&mut stalled)["method"], "handshake/request");
+            assert_eq!(stalled.read_line(&mut String::new()).unwrap(), 0);
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let error = link.reconnect_bounded(deadline).unwrap_err();
+        assert_eq!(error.code, "IO");
+        assert_eq!(link.client.token(), "old");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_reconnect_write_is_interrupted_at_the_enrollment_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut link, _peer, listener) = recovery_fixture(tmp.path());
+        // Exceed the socket send buffer while the peer consumes no bytes.
+        link.original_homes = vec!["h".repeat(1024 * 1024)];
+        let (finished, hold) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_stalled, _) = listener.accept().unwrap();
+            hold.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let error = link.reconnect_once(deadline).unwrap_err();
+        finished.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(error.code, "IO");
+        assert!(error.message.contains("超时"));
+        assert_eq!(link.client.token(), "old");
+    }
 
     fn globals(actor: Option<&str>) -> GlobalArgs {
         GlobalArgs {

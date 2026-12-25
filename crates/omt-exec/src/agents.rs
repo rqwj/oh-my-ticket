@@ -58,6 +58,29 @@ pub enum AgentAttachment {
     Orphan,
 }
 
+/// KTD4：exec 的承载形态。headless=现有管道执行（stdin 空、jsonl 输出流）；
+/// interactive=PTY 上的原生 TUI（内嵌终端主 agent / 接管会话，U5 的宿主）。
+/// 初始 cols/rows 只进 launch spec，不进记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecMode {
+    #[default]
+    Headless,
+    Interactive,
+}
+
+/// KTD4：exec 的角色。master=内嵌终端主 agent（可派发的独立身份，U11）；
+/// takeover=接管已停止子 agent 的交互会话（U13）；worker=其余（含被派发的
+/// headless 子 agent）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecRole {
+    #[default]
+    Worker,
+    Master,
+    Takeover,
+}
+
 /// 一次执行（exec）的持久记录——transcript header 的镜像；二者的归组键是
 /// agentId / execId（transcripts/<home-id>/<execId>.jsonl）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -94,6 +117,11 @@ pub struct ExecRecord {
     /// 口径但无标记——开发期数据，按旧口径对待只影响展示精度。）
     #[serde(default)]
     pub usage_caliber: Option<String>,
+    /// U14A C2：codex 的线程累计 usage 末值（S4 实测 turn.completed 是
+    /// 线程累计）——同会话下一个续跑 exec 的用量基线（usage_tokens 记
+    /// 差值）。其他 harness 不写。
+    #[serde(default)]
+    pub usage_cumulative: Option<u64>,
     /// 本次派发选用的模型（F-VIEW3：续跑列表展示）。
     #[serde(default)]
     pub model: Option<String>,
@@ -113,6 +141,33 @@ pub struct ExecRecord {
     /// Q-7：本次派发的发起方（desktop / cli / mcp）；子项目 2 之前的旧记录为 None。
     #[serde(default)]
     pub launched_by: Option<crate::policy::LaunchOrigin>,
+    /// KTD4：承载形态（旧记录 serde default = headless）。
+    #[serde(default)]
+    pub mode: ExecMode,
+    /// KTD4：角色（旧记录 serde default = worker）。
+    #[serde(default)]
+    pub role: ExecRole,
+    /// KTD4/R13：harness 当前的会话引用（claude `--resume` 等续接句柄；TUI 内
+    /// `/clear`、`/resume` 切换时由可信 hook 或 U18 专属协议更新）。与
+    /// harness_session_id（终态归档的上次会话）分开：恢复用最新观察值。
+    #[serde(default)]
+    pub harness_session_ref: Option<String>,
+    /// U18：Codex 协议选择与独立存储校验分别记录。
+    #[serde(default)]
+    pub codex_session: Option<crate::codex_session::SessionState>,
+    /// KTD18/R23：接管 exec 结束后待用户裁决 ticket 状态（裁决完成或节点已
+    /// 删除后清除；桌面端下次打开/刷新 agents 时弹裁决对话框）。
+    #[serde(default)]
+    pub pending_status_decision: bool,
+}
+
+/// KTD8：父子关联——parent 是 agent 级（不是 exec 级），同时带 homeId 和
+/// agentId，能定位到另一个工作区里的 agent（R18/R29 跨工作区子 agent）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentParent {
+    pub home_id: String,
+    pub agent_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -126,7 +181,13 @@ pub struct AgentRecord {
     pub attachment: AgentAttachment,
     pub last_exec_id: Option<String>,
     pub last_session_id: Option<String>,
-    /// Q-7：父 agent（主控）。只在新建 agent 时由显式参数写入；自动祖先链关联属子项目 3。
+    /// KTD8：父 agent（主 agent），由服务端从已校验的 master 身份推导写入
+    /// （模型传入的 parentAgentId 在 master 派发时被忽略）。读取时兼容旧
+    /// `parentAgentId`（见 `migrate_parent_compat`）。
+    #[serde(default)]
+    pub parent: Option<AgentParent>,
+    /// Q-7 旧字段：只写于 KTD8 之前的记录（同 home 的父 agent）。读侧经
+    /// `migrate_parent_compat` 折算进 `parent`；新代码不再写它。
     #[serde(default)]
     pub parent_agent_id: Option<String>,
     /// P0 仅记录首个节点/最近 run 的归属（读侧展示用）；子树绑定在
@@ -145,8 +206,24 @@ impl Default for AgentRecord {
             attachment: AgentAttachment::None,
             last_exec_id: None,
             last_session_id: None,
+            parent: None,
             parent_agent_id: None,
             execs: Vec::new(),
+        }
+    }
+}
+
+/// KTD8 读侧兼容：旧记录只有 `parentAgentId`（Q-7 时代父 agent 恒为同
+/// home），折算成 `parent = {homeId: 本 home, agentId: 旧值}`。在
+/// `list_agents` / `get_agent` 两个读取咽喉应用；写侧不改写（update_json
+/// 往返保留旧字段，不丢数据）。
+fn migrate_parent_compat(record: &mut AgentRecord, home_id: &str) {
+    if record.parent.is_none() {
+        if let Some(agent_id) = record.parent_agent_id.clone().filter(|v| !v.is_empty()) {
+            record.parent = Some(AgentParent {
+                home_id: home_id.to_string(),
+                agent_id,
+            });
         }
     }
 }
@@ -194,9 +271,11 @@ pub fn list_agents(runtime_dir: &Path, home_id: &str) -> Result<(Vec<AgentRecord
     let mut parse_failed = false;
     for agent_id in layout::agent_ids(runtime_dir, home_id)? {
         let path = layout::agent_file(runtime_dir, home_id, &agent_id)?;
-        let (record, failed) = read_json::<AgentRecord>(&path)?;
+        let (mut record, failed) = read_json::<AgentRecord>(&path)?;
         parse_failed |= failed || has_unrecovered_corrupt(&path);
         if !record.id.is_empty() {
+            migrate_parent_compat(&mut record, home_id);
+            crate::codex_session::recover_startup_target(runtime_dir, home_id, &mut record);
             agents.push(record);
         }
     }
@@ -224,6 +303,55 @@ pub fn agent_seq(runtime_dir: &Path, home_id: &str) -> Result<u64, String> {
             .0
             .agent_seq,
     )
+}
+
+/// KTD11：更新 exec 的 harness 会话引用（TUI 内 `/clear`、`/resume` 切换
+/// 会话时由 `omt exec-hook session-start` 调用；R13/R22 恢复使用最新值）。
+/// 只写目标 exec 本身，不镜像 last_session_id（那是终态归档字段）。
+pub fn set_harness_session_ref(
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+    session_ref: &str,
+) -> Result<bool, String> {
+    if session_ref.trim().is_empty() {
+        return Err("session ref 不能为空".into());
+    }
+    if get_agent(runtime_dir, home_id, agent_id)?.is_some_and(|agent| agent.harness == "codex") {
+        return Err("Codex 会话引用只能由已认证协议更新".into());
+    }
+    // F-TERM-57 / F-TERM-137：`update_exec` 把「值未变化」和「exec 未找到」
+    // 都返回 false，而 hook 上报的 session_id 常常就是预分配的 `--session-id`
+    //（启动）或 compact 后的同 ID——重复上报被误报「exec 不存在」，用户每次
+    // 打开 claude 主 agent、每次 compact 都看到一条 hook error。这里先确认
+    // exec 存在；返回值语义改为「exec 是否找到」（值没变按成功处理）。
+    if get_agent(runtime_dir, home_id, agent_id)?
+        .is_none_or(|agent| !agent.execs.iter().any(|e| e.exec_id == exec_id))
+    {
+        return Ok(false);
+    }
+    update_exec(runtime_dir, home_id, agent_id, exec_id, |exec| {
+        if exec.exec_id == exec_id {
+            exec.harness_session_ref = Some(session_ref.to_string());
+        }
+    })
+    .map(|_| true)
+}
+
+/// U13 / KTD18：接管 exec 的待裁决标记在用户完成 ticket 状态裁决（或对应
+/// 节点已删除）后清除。返回是否发生了写（幂等：已清除为 false）。
+pub fn clear_pending_status_decision(
+    runtime_dir: &Path,
+    home_id: &str,
+    agent_id: &str,
+    exec_id: &str,
+) -> Result<bool, String> {
+    update_exec(runtime_dir, home_id, agent_id, exec_id, |exec| {
+        if exec.exec_id == exec_id && exec.pending_status_decision {
+            exec.pending_status_decision = false;
+        }
+    })
 }
 
 /// 在某 home 内按 exec id 找 (agent, exec)。
@@ -264,8 +392,12 @@ pub struct NewExec {
     pub model: Option<String>,
     /// Q-7：发起方，写入 ExecRecord.launched_by。
     pub launched_by: Option<crate::policy::LaunchOrigin>,
-    /// Q-7：仅 register_agent 使用（续跑沿用 agent 既有的父关系）。
-    pub parent_agent_id: Option<String>,
+    /// KTD8：父 agent（master 派发时由服务端从已校验身份推导；Q-7 时代为
+    /// 模型传入的同 home agentId）。仅 register_agent 使用（续跑沿用既有父关系）。
+    pub parent: Option<AgentParent>,
+    /// KTD4：承载形态与角色（headless 子 agent = 默认值）。
+    pub mode: ExecMode,
+    pub role: ExecRole,
 }
 
 /// 注册新 Agent：分配持久单调序号（display_name = `Agent N`），以
@@ -299,7 +431,8 @@ pub fn register_agent(
             attachment: AgentAttachment::Live,
             last_exec_id: Some(new_exec.exec_id.clone()),
             last_session_id: None,
-            parent_agent_id: new_exec.parent_agent_id.clone(),
+            parent: new_exec.parent.clone(),
+            parent_agent_id: None,
             execs: vec![ExecRecord {
                 exec_id: new_exec.exec_id.clone(),
                 node_id: new_exec.node_id.clone(),
@@ -309,6 +442,8 @@ pub fn register_agent(
                 binary_args: new_exec.binary_args.clone(),
                 model: new_exec.model.clone(),
                 launched_by: new_exec.launched_by,
+                mode: new_exec.mode,
+                role: new_exec.role,
                 ..Default::default()
             }],
         };
@@ -338,6 +473,7 @@ pub fn append_exec(
     }
     // update_json 的闭包无法带出错误原因——锁内标记、锁外成文
     let mut orphan_rejected = false;
+    let mut decision_pending = false;
     let (record, outcome) = update_json(&path, |agent: &mut AgentRecord| {
         if agent.id != agent_id || agent.harness != harness {
             return false;
@@ -353,6 +489,13 @@ pub fn append_exec(
             orphan_rejected = true;
             return false;
         }
+        // §89 F-TERM-114 / R22：待裁决窗口在锁内拦截——覆盖桌面端派发、
+        // 恢复、MCP/CLI 续跑全部追加路径（裁决完成前任何以它为目标的派发
+        // 都被拒绝），也封掉 flock 外预读的 TOCTOU
+        if agent.execs.iter().any(|e| e.pending_status_decision) {
+            decision_pending = true;
+            return false;
+        }
         agent.execs.push(ExecRecord {
             exec_id: new_exec.exec_id.clone(),
             node_id: new_exec.node_id.clone(),
@@ -362,6 +505,8 @@ pub fn append_exec(
             binary_args: new_exec.binary_args.clone(),
             model: new_exec.model.clone(),
             launched_by: new_exec.launched_by,
+            mode: new_exec.mode,
+            role: new_exec.role,
             ..Default::default()
         });
         agent.status = AgentRecordStatus::Starting;
@@ -381,6 +526,11 @@ pub fn append_exec(
         if orphan_rejected {
             return Err(format!(
                 "append_exec: agent {agent_id} 处于不受控态（pid 存活）——请先强制终止再续跑"
+            ));
+        }
+        if decision_pending {
+            return Err(format!(
+                "append_exec: agent {agent_id} 的接管会话已结束，等待用户裁决 ticket 状态"
             ));
         }
         return Err(format!(
@@ -457,9 +607,13 @@ pub fn get_agent(
     if !path.exists() && !has_unrecovered_corrupt(&path) {
         return Ok(None);
     }
-    let (record, parse_failed) = read_json::<AgentRecord>(&path)?;
+    let (mut record, parse_failed) = read_json::<AgentRecord>(&path)?;
     if parse_failed || has_unrecovered_corrupt(&path) {
         return Err(format!("{} 已损坏，拒绝解析进程身份", path.display()));
+    }
+    if !record.id.is_empty() {
+        migrate_parent_compat(&mut record, home_id);
+        crate::codex_session::recover_startup_target(runtime_dir, home_id, &mut record);
     }
     Ok((!record.id.is_empty()).then_some(record))
 }
@@ -826,13 +980,54 @@ pub(crate) fn finalize_agent_exec(
 /// 如实呈现、说明解冻办法，并提供「确认并归档」。
 pub fn agents_list_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json::Value, String> {
     let (agents, parse_failed) = list_agents(runtime_dir, home_id)?;
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "agents": agents,
         "agentSeq": agent_seq(runtime_dir, home_id)?,
         "parseFailed": parse_failed,
         "legacyUnmigrated": legacy_unmigrated(runtime_dir, home_id)?,
         "corruptAgents": corrupt_agents(runtime_dir, home_id)?,
-    }))
+        // U12/KTD8：跨 home 子 agent 索引——其他 home 里 parent 指向本 home
+        // 的 agent（R29 跨工作区派发的展示面）。数据全部来自运行时文件，
+        // 不需要 daemon 声明这些 home。
+        "crossHomeChildren": cross_home_children(runtime_dir, home_id)?,
+    });
+    // Desktop-only hint. Keep it out of the persisted ExecRecord.
+    for (i, agent) in agents.iter().enumerate() {
+        for (j, exec) in agent.execs.iter().enumerate() {
+            if exec.mode == ExecMode::Interactive {
+                result["agents"][i]["execs"][j]["canResume"] =
+                    serde_json::json!(crate::launch::terminal_resume_available(agent, exec));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// 扫描其他 home 中 `parent.home_id == home_id` 的 agent，返回
+/// `[{homeId, agent}]`（子 agent 的完整记录，前端按 parent.agentId 嵌套）。
+/// 读取失败的 home 跳过（子索引是尽力而为的展示面，不阻塞主列表）。
+fn cross_home_children(
+    runtime_dir: &Path,
+    home_id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut children = Vec::new();
+    for other in layout::home_ids(runtime_dir) {
+        if other == home_id {
+            continue;
+        }
+        let Ok((agents, _)) = list_agents(runtime_dir, &other) else {
+            continue;
+        };
+        for agent in agents {
+            if agent.parent.as_ref().is_some_and(|p| p.home_id == home_id) {
+                children.push(serde_json::json!({
+                    "homeId": other,
+                    "agent": agent,
+                }));
+            }
+        }
+    }
+    Ok(children)
 }
 
 /// `path` 同目录下的 `<文件名>.corrupt-*` 留证（文件名，排序）。
@@ -1041,6 +1236,54 @@ pub fn bindings_gc_value(runtime_dir: &Path, home_id: &str) -> Result<serde_json
 mod tests {
     use super::*;
 
+    /// F-TERM-57 / F-TERM-137：同一 session_id 重复上报（预分配的
+    /// `--session-id`、compact 的同 ID resume）——「未变化」不是「未找到」：
+    /// 返回 true（exec 找到），hook 不再每次都报「exec 不存在」；exec
+    /// 真不存在时才返回 false。
+    #[test]
+    fn session_ref_report_is_idempotent_when_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("run");
+        let home = tmp.path().join("ws").join(".omt");
+        std::fs::create_dir_all(&home).unwrap();
+        let agent = register_agent(
+            &runtime,
+            "h_t",
+            "claude",
+            NewExec {
+                exec_id: "exec-h".into(),
+                node_id: None,
+                run_id: None,
+                binary_path: None,
+                binary_args: vec![],
+                model: None,
+                launched_by: None,
+                parent: None,
+                mode: crate::agents::ExecMode::Interactive,
+                role: crate::agents::ExecRole::Master,
+            },
+        )
+        .unwrap();
+        // 预分配的 --session-id 已在记录里：重复上报同一 id
+        update_exec(&runtime, "h_t", &agent.id, "exec-h", |e| {
+            e.harness_session_ref = Some("s-1".into());
+        })
+        .unwrap();
+        let changed = set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-h", "s-1").unwrap();
+        assert!(changed, "未变化≠未找到：重复上报按成功处理");
+        // 变化的 id 照常写入
+        assert!(set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-h", "s-2").unwrap());
+        let got = get_agent(&runtime, "h_t", &agent.id)
+            .unwrap()
+            .unwrap()
+            .execs[0]
+            .harness_session_ref
+            .clone();
+        assert_eq!(got.as_deref(), Some("s-2"));
+        // exec 不存在：false
+        assert!(!set_harness_session_ref(&runtime, "h_t", &agent.id, "exec-gone", "s-3").unwrap());
+    }
+
     /// F-BENCH-20：da9c376 之前归档的记录没有 usageCaliber——必须可读，
     /// 且 usage_caliber 反序列化为 None（= 旧口径：只含末条消息，少报）。
     #[test]
@@ -1049,6 +1292,19 @@ mod tests {
         let rec: ExecRecord = serde_json::from_str(json).unwrap();
         assert_eq!(rec.usage_tokens, Some(13980));
         assert_eq!(rec.usage_caliber, None, "旧记录无口径标记");
+    }
+
+    /// KTD4：v1 时代的 agent.json / exec 记录没有 mode / role /
+    /// harnessSessionRef / pendingStatusDecision——serde default 全部可读，
+    /// mode=headless、role=worker（交互式字段在 U4 才引入）。
+    #[test]
+    fn legacy_exec_record_without_ktd4_fields_reads_as_headless_worker() {
+        let json = r#"{"execId":"exec-v1","nodeId":null,"runId":"RUN-9","startedAt":"1","exitCode":null,"killReason":null,"failureDetail":null,"harnessSessionId":null,"transcriptFile":null,"binaryPath":null,"binaryArgs":[],"pid":null,"processStartId":null}"#;
+        let rec: ExecRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(rec.mode, ExecMode::Headless);
+        assert_eq!(rec.role, ExecRole::Worker);
+        assert_eq!(rec.harness_session_ref, None);
+        assert!(!rec.pending_status_decision);
     }
 
     fn temp_runtime() -> (tempfile::TempDir, PathBuf, String) {
@@ -1114,8 +1370,25 @@ mod tests {
             binary_args: vec![],
             model: None,
             launched_by: None,
-            parent_agent_id: None,
+            parent: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
         }
+    }
+
+    #[test]
+    fn agents_list_projects_terminal_resume_without_persisting_it() {
+        let (_dir, runtime, home) = temp_runtime();
+        let mut exec = new_exec("exec-terminal");
+        exec.mode = ExecMode::Interactive;
+        exec.role = ExecRole::Master;
+        let agent = register_agent(&runtime, &home, "pi", exec).unwrap();
+        let list = || agents_list_value(&runtime, &home).unwrap();
+        assert_eq!(list()["agents"][0]["execs"][0]["canResume"], false);
+        set_harness_session_ref(&runtime, &home, &agent.id, "exec-terminal", "session").unwrap();
+        assert_eq!(list()["agents"][0]["execs"][0]["canResume"], true);
+        let file = layout::agent_file(&runtime, &home, &agent.id).unwrap();
+        assert!(!std::fs::read_to_string(file).unwrap().contains("canResume"));
     }
 
     fn exited_agent(runtime: &Path, exec_id: &str) -> AgentRecord {
@@ -2315,5 +2588,218 @@ mod tests {
         let err2 = delete_agent(&runtime, &home, &b.id, true).unwrap_err();
         assert!(err2.contains("仍在运行"), "force 不得绕过运行守卫: {err2}");
         assert!(get_agent(&runtime, &home, &b.id).unwrap().is_some());
+    }
+
+    /// KTD8 测试脚手架：除指定项外全默认的 NewExec（parent 单独给）。
+    fn plain_new_exec(exec_id: &str) -> NewExec {
+        NewExec {
+            exec_id: exec_id.to_string(),
+            node_id: None,
+            run_id: None,
+            binary_path: None,
+            binary_args: vec![],
+            model: None,
+            launched_by: None,
+            parent: None,
+            mode: crate::agents::ExecMode::Headless,
+            role: crate::agents::ExecRole::Worker,
+        }
+    }
+
+    /// KTD8：旧记录只有 parentAgentId（同 home）——读侧折算成 parent；新记录
+    /// 直接写 parent，旧字段不再产生。
+    #[test]
+    fn parent_compat_migrates_legacy_parent_agent_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pt";
+        // 新路径：register_agent 带 parent
+        let master = register_agent(runtime, home, "claude", plain_new_exec("exec-m")).unwrap();
+        let child = register_agent(runtime, home, "pi", {
+            let mut e = plain_new_exec("exec-c");
+            e.parent = Some(AgentParent {
+                home_id: "h_other".into(),
+                agent_id: master.id.clone(),
+            });
+            e
+        })
+        .unwrap();
+        assert_eq!(
+            get_agent(runtime, home, &child.id).unwrap().unwrap().parent,
+            Some(AgentParent {
+                home_id: "h_other".into(),
+                agent_id: master.id.clone()
+            }),
+            "新记录的 parent 原样可读"
+        );
+        // 旧形状：注册一个真实记录后，把它的 JSON 改写成只有 parentAgentId
+        let legacy = register_agent(runtime, home, "pi", plain_new_exec("exec-legacy")).unwrap();
+        let legacy_id = legacy.id.clone();
+        let text =
+            std::fs::read_to_string(crate::layout::agent_file(runtime, home, &legacy_id).unwrap())
+                .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("parentAgentId".into(), "agent-old-master".into());
+        obj.remove("parent");
+        std::fs::write(
+            crate::layout::agent_file(runtime, home, &legacy_id).unwrap(),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        // 两种读取咽喉都折算为 parent = {homeId: 本 home, agentId: 旧值}
+        let migrated = get_agent(runtime, home, &legacy_id).unwrap().unwrap();
+        assert_eq!(
+            migrated.parent,
+            Some(AgentParent {
+                home_id: home.into(),
+                agent_id: "agent-old-master".into()
+            })
+        );
+        let listed: Vec<_> = list_agents(runtime, home).unwrap().0;
+        let listed = listed.iter().find(|a| a.id == legacy_id).unwrap();
+        assert_eq!(listed.parent, migrated.parent);
+    }
+
+    /// §91 F-TERM-123(b)：append_exec 锁内的待裁决拦截（桌面派发/恢复
+    /// 路径只有这一道——单删此检查的变异在此失败）。
+    #[test]
+    fn append_exec_rejects_pending_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pd2";
+        let agent = register_agent(runtime, home, "pi", plain_new_exec("exec-pd2")).unwrap();
+        update_agent_status(
+            runtime,
+            home,
+            &agent.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+        update_exec(runtime, home, &agent.id, "exec-pd2", |e| {
+            e.pending_status_decision = true;
+        })
+        .unwrap();
+        let err = append_exec(
+            runtime,
+            home,
+            &agent.id,
+            "pi",
+            plain_new_exec("exec-pd2-next"),
+        )
+        .unwrap_err();
+        assert!(err.contains("裁决"), "{err}");
+    }
+
+    /// §89 F-TERM-117（P2 变异）：append_exec 不得覆盖既有 parent——续跑/
+    /// 接管追加的 exec 都沿用 agent 级父子关系（KTD8：parent 是 agent 级）。
+    #[test]
+    fn append_exec_preserves_existing_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_ap";
+        let agent = register_agent(runtime, home, "pi", {
+            let mut e = plain_new_exec("exec-ap-1");
+            e.parent = Some(AgentParent {
+                home_id: "h_master_home".into(),
+                agent_id: "agent-master-ap".into(),
+            });
+            e
+        })
+        .unwrap();
+        update_agent_status(
+            runtime,
+            home,
+            &agent.id,
+            AgentRecordStatus::Exited,
+            AgentAttachment::None,
+        )
+        .unwrap();
+        // 追加时 NewExec.parent 给了完全不同的值——不得写入
+        append_exec(runtime, home, &agent.id, "pi", {
+            let mut e = plain_new_exec("exec-ap-2");
+            e.parent = Some(AgentParent {
+                home_id: "h_evil".into(),
+                agent_id: "agent-evil".into(),
+            });
+            e
+        })
+        .unwrap();
+        let agent = get_agent(runtime, home, &agent.id).unwrap().unwrap();
+        assert_eq!(
+            agent.parent,
+            Some(AgentParent {
+                home_id: "h_master_home".into(),
+                agent_id: "agent-master-ap".into()
+            }),
+            "追加 exec 不得改写 agent 级 parent"
+        );
+        assert_eq!(agent.execs.len(), 2);
+    }
+
+    /// U13/KTD18：待裁决标记的清除——首清 true、再清幂等 false；不存在的
+    /// exec 也按无变化处理。
+    #[test]
+    fn clear_pending_status_decision_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home = "h_pd";
+        let agent = register_agent(runtime, home, "pi", plain_new_exec("exec-pd")).unwrap();
+        update_exec(runtime, home, &agent.id, "exec-pd", |e| {
+            e.pending_status_decision = true;
+        })
+        .unwrap();
+        assert!(clear_pending_status_decision(runtime, home, &agent.id, "exec-pd").unwrap());
+        assert!(!clear_pending_status_decision(runtime, home, &agent.id, "exec-pd").unwrap());
+        let agent = get_agent(runtime, home, &agent.id).unwrap().unwrap();
+        assert!(!agent.execs[0].pending_status_decision);
+        assert!(!clear_pending_status_decision(runtime, home, &agent.id, "exec-none").unwrap());
+    }
+
+    /// U12：跨 home 子 agent 索引——其他 home 里 parent 指向本 home 的 agent
+    /// 进 crossHomeChildren；本 home 与无关 home 不进。
+    #[test]
+    fn agents_list_value_indexes_cross_home_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        let home_a = "h_pa";
+        let home_b = "h_pb";
+        let master = register_agent(runtime, home_a, "claude", plain_new_exec("exec-m2")).unwrap();
+        let cross = register_agent(runtime, home_b, "pi", {
+            let mut e = plain_new_exec("exec-cross");
+            e.parent = Some(AgentParent {
+                home_id: home_a.into(),
+                agent_id: master.id.clone(),
+            });
+            e
+        })
+        .unwrap();
+        let unrelated = register_agent(runtime, home_b, "pi", plain_new_exec("exec-free")).unwrap();
+        let value = agents_list_value(runtime, home_a).unwrap();
+        let children = value["crossHomeChildren"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            children.len(),
+            1,
+            "只有指向本 home 的跨 home 子 agent：{children:?}"
+        );
+        assert_eq!(children[0]["homeId"], serde_json::json!(home_b));
+        assert_eq!(children[0]["agent"]["id"], serde_json::json!(cross.id));
+        // B 自己的列表不含它（它是 B 的普通 agent）；无关 agent 不进索引
+        let value_b = agents_list_value(runtime, home_b).unwrap();
+        assert_eq!(
+            value_b["crossHomeChildren"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .len(),
+            0
+        );
+        assert!(serde_json::to_string(&value_b["agents"])
+            .unwrap()
+            .contains(&unrelated.id));
     }
 }

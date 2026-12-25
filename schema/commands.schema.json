@@ -190,13 +190,14 @@
 
     "DeclareHomeParams": {
       "type": "object",
-      "description": "Method home/declare (U5/R6): idempotently register an existing on-disk home directory into the running daemon. Deduplication is by canonical path; concurrent declares of one path return the winner's homeId. Advertised via handshake features.homeDeclare.",
+      "description": "Method home/declare (U5/R6) registers a home directory once per canonical path. A client restoring a workspace must require features.homeDeclareExpectedId and send expectedHomeId. With that precondition the daemon refuses missing, uninitialized or mismatched stores before writable open, and refuses a concurrent winner with another ID.",
       "properties": {
         "path": {
           "type": "string",
           "minLength": 1,
           "description": "Filesystem path of an existing home directory. Missing paths and non-directories are rejected before any lock work."
-        }
+        },
+        "expectedHomeId": { "$ref": "common.schema.json#/$defs/HomeId" }
       },
       "required": ["path"]
     },

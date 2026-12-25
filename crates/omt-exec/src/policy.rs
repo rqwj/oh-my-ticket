@@ -50,6 +50,9 @@ pub enum ApprovalMode {
 /// INVALID_INPUT——0/30 会被 watchdog 首个 tick 以 MaxDuration 杀掉）。
 pub(crate) const MIN_DURATION_SEC: u64 = 60;
 const MAX_CONCURRENT_CAP: u32 = 32;
+/// F-TERM-46：`maxDurationSec` 上限（30 天）——超大值让 waiter 的
+/// `Instant + Duration` panic。桌面设置同款上限（desktop_settings）。
+const MAX_DURATION_SEC: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -68,7 +71,13 @@ impl Default for ExecPolicy {
         Self {
             allow_from_cli: true,
             allow_from_mcp: false,
-            harnesses: vec!["pi".into(), "omp".into(), "opencode".into()],
+            // U14：claude 进默认白名单（headless 子 agent）
+            harnesses: vec![
+                "pi".into(),
+                "omp".into(),
+                "opencode".into(),
+                "claude".into(),
+            ],
             workspaces: WorkspaceScope::HomeWorkspaceOnly,
             max_concurrent: 4,
             max_duration_sec: 1800,
@@ -147,6 +156,12 @@ pub fn validate(policy: &ExecPolicy) -> Result<(), PolicyDenial> {
             format!("不得小于 {MIN_DURATION_SEC} 秒"),
         ));
     }
+    if policy.max_duration_sec > MAX_DURATION_SEC {
+        return Err(denial(
+            "maxDurationSec",
+            format!("不得大于 {MAX_DURATION_SEC} 秒（30 天）"),
+        ));
+    }
     if let Some(unknown) = policy
         .harnesses
         .iter()
@@ -197,6 +212,30 @@ pub fn check_capacity(policy: &ExecPolicy, active: usize) -> Result<(), PolicyDe
     Ok(())
 }
 
+/// KTD7：master 身份已校验的 Mcp 派发——授权读 desktop.json 的
+/// `terminalMasterDispatch`（R27：按会话身份识别，独立于 allowFromMcp）；
+/// harness 白名单照常生效，workspaces / maxDurationSec 由既有链路继续检查。
+/// 其他 MCP 调用方（无 master 身份）仍走 [`check_launch`] 的 allowFromMcp。
+pub fn check_launch_master(
+    settings: &crate::desktop_settings::DesktopSettings,
+    policy: &ExecPolicy,
+    harness: &str,
+) -> Result<(), PolicyDenial> {
+    if !settings.terminal_master_dispatch {
+        return Err(denial(
+            "terminalMasterDispatch",
+            "终端主 agent 的派发授权未开启——请在桌面端 设置 → 派发策略 中开启（exec/desktop.json terminalMasterDispatch）",
+        ));
+    }
+    if !policy.harnesses.iter().any(|id| id == harness) {
+        return Err(denial(
+            "harnesses",
+            format!("harness {harness} 不在 policy 白名单内"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn effective_max_duration(policy: &ExecPolicy, requested: Option<Duration>) -> Duration {
     let cap = Duration::from_secs(policy.max_duration_sec);
     requested.map_or(cap, |r| r.min(cap))
@@ -207,12 +246,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn c3_codex_requires_explicit_policy_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = load(tmp.path()).unwrap();
+        assert!(!policy.harnesses.iter().any(|id| id == "codex"));
+        assert_eq!(
+            check_launch(&policy, LaunchOrigin::Cli, "codex")
+                .unwrap_err()
+                .field,
+            "harnesses"
+        );
+        let settings = crate::desktop_settings::DesktopSettings {
+            terminal_master_dispatch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_launch_master(&settings, &policy, "codex")
+                .unwrap_err()
+                .field,
+            "harnesses"
+        );
+        let opted_in = ExecPolicy {
+            harnesses: vec!["codex".into()],
+            ..policy
+        };
+        validate(&opted_in).unwrap();
+        assert!(check_launch(&opted_in, LaunchOrigin::Cli, "codex").is_ok());
+        // C3：策略显式放行后，执行能力仍由独立闸门检查。
+    }
+
+    #[test]
     fn missing_file_yields_design_defaults() {
         let tmp = tempfile::tempdir().unwrap();
         let p = load(tmp.path()).unwrap();
         assert!(p.allow_from_cli);
         assert!(!p.allow_from_mcp);
-        assert_eq!(p.harnesses, vec!["pi", "omp", "opencode"]);
+        assert_eq!(p.harnesses, vec!["pi", "omp", "opencode", "claude"]);
         assert_eq!(p.workspaces, WorkspaceScope::HomeWorkspaceOnly);
         assert_eq!(p.max_concurrent, 4);
         assert_eq!(p.max_duration_sec, 1800);
@@ -263,8 +332,34 @@ mod tests {
         assert!(check_launch(&p, LaunchOrigin::Cli, "pi").is_ok());
         let mcp = check_launch(&p, LaunchOrigin::Mcp, "pi").unwrap_err();
         assert_eq!(mcp.field, "allowFromMcp");
-        let off_list = check_launch(&p, LaunchOrigin::Cli, "claude").unwrap_err();
+        // U14：claude 进默认白名单——CLI 派发放行；白名单外的仍拒
+        assert!(check_launch(&p, LaunchOrigin::Cli, "claude").is_ok());
+        let off_list = check_launch(&p, LaunchOrigin::Cli, "unknown-harness").unwrap_err();
         assert_eq!(off_list.field, "harnesses");
+        // F-TERM-196(4)：MCP 派发 claude 子 agent 的真实路径是
+        // check_launch_master（已校验的主 agent，KTD7）——默认策略 +
+        // terminalMasterDispatch 开启时必须放行 claude（无 policy.json 时
+        // 白名单这一关不挡 claude 子 agent）
+        assert!(check_launch_master(
+            &crate::desktop_settings::DesktopSettings {
+                terminal_master_dispatch: true,
+                ..Default::default()
+            },
+            &p,
+            "claude",
+        )
+        .is_ok());
+        // 对照：开关关着仍拒（field=terminalMasterDispatch）
+        assert_eq!(
+            check_launch_master(
+                &crate::desktop_settings::DesktopSettings::default(),
+                &p,
+                "claude",
+            )
+            .unwrap_err()
+            .field,
+            "terminalMasterDispatch"
+        );
         let no_cli = ExecPolicy {
             allow_from_cli: false,
             ..ExecPolicy::default()

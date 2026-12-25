@@ -15,6 +15,8 @@ import { WorkspaceSettingsTab } from './WorkspaceSettingsTab'
 import { workspaceRootOf } from './homePath'
 import { isWorkspaceMissing, workspaceNameOf, type WorkspaceEntry } from './workspaceList'
 import { useTreeStore } from './store'
+import { workspaceSessionCounts } from './bridge'
+import type { WorkspaceSessionCount } from './bridge'
 import { TreePanel } from './TreePanel'
 import { DetailPanel } from './DetailPanel'
 import { RunsPanel } from './RunsPanel'
@@ -56,6 +58,27 @@ export function App() {
   // warnings 作为 Agents 面持久警告条（下次派发或换 workspace 前不清除）。
   const [dispatchTarget, setDispatchTarget] = useState<{ nodeId: string; title: string } | null>(null)
   const [dispatchWarnings, setDispatchWarnings] = useState<string[]>([])
+  // U8/R2：会话计数轮询（15s）——图标栏角标与 Agents 面板的 terminalCapable
+  //（KTD19：以后端字段为准）共用一份；右键菜单仍按需自取（含最新计数）
+  const [sessionCounts, setSessionCounts] = useState<WorkspaceSessionCount[]>([])
+  useEffect(() => {
+    let cancelled = false
+    const pull = () => {
+      void workspaceSessionCounts()
+        .then(counts => { if (!cancelled) setSessionCounts(counts) })
+        .catch(() => {/* 角标是非关键增强——失败留白 */})
+    }
+    pull()
+    const timer = setInterval(pull, 15_000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [])
+  // F-TERM-60：切工作区 / 开关终端后立即重拉（15s 轮询的补充——首屏与新
+  // 工作区不该等一轮才有 terminalCapable 与角标）
+  useEffect(() => {
+    void workspaceSessionCounts()
+      .then(setSessionCounts)
+      .catch(() => {})
+  }, [state.activeHome?.homeId, state.terminalSessions ? Object.keys(state.terminalSessions).length : 0])
 
   const openDispatch = useCallback((title: string) => {
     if (!state.selectedId) return
@@ -184,6 +207,7 @@ export function App() {
         isMissingWorkspace={isMissingWorkspace}
         settingsOpen={settingsOpen}
         addOpen={addOpen}
+        terminalCounts={Object.fromEntries(sessionCounts.map(h => [h.homeId, h.terminals]))}
         onSelect={ws => {
           // §64 遗留：点击图标时关闭全局设置（回到内容区）
           setSettingsOpen(false)
@@ -208,6 +232,14 @@ export function App() {
             <div className="error-banner timeout-notice" role="alert">
               <span className="workspace-error-text">{state.timeoutNotice.text}</span>
               <button className="banner-close" aria-label="关闭超时提示" onClick={store.dismissTimeoutNotice}>✕</button>
+            </div>
+          )}
+          {/* F-TERM-162：rail 镜像同步失败的粘性横幅——独立于 error（成功
+              刷新不清它），定时重试收敛后消失；可手动关闭 */}
+          {state.railNotice && (
+            <div className="error-banner timeout-notice" role="alert">
+              <span className="workspace-error-text">{state.railNotice}</span>
+              <button className="banner-close" aria-label="关闭图标栏同步提示" onClick={store.dismissRailNotice}>✕</button>
             </div>
           )}
           {/* CF3：事件泵连续失败——外部 CLI 改动不会自动刷新；恢复后消失 */}
@@ -334,12 +366,14 @@ export function App() {
                     </div>
                   )}
                   <AgentsPanel
+                    key={state.activeHome.homeId}
                     agents={state.agents}
                     parseFailed={state.parseFailed}
                     legacyUnmigrated={state.legacyUnmigrated}
                     corruptAgents={state.corruptAgents}
                     onArchiveLegacy={store.archiveLegacyAgents}
                     selectedAgentId={state.selectedAgentId}
+                    stoppingExecs={state.stoppingExecs}
                     nodes={state.nodes}
                     bindings={state.bindingsByHome[state.activeHome.homeId] ?? EMPTY_BINDINGS}
                     bindingsDegraded={state.bindingsParseFailed}
@@ -356,6 +390,23 @@ export function App() {
                     onKillOrphan={(agentId, execId) => void store.killOrphan(agentId, execId)}
                     onGcBindings={() => void store.gcBindings()}
                     onOpenHarnessSettings={() => setSettingsOpen(true)}
+                    terminalCapable={
+                      // F-TERM-60：条目缺失（首屏/新工作区/拉取失败）传
+                      // undefined = 未知——面板不下「没有项目目录」的结论
+                      sessionCounts.find(h => h.homeId === state.activeHome?.homeId)
+                        ?.terminalCapable
+                    }
+                    terminalSessions={state.terminalSessions}
+                    onOpenTerminal={store.openTerminal}
+                    onTerminalConn={store.setTerminalConn}
+                    onResumeTerminalSession={store.resumeTerminalSession}
+                    crossHomeChildren={state.crossHomeChildren}
+                    knownHomeIds={state.workspaces.map(w => w.homeId)}
+                    knownWorkspaces={state.workspaces.map(w => ({ homeId: w.homeId, name: w.name }))}
+                    onTakeoverAgent={store.openTakeover}
+                    onUpdateNodeStatus={(nodeId, status, revision) => store.updateNode(nodeId, { status }, revision)}
+                    onRefreshAgents={() => { void store.refreshAgents() }}
+                    nodesLoaded={state.nodesLoaded}
                   />
                 </>
               )}

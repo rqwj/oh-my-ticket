@@ -447,8 +447,10 @@ fn run_subscription_pump(
             return;
         }
         let current = current_target();
-        // 代际切换：换 home / 游标重置（连接保留——credential 与 home 无关）
+        // A credential captures the open homes at enrollment. A new target
+        // needs a fresh connection so a newly opened home enters that scope.
         if current.as_ref().map(|t| t.generation) != active.as_ref().map(|t| t.generation) {
+            conn = None;
             active = current;
             cursor = active.as_ref().map(|t| t.since).unwrap_or(0);
             backoff_ms = 250; // 新目标立即全速
@@ -523,6 +525,7 @@ fn subscription_pump(
         Box::new(|| SUBSCRIPTIONS.current()),
         {
             let runtime_dir = runtime_dir.clone();
+            let mut previous_homes = serde_json::Value::Null;
             Box::new(move || {
                 let options = omt_client::EnrollOptions {
                     kind: "desktop".into(),
@@ -534,11 +537,16 @@ fn subscription_pump(
                 daemon::live_descriptor(&runtime_dir)
                     .ok_or_else(|| "无活 descriptor（daemon 未运行）".to_string())
                     .and_then(|descriptor| {
-                        omt_client::Client::connect_and_enroll(&descriptor, &options)
-                            .map(|enrollment| {
-                                Box::new(ClientConn(enrollment.client)) as Box<dyn ResumeConn>
-                            })
-                            .map_err(|err| err.to_string())
+                        let enrollment =
+                            omt_client::Client::connect_and_enroll(&descriptor, &options)
+                                .map_err(|err| err.to_string())?;
+                        let enrollment = daemon::restore_enrollment_homes(
+                            &runtime_dir,
+                            enrollment,
+                            &previous_homes,
+                        )?;
+                        previous_homes = enrollment.handshake["homes"].clone();
+                        Ok(Box::new(ClientConn(enrollment.client)) as Box<dyn ResumeConn>)
                     })
             })
         },
@@ -894,6 +902,38 @@ mod pump_behavior_tests {
         assert!(
             events.iter().all(|(name, _)| name == "omt://events-status"),
             "没有 envelope 被转发（连接从未建立）"
+        );
+    }
+
+    #[test]
+    fn changing_subscription_target_refreshes_the_home_scoped_connection() {
+        let targets = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let source = targets.clone();
+        let stop = targets.clone();
+        let connected = connections.clone();
+        let script = SharedScript::new(vec![], Arc::new(Mutex::new(vec![])));
+        run_subscription_pump(
+            Box::new(move || {
+                let generation = source.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(SubscriptionTarget {
+                    home_id: format!("h_{generation}"),
+                    since: 0,
+                    generation: generation as u64,
+                })
+            }),
+            Box::new(move || {
+                connected.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(ScriptedConn(script.clone())) as Box<dyn ResumeConn>)
+            }),
+            Box::new(|_, _| {}),
+            Box::new(|_| {}),
+            Box::new(move || stop.load(Ordering::SeqCst) >= 2),
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "a newly opened target needs a fresh home scope"
         );
     }
 

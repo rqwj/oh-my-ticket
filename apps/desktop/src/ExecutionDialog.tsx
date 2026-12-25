@@ -20,8 +20,9 @@
  */
 import { useRef, useEffect, useMemo, useState } from 'react'
 import { omtCall, harnessLaunchPreview, harnessListModels, bindingsGet, type ExecStartOutcome, type HarnessLaunchPreview, type HarnessModelEntry } from './bridge'
-import { readHarnessBag, writeHarnessBag, harnessList, resolveBindingForNode, nodesById, nodeTitlesById, type HarnessEntry, type ResolvedBinding } from './store'
+import { readHarnessBag, writeHarnessBag, harnessList, workerUnavailableReason, resolveBindingForNode, nodesById, nodeTitlesById, type HarnessEntry, type ResolvedBinding } from './store'
 import { agentDisplayName } from './agentUi'
+import { CODEX_UNATTENDED_NOTE } from './harnessNotes'
 import type { AgentRecord, HomeInfo, OmtNode } from './types'
 
 const SLOW_DISPATCH_MS = 5000 // 超时未返回 → 展开 ①–⑧ 步骤降级清单（§九-7）
@@ -136,7 +137,14 @@ export function ExecutionDialog({
   const [slow, setSlow] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const enabledHarnesses = useMemo(() => (harnesses ?? []).filter(h => h.enabled), [harnesses])
+  // U14：claude headless 已接入（流适配器 / MCP 注入 / 白名单），不再过滤
+  const enabledHarnesses = useMemo(
+    () => (harnesses ?? []).filter(h => h.enabled),
+    [harnesses],
+  )
+  const workerHarnesses = enabledHarnesses.filter(h => !workerUnavailableReason(h))
+  const dispatchReason = workerUnavailableReason(harnesses?.find(h => h.id === effectiveHarness))
+    ?? (targetAgent?.execs.some(e => e.role === 'master') ? '主 agent 不能以后台派发续跑；请在终端中打开它' : null)
   const selectedEntry = enabledHarnesses.find(h => h.id === effectiveHarness) ?? null
   const needsAck = effectiveHarness !== '' && !ackMap[effectiveHarness]
   const members = useMemo(() => collectRunMembers(nodes, nodeId), [nodes, nodeId])
@@ -159,6 +167,7 @@ export function ExecutionDialog({
   // + 绑定表（U9；拉取失败/降级 → 无绑定预选，不阻断弹窗）
   useEffect(() => {
     let disposed = false
+    setConflict(null)
     void (async () => {
       try {
         const [list, bag, detail, bindings] = await Promise.all([
@@ -174,29 +183,34 @@ export function ExecutionDialog({
         // 默认选中（U9 优先级）：绑定 agent.harness > bag defaultHarness >
         // 首个 enabled。绑定悬空（agent 不在列表）或数据降级（parseFailed）
         // 时按无绑定处理——不做悬空判定、不覆盖默认链路。
-        const enabled = list.filter(h => h.enabled)
-        if (enabled.length === 0) return
-        let boundHit: ResolvedBinding | null = null
-        let boundHitAgent: AgentRecord | null = null
-        if (bindings && !bindings.parseFailed) {
-          const resolved = resolveBindingForNode(bindings.bindings ?? {}, nodes, nodeId)
-          const agent = resolved ? agents.find(a => a.id === resolved.agentId) ?? null : null
-          if (resolved && agent) {
-            boundHit = resolved
-            boundHitAgent = agent
+        const enabled = list.filter(h => !workerUnavailableReason(h))
+        if (enabled.length > 0) {
+          let boundHit: ResolvedBinding | null = null
+          let boundHitAgent: AgentRecord | null = null
+          if (bindings && !bindings.parseFailed) {
+            const resolved = resolveBindingForNode(bindings.bindings ?? {}, nodes, nodeId)
+            const agent = resolved ? agents.find(a => a.id === resolved.agentId) ?? null : null
+            if (resolved && agent) {
+              boundHit = resolved
+              boundHitAgent = agent
+            }
           }
-        }
-        const def = bag.defaultHarness
-        const boundEntry = boundHitAgent ? enabled.find(h => h.id === boundHitAgent.harness) : undefined
-        if (boundEntry && boundHitAgent) {
-          setSelected(boundEntry.id)
-          setBound(boundHit)
-          setBoundAgent(boundHitAgent)
-        } else if (def && enabled.some(h => h.id === def)) {
-          setSelected(def)
-        } else {
-          setSelected(enabled[0].id)
-          if (def) setFallbackNotice(`workspace 默认 harness ${def} 当前未启用，已回退到 ${enabled[0].label}`)
+          const def = bag.defaultHarness
+          const boundEntry = boundHitAgent ? enabled.find(h => h.id === boundHitAgent.harness) : undefined
+          if (boundEntry && boundHitAgent) {
+            setSelected(boundEntry.id)
+            setBound(boundHit)
+            setBoundAgent(boundHitAgent)
+          } else if (def && enabled.some(h => h.id === def)) {
+            setSelected(def)
+          } else {
+            setSelected(enabled[0].id)
+            if (def) setFallbackNotice(`workspace 默认 harness ${def} 当前未启用或不支持 worker，已回退到 ${enabled[0].label}`)
+          }
+          if (boundHitAgent && !boundEntry) {
+            const reason = workerUnavailableReason(list.find(h => h.id === boundHitAgent.harness))
+            setFallbackNotice(`绑定 Agent 的 harness 不可用于 worker：${reason}；已回退到可用 harness`)
+          }
         }
         // 同节点已有运行中派发：node/get.runs × live agent 的 execs[].runId 交叉
         const runIds = new Set((detail.runs ?? []).map(r => r.runId).filter((id): id is string => typeof id === 'string'))
@@ -220,7 +234,7 @@ export function ExecutionDialog({
             // run/get 失败：按未知状态降级——「追加」禁用，不盲发会被
             // run-status-gate 拒绝的请求
           }
-          setConflict({ agent, runId, status, existingIds })
+          if (!disposed) setConflict({ agent, runId, status, existingIds })
         }
       } catch (err) {
         if (!disposed) setError(String(err))
@@ -257,13 +271,15 @@ export function ExecutionDialog({
     }
   }, [effectiveHarness])
 
-  // 详情展开（或选择变化）：只读启动预览（env 只回键名——secrets 纪律 §3.1）
+  // 详情展开（或选择变化）：只读启动预览（env 只回键名——secrets 纪律 §3.1）。
+  // F-TERM-202：预览按实际派发的 harness（effectiveHarness）请求——定向
+  // agent 时下拉未选（selected 空）也要能预览；依赖同步改
   useEffect(() => {
-    if (!detailOpen || !selected) return
+    if (!detailOpen || !effectiveHarness) return
     let disposed = false
     setPreview(null)
     setPreviewError(null)
-    harnessLaunchPreview(selected)
+    harnessLaunchPreview(effectiveHarness)
       .then(p => {
         if (!disposed) setPreview(p)
       })
@@ -273,7 +289,7 @@ export function ExecutionDialog({
     return () => {
       disposed = true
     }
-  }, [detailOpen, selected])
+  }, [detailOpen, effectiveHarness])
 
   // 标题查找一次建表（成员预览/绑定提示行 O(1) 查询）
   const titleById = useMemo(() => nodeTitlesById(nodes), [nodes])
@@ -281,6 +297,10 @@ export function ExecutionDialog({
 
   const dispatch = async () => {
     if ((!selected && !targetAgent) || submitting) return
+    if (dispatchReason) {
+      setError(dispatchReason)
+      return
+    }
     setSubmitting(true)
     setSlow(false)
     setError(null)
@@ -300,11 +320,14 @@ export function ExecutionDialog({
       clearTimeout(slowTimer)
       // 偏好记忆（bag v2，只动 v2 字段）：defaultHarness 随成功派发记为
       // 本次选择；勾「记住」时再写 approvalAck（另一 workspace 仍要求确认）；
-      // F-DEFAULT-MODEL：models 记本次选择（空选择 = 清除该 provider 记忆）
+      // F-DEFAULT-MODEL：models 记本次选择（空选择 = 清除该 provider 记忆）。
+      // F-TERM-202：全部按**实际派发的** harness（定向 agent 时是它的
+      // harness，不是下拉当前选中的）——确认判断已按 effectiveHarness，
+      // 写入若用 selected 会把未确认过的 harness 记为已确认
       void writeHarnessBag(home.homeId, {
-        defaultHarness: selected,
-        ...(rememberChecked ? { approvalAck: { [selected]: true } } : {}),
-        models: { [selected]: modelSel },
+        defaultHarness: effectiveHarness,
+        ...(rememberChecked ? { approvalAck: { [effectiveHarness]: true } } : {}),
+        models: { [effectiveHarness]: modelSel },
       })
       onDispatched(outcome)
       onClose()
@@ -370,21 +393,7 @@ export function ExecutionDialog({
           </p>
         )}
 
-        {harnesses !== null && enabledHarnesses.length === 0 ? (
-          // 零可用 → 引导前往设置（U7 落地 Harnesses tab 后即达管理面）
-          <div className="dispatch-guidance">
-            <p className="empty-hint">尚无已启用的 harness——先到 设置 → Harnesses 完成检测并启用。</p>
-            <button
-              className="chip active"
-              onClick={() => {
-                onOpenHarnessSettings()
-                onClose()
-              }}
-            >
-              配置 Harness
-            </button>
-          </div>
-        ) : conflict ? (
+        {conflict ? (
           // 同节点已有运行中派发：三选项（§3.3 ①复用分支的用户呈现）
           <div className="conflict-box">
             <p>
@@ -404,6 +413,21 @@ export function ExecutionDialog({
               <button className="chip" onClick={onClose}>取消</button>
             </div>
             {appendReason && <p className="empty-hint conflict-reason">{appendReason}</p>}
+          </div>
+        ) : harnesses !== null && workerHarnesses.length === 0 ? (
+          // 零可用 → 引导前往设置（U7 落地 Harnesses tab 后即达管理面）
+          <div className="dispatch-guidance">
+            <p className="empty-hint">尚无支持 worker 派发的已启用 harness——先到 设置 → Harnesses 完成检测并启用。</p>
+            {enabledHarnesses.filter(h => h.workerUnsupported).map(h => <p className="empty-hint" key={h.id}>{h.workerUnsupported}</p>)}
+            <button
+              className="chip active"
+              onClick={() => {
+                onOpenHarnessSettings()
+                onClose()
+              }}
+            >
+              配置 Harness
+            </button>
           </div>
         ) : (
           <>
@@ -434,37 +458,51 @@ export function ExecutionDialog({
               >
                 {enabledHarnesses.length > 0 && (
                   <optgroup label="Harness">
-                    {enabledHarnesses.map(h => (
-                      <option key={h.id} value={h.id}>
-                        {h.label}
-                        {h.state === 'pendingVerification' ? '（待验证）' : ''}
-                      </option>
-                    ))}
+                    {enabledHarnesses.map(h => {
+                      const reason = workerUnavailableReason(h)
+                      return (
+                        <option key={h.id} value={h.id} disabled={!!reason} title={reason ?? undefined}>
+                          {h.label}{h.workerUnsupported ? `（${h.workerUnsupported}）` : ''}
+                          {h.state === 'pendingVerification' ? '（待验证）' : ''}
+                        </option>
+                      )
+                    })}
                   </optgroup>
                 )}
                 {idleAgents.length > 0 && (
-                  // U11：空闲 Agent 可选——定向派发（默认续跑其上次会话）
-                  <optgroup label="空闲 Agent（续跑）">
+                  // U11：空闲 Agent 可选——定向派发（默认续跑其上次会话）。
+                  // F-TERM-199(2)：标题如实——主 agent 在内时它不可续跑
+                  //（置灰），标题不能暗示整组都能续跑
+                  <optgroup label="空闲 Agent（续跑；主 agent 不可后台续跑）">
                     {idleAgents.map(a => {
-                      const harnessEnabled = enabledHarnesses.some(h => h.id === a.harness)
+                      const workerReason = workerUnavailableReason(harnesses?.find(h => h.id === a.harness))
                       const hasSession = a.lastSessionId !== null
                       const lastModel = a.execs[a.execs.length - 1]?.model ?? null
+                      // F-TERM-198：含 master exec 的 agent 是主 agent——后台
+                      // 派发（headless 续跑）会被服务端按角色拒绝，选项置灰
+                      // 并写明原因（不写死 harness，U15 后其他 harness 也有
+                      // 主 agent）
+                      const isMasterAgent = a.execs.some(e => e.role === 'master')
+                      let optionTitle: string
+                      if (isMasterAgent) {
+                        optionTitle = '主 agent（终端会话承载）——不能以后台派发续跑；请在终端中打开它'
+                      } else if (workerReason) {
+                        optionTitle = workerReason
+                      } else {
+                        optionTitle = hasSession
+                          ? '继续该 agent 上次会话（保留上下文）'
+                          : '该 agent 无历史会话——将新开会话'
+                      }
                       return (
                         <option
                           key={a.id}
                           value={`agent:${a.id}`}
-                          disabled={!harnessEnabled}
-                          title={
-                            !harnessEnabled
-                              ? `该 agent 的 harness（${a.harness}）未启用`
-                              : hasSession
-                                ? '继续该 agent 上次会话（保留上下文）'
-                                : '该 agent 无历史会话——将新开会话'
-                          }
+                          disabled={!!workerReason || isMasterAgent}
+                          title={optionTitle}
                         >
                           {agentDisplayName(a)}（{a.harness}
                           {lastModel ? `·${lastModel}` : ''}
-                          {hasSession ? '·续跑' : '·新开'}）
+                          {isMasterAgent ? '·主 agent·不可后台续跑' : hasSession ? '·续跑' : '·新开'}）
                         </option>
                       )
                     })}
@@ -559,6 +597,7 @@ export function ExecutionDialog({
                   />
                   我已知悉 {selectedEntry.label} 将无人值守执行文件/命令操作
                 </label>
+                {effectiveHarness === 'codex' && <p className="settings-hint">{CODEX_UNATTENDED_NOTE}</p>}
                 <label className="ack-line muted">
                   <input
                     type="checkbox"
@@ -570,12 +609,13 @@ export function ExecutionDialog({
               </div>
             )}
 
+            {effectiveHarness && dispatchReason && <p className="empty-hint">{dispatchReason}</p>}
             <div className="dispatch-actions">
               <button className="chip" onClick={onClose} disabled={submitting}>取消</button>
               <button
                 className="chip active"
-                disabled={submitting || !selected || (needsAck && !confirmChecked)}
-                title={needsAck && !confirmChecked ? '请先勾选无人值守知情确认' : undefined}
+                disabled={submitting || !!dispatchReason || (needsAck && !confirmChecked)}
+                title={dispatchReason ?? (needsAck && !confirmChecked ? '请先勾选无人值守知情确认' : undefined)}
                 onClick={() => void dispatch()}
               >
                 {submitting ? '派发中…' : '派发'}

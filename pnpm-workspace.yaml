@@ -3,6 +3,11 @@ packages:
   - "apps/*"
 allowBuilds:
   esbuild: true
+# This package is produced from this checkout's release binaries. In a new
+# minor line it does not exist on npm yet. CI and local development build
+# the Rust binaries directly. npm pack retains the consumer dependency.
+overrides:
+  '@oh-my-ticket/darwin-arm64': '-'
 minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-agent@0.2.1-rc.2'
   - '@deepseek-ai/dsh-brand@0.2.1-rc.2'

@@ -55,6 +55,9 @@ import {
   execStop,
   execStopAll,
   execTranscriptTail,
+  terminalOpen,
+  terminalResume,
+  terminalTakeover,
   agentsDelete,
   omtCall,
   subscribeEvents,
@@ -67,6 +70,7 @@ import {
 import type {
   AgentRecord,
   CorruptAgent,
+  CrossHomeChild,
   HomeInfo,
   LeaseNotice,
   LegacyUnmigrated,
@@ -74,6 +78,7 @@ import type {
   RunDetail,
   RunSummary,
   SavedFilters,
+  TerminalSessionState,
 } from './types'
 import {
   appendWorkspace,
@@ -96,6 +101,9 @@ const RAW_FLUSH_MS = 50 // raw 行合并刷新窗口（避免每行一渲染）
 const EXIT_REPULL_MS = 400 // exit 后 agents_list 防抖重拉（等 Rust 侧落盘收敛）
 // A8 / Q-10：窗口可见时的 agents_list 静默轮询周期（外部 CLI / MCP 发起的
 // 执行由此在桌面端无需切换焦点即可见）
+/** F-TERM-173：停止中标记的上限——TERM(3s 宽限)→KILL→shim 收尾→状态回流
+ * 正常在 ~10s 内；超过 30s 视为回流失联，兜底清除防永久「停止中」。 */
+const STOPPING_MARK_TTL_MS = 30_000
 const AGENTS_POLL_MS = 5_000
 // §51 attach-retry：exec_attach 瞬时失败后的有界重试——§49 让 silent 轮询
 // 结果结构未变时跳过 setState（agents 引用稳定），失败后 AgentsPanel 键在
@@ -121,12 +129,30 @@ export interface HarnessEntry {
   state: 'ready' | 'notDetected' | 'pendingVerification'
   /** 无人值守放行 flag（弹窗确认文案与预览说明用） */
   unattendedFlag: string[]
+  /** Rust 能力投影：null/缺省表示支持，非空字符串为不可用原因。 */
+  masterUnsupported?: string | null
+  workerUnsupported?: string | null
+  takeoverUnsupported?: string | null
   /**
    * U7 起投影携带的已存用户配置（回显编辑用，v1 env 值为字面量）；
    * 旧 fixture/降级缺省按空处理。
    */
   extraArgs?: string[]
   env?: Record<string, string>
+}
+
+/** 旧投影只有 masterUnsupported 时保留原来的交互接管语义。 */
+export function takeoverUnsupportedReason(entry: HarnessEntry | undefined): string | null {
+  return entry?.takeoverUnsupported === undefined
+    ? entry?.masterUnsupported ?? null
+    : entry.takeoverUnsupported
+}
+
+/** worker 的默认、手动、绑定和定向入口使用同一可用性判定。 */
+export function workerUnavailableReason(entry: HarnessEntry | undefined): string | null {
+  if (!entry) return 'Harness 能力信息尚不可用'
+  if (entry.workerUnsupported) return entry.workerUnsupported
+  return entry.enabled ? null : `Harness ${entry.label} 未启用`
 }
 
 /** harness_list：类型表 × 探测 × 用户配置投影。 */
@@ -424,6 +450,11 @@ export interface TreeState {
   legacyUnmigrated: LegacyUnmigrated | null
   /** §41：agent.json 已损坏的 agent（目录 + 留证文件名） */
   corruptAgents: CorruptAgent[]
+  /** §89 F-TERM-107：当前 home 的 node/tree 是否已完成首次成功拉取——
+   *  裁决对话框凭它区分「节点还没加载」（不清除标记）与「节点已删除」 */
+  nodesLoaded: boolean
+  /** U12/KTD8：跨 home 子 agent（其他 home 里 parent 指向本 home） */
+  crossHomeChildren: CrossHomeChild[]
   /** §47：强制删除时被放弃的租约通知（应用级，逐条关闭；换 home 不清） */
   leaseNotices: LeaseNotice[]
   selectedAgentId: string | null
@@ -449,11 +480,20 @@ export interface TreeState {
    * 只有写超时会进提示（CF2：读超时无「可能已生效」语义，照常进 error）。
    */
   timeoutNotice: TimeoutNotice | null
+  /** F-TERM-162：rail 镜像同步失败的粘性提示——独立于 error（成功刷新
+   * 不清它），收敛（或手动关闭）后回 null；再次失败能回到屏上。 */
+  railNotice: string | null
+  /** F-TERM-140：exec_stop 在途的 execId——行内立即显示「停止中…」并
+   * 禁用终止按钮（TERM → 3s 宽限 → KILL 的窗口里不再像没响应）。 */
+  stoppingExecs: string[]
   /** CF3：事件泵连续失败的上报（外部改动不会自动刷新）；恢复后清回 null */
   eventsStatus: EventsStatusNotice | null
+  /** U8：内嵌终端会话（execId 键控；R28 状态在面板/列表行/角标三处一致） */
+  terminalSessions: Record<string, TerminalSessionState>
 }
 
 const INITIAL: TreeState = {
+  terminalSessions: {},
   homes: [],
   knownHomes: [],
   legacyDshByHome: {},
@@ -467,6 +507,8 @@ const INITIAL: TreeState = {
   parseFailed: false,
   legacyUnmigrated: null,
   corruptAgents: [],
+  crossHomeChildren: [],
+  nodesLoaded: false,
   leaseNotices: [],
   selectedAgentId: null,
   unviewedFailedIds: [],
@@ -478,6 +520,8 @@ const INITIAL: TreeState = {
   loading: true,
   error: null,
   timeoutNotice: null,
+  railNotice: null,
+  stoppingExecs: [],
   eventsStatus: null,
 }
 
@@ -632,6 +676,11 @@ export function useTreeStore() {
   const storageBrokenRef = useRef(false)
   // U1：已从存量读取或完成首次迁移（空数组也是有效存量：用户清空过列表）
   const workspacesInitRef = useRef(false)
+  // F-TERM-113：state.workspaces 已是**有效**列表（完成初始化，或 storage
+  // 降级下完成过一次派生）——此后每次变化都同步 rail.json 镜像（master
+  // 派发闸门据此拒绝向已移出图标栏的工作区派发）。F-TERM-3：daemon_homes
+  // 拉取失败时不初始化，也就不能把空列表写给闸门。
+  const railSyncableRef = useRef(false)
   // F-TERM-6：图标点击的选择序号——selectWorkspace 的慢声明完成后若用户
   // 已改选别的图标，过期结果直接丢弃（先点慢的 B、再点快的 C，最终停在 C）
   const workspaceSelectSeqRef = useRef(0)
@@ -678,6 +727,12 @@ export function useTreeStore() {
   // 派发结束（成功或失败）后补接——此前失败路径不重拉列表，被跳过的 live
   // agent 要等下一次列表重拉才接上
   const deferredAttachRef = useRef<Map<string, string>>(new Map())
+  // R13/F2：交互式 exec 自动接回（refreshAgents 定义在前——经 ref 调用）
+  const reconnectSessionsRef = useRef<((agents: AgentRecord[]) => void) | null>(null)
+  // F-PB-1：每个 execId 只发起一次 store 侧 attach——refreshAgents 每次都会
+  // 重跑（窗口聚焦 / 派发后重拉），无守卫时重复 attach 会踢掉面板的活跃
+  // 连接（宿主端单客户端语义，U8 面板出现「已在别处连接」）
+  const reconnectedExecsRef = useRef<Set<string>>(new Set())
 
   const bumpTranscriptVersion = useCallback(() => {
     setState(s => ({ ...s, transcriptVersion: s.transcriptVersion + 1 }))
@@ -711,6 +766,11 @@ export function useTreeStore() {
   /** CF2：手动关闭粘性超时提示（无自动清除路径可达时的出口）。 */
   const dismissTimeoutNotice = useCallback(() => {
     setState(s => (s.timeoutNotice === null ? s : { ...s, timeoutNotice: null }))
+  }, [])
+
+  /** F-TERM-162：手动关闭 rail 同步失败提示（自动清除依赖收敛重试）。 */
+  const dismissRailNotice = useCallback(() => {
+    setState(s => (s.railNotice === null ? s : { ...s, railNotice: null }))
   }, [])
 
   const flushPendingRaw = useCallback(() => {
@@ -749,11 +809,13 @@ export function useTreeStore() {
       // §49 5s-poll-side-effects：silent 轮询结果与上次落账结构相同 → 跳过
       // setState（引用稳定压住 AgentsPanel 的 effect 重跑）。非 silent 调用
       // 仍走原路径（focus / 派发后重拉要清全局 error）。
+      const crossHomeChildren = result.crossHomeChildren ?? []
       const signature = JSON.stringify({
         agents,
         parseFailed: result.parseFailed ?? false,
         legacyUnmigrated: result.legacyUnmigrated ?? null,
         corruptAgents: result.corruptAgents ?? [],
+        crossHomeChildren,
       })
       if (opts?.silent && signature === agentsSigRef.current) return
       agentsSigRef.current = signature
@@ -763,11 +825,14 @@ export function useTreeStore() {
         parseFailed: result.parseFailed ?? false,
         legacyUnmigrated: result.legacyUnmigrated ?? null,
         corruptAgents: result.corruptAgents ?? [],
+        crossHomeChildren,
         unviewedFailedIds: agents
           .filter(a => a.status === 'failed' && !viewedFailedRef.current.has(a.id))
           .map(a => a.id),
         ...(opts?.silent ? {} : { error: null }),
       }))
+      // R13/F2：活动的交互式 exec 自动接回（启动后的首次拉取即覆盖重启场景）
+      reconnectSessionsRef.current?.(agents)
     } catch {
       /* agents 面是补充面——拉取失败不打断主流程 */
     }
@@ -828,6 +893,161 @@ export function useTreeStore() {
     clearTimeout(repullTimerRef.current)
     repullTimerRef.current = setTimeout(() => { void refreshAgents() }, EXIT_REPULL_MS)
   }, [refreshAgents])
+
+  // ── U8：内嵌终端切片（KTD15）───────────────────────────────────────────
+
+  /** R10：打开内嵌终端主 agent（新的 agent 记录）。cols/rows 由面板尺寸给
+   * 出（terminal_open 以 interactive/Workspace/master 落地，时长上限读
+   * desktop.json）。成功后登记会话并重拉 agents。 */
+  const openTerminal = useCallback(
+    async (harness: string, cols: number, rows: number): Promise<ExecStartOutcome | null> => {
+      const home = activeHomeRef.current
+      if (!home) return null
+      try {
+        const outcome = await terminalOpen({
+          homeId: home.homeId,
+          harness,
+          cols,
+          rows,
+        })
+        setState(s => ({
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [outcome.execId]: { execId: outcome.execId, agentId: outcome.agentId, conn: 'starting' },
+          },
+          selectedAgentId: outcome.agentId,
+        }))
+        scheduleAgentsRepull()
+        return outcome
+      } catch (error) {
+        applyError(error)
+        return null
+      }
+    },
+    [scheduleAgentsRepull, applyError],
+  )
+
+  /** TerminalPane 的 R28 状态回报（attach 结果 / exit / evicted）。 */
+  const setTerminalConn = useCallback(
+    (execId: string, conn: TerminalSessionState['conn'], exit?: { code: number | null; killReason: string | null }) => {
+      setState(s => {
+        const existing = s.terminalSessions[execId]
+        if (!existing) return s
+        return {
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [execId]: { ...existing, conn, ...(exit !== undefined ? { exit } : {}) },
+          },
+        }
+      })
+      if (conn === 'exited' || conn === 'failed') scheduleAgentsRepull()
+    },
+    [scheduleAgentsRepull],
+  )
+
+  /** R13/F2：重启后的会话登记——只建条目（conn: reconnecting），**不占
+   * 连接**（F-TERM-26 复核裁定：store 侧的 attach 会以 80×24、不 ack、
+   * 无代号的连接与面板竞争并踢掉它）。面板选中时 TerminalPane 自己
+   * attach 并升级状态；列表行的显示由 exec 记录推导（F-TERM-77）。 */
+  const reconnectTerminalSessions = useCallback((agents: AgentRecord[]) => {
+    for (const agent of agents) {
+      if (
+        agent.attachment !== 'live' ||
+        (agent.status !== 'running' && agent.status !== 'starting')
+      ) {
+        continue
+      }
+      const exec = agent.execs.find(e => e.execId === agent.lastExecId) ?? agent.execs[0]
+      if (!exec || exec.mode !== 'interactive') continue
+      if (reconnectedExecsRef.current.has(exec.execId)) continue
+      reconnectedExecsRef.current.add(exec.execId)
+      setState(s => {
+        if (s.terminalSessions[exec.execId]) return s
+        return {
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [exec.execId]: {
+              execId: exec.execId,
+              agentId: agent.id,
+              conn: 'reconnecting',
+            },
+          },
+        }
+      })
+    }
+  }, [])
+
+  reconnectSessionsRef.current = reconnectTerminalSessions
+
+  /** U10/R13：恢复会话（面板「恢复会话」按钮）——terminal_resume 在服务端
+   * 停旧 exec、同 agent 追加 interactive exec；成功后登记新会话并选中。 */
+  const resumeTerminalSession = useCallback(
+    async (execId: string): Promise<boolean> => {
+      try {
+        const outcome = await terminalResume({ execId, cols: 80, rows: 24 })
+        setState(s => {
+          const previous = s.terminalSessions[execId]
+          const sessions = { ...s.terminalSessions }
+          if (previous) delete sessions[execId]
+          return {
+            ...s,
+            terminalSessions: {
+              ...sessions,
+              [outcome.execId]: {
+                execId: outcome.execId,
+                agentId: outcome.agentId,
+                conn: 'starting',
+              },
+            },
+            selectedAgentId: outcome.agentId,
+          }
+        })
+        scheduleAgentsRepull()
+        return true
+      } catch (error) {
+        scheduleAgentsRepull()
+        applyError(error)
+        return false
+      }
+    },
+    [applyError, scheduleAgentsRepull],
+  )
+
+  /** U13/R22：接管已停止的子 agent——terminal_takeover 在服务端校验（忙碌 /
+   * 孤儿 / 待裁决 / 无会话都会被拒）并以 interactive/takeover 追加 exec；
+   * 成功后登记终端会话、选中该 agent（面板自动从 transcript 切到终端）。 */
+  const openTakeover = useCallback(
+    async (agent: AgentRecord): Promise<boolean> => {
+      const home = activeHomeRef.current
+      if (!home) return false
+      try {
+        const outcome = await terminalTakeover({
+          homeId: home.homeId,
+          agentId: agent.id,
+          cols: 80,
+          rows: 24,
+        })
+        setState(s => ({
+          ...s,
+          terminalSessions: {
+            ...s.terminalSessions,
+            [outcome.execId]: { execId: outcome.execId, agentId: outcome.agentId, conn: 'starting' },
+          },
+          selectedAgentId: outcome.agentId,
+        }))
+        scheduleAgentsRepull()
+        return true
+      } catch (error) {
+        applyError(error)
+        return false
+      }
+    },
+    [applyError, scheduleAgentsRepull],
+  )
+
 
   // exit 事件的本地联动：更新对应 agent 的 status/attachment（乐观），
   // Failed 计入未查看 badge。
@@ -1123,13 +1343,64 @@ export function useTreeStore() {
     setState(s => ({ ...s, leaseNotices: s.leaseNotices.filter(n => n.agentId !== agentId) }))
   }, [])
 
+  // F-TERM-173：停止中标记的发出时刻（上限兜底用）
+  const stoppingSinceRef = useRef<Record<string, number>>({})
+  /**
+   * F-TERM-140/173：exec_stop 的行内反馈。`stop_exec` 发出 SIGTERM 后**立即
+   * 返回**（不等 3s 宽限与 KILL）——标记在返回时清除会让「停止中…」只闪
+   * 一下，等待期仍然没有反馈。标记保留到该 agent 离开 running/starting
+   * （agents 刷新带来状态回流时由 pruneStopping 清除）；exec_stop 失败
+   * 立即清除；超过 TTL（shim 失联、状态永不回流）由兜底清扫清除。
+   */
   const stopAgent = useCallback(async (execId: string) => {
+    setState(s => ({ ...s, stoppingExecs: [...s.stoppingExecs, execId] }))
+    stoppingSinceRef.current[execId] = Date.now()
     try {
       await execStop(execId)
+      // 成功：保留标记——TERM → 宽限 → KILL → shim 收尾 → 状态回流期间
+      // 行内持续显示「停止中…」
     } catch (error) {
       applyError(error)
+      setState(s => ({ ...s, stoppingExecs: s.stoppingExecs.filter(id => id !== execId) }))
+      delete stoppingSinceRef.current[execId]
     }
   }, [applyError])
+
+  /**
+   * F-TERM-173/179：清扫停止中标记。owner 在 state.agents **和**
+   * crossHomeChildren 里找（跨工作区子 agent 只在后者的投影里）；owner 已
+   * 离开 running/starting → 清除。owner 谁都不认识（切走工作区后的形态）
+   * 不得当作已结束立刻清——保留到 STOPPING_MARK_TTL_MS 兜底（防它其实
+   * 还在停止）。
+   */
+  const pruneStopping = useCallback(() => {
+    setState(s => {
+      if (s.stoppingExecs.length === 0) return s
+      const candidates = [
+        ...s.agents,
+        ...s.crossHomeChildren.map(entry => entry.agent),
+      ]
+      const still = s.stoppingExecs.filter(execId => {
+        if (Date.now() - (stoppingSinceRef.current[execId] ?? 0) > STOPPING_MARK_TTL_MS) {
+          return false
+        }
+        const owner = candidates.find(a => a.execs.some(e => e.execId === execId))
+        if (!owner) return true // 无 owner：保留到 TTL（F-TERM-179）
+        return owner.status === 'running' || owner.status === 'starting'
+      })
+      if (still.length === s.stoppingExecs.length) return s
+      for (const id of s.stoppingExecs) {
+        if (!still.includes(id)) delete stoppingSinceRef.current[id]
+      }
+      return { ...s, stoppingExecs: still }
+    })
+  }, [])
+  // 状态回流驱动的主清除路径；TTL 兜底（agent 永不回流时也要清）
+  useEffect(() => { pruneStopping() }, [state.agents, state.crossHomeChildren, pruneStopping])
+  useEffect(() => {
+    const timer = setInterval(pruneStopping, 5000)
+    return () => clearInterval(timer)
+  }, [pruneStopping])
 
   /** P-10 / review F14 / R2-7 / F-EXEC-12 / §43 P3：停止当前 home 的全部运行中
    * exec。返回 `{ signaled, failed }`（部分失败如实上抛供面板提示「N 个停止
@@ -1256,6 +1527,7 @@ export function useTreeStore() {
       setState(s => ({
         ...s,
         nodes: trees,
+        nodesLoaded: true,
         error: null,
         // §57 F-SP2-11 / CF2：成功的节点拉取 = 用户确认过实际状态——清普通
         // error；粘性 timeoutNotice 只在「同 home 且本次拉取是在超时之后
@@ -1386,6 +1658,7 @@ export function useTreeStore() {
         activeHome: home,
         selectedId: null,
         nodes: [],
+        nodesLoaded: false,
         runs: [],
         filters: {},
         // U5：切换 home 重置 agents 视图态（尾窗按 execId 键控，跨 home 保留）
@@ -1393,6 +1666,7 @@ export function useTreeStore() {
         parseFailed: false,
         legacyUnmigrated: null,
         corruptAgents: [],
+        crossHomeChildren: [],
         selectedAgentId: null,
         unviewedFailedIds: [],
         // U9：绑定降级标志随 home 切换重置（表按 home 键保留）
@@ -1506,9 +1780,13 @@ export function useTreeStore() {
             const migrated = derive()
             saveStoredWorkspaces(migrated)
             workspacesInitRef.current = true
+            // F-TERM-113：首次迁移不经过 updateWorkspaces——setState 前先
+            // 置位，让监听 state.workspaces 的 rail 同步 effect 放行
+            railSyncableRef.current = true
             setState(s => ({ ...s, workspaces: migrated }))
           } else {
             workspacesInitRef.current = true
+            railSyncableRef.current = true
             setState(s => ({ ...s, workspaces: stored }))
           }
         }
@@ -1517,8 +1795,79 @@ export function useTreeStore() {
         storageBrokenRef.current = true
       }
     }
+    // F-TERM-113：storage 降级分支——state.workspaces 仍是有效列表（本次
+    // 派生），照常同步 rail（只在本函数被调用时发生，而它只在 homes 刷新
+    // 成功后调用——不会在 daemon_homes 失败时把空列表写给闸门）
+    railSyncableRef.current = true
     setState(s => ({ ...s, workspaces: derive() }))
   }, [])
+
+  // F-TERM-113：图标栏列表变化 → rail.json 镜像（master 派发闸门的数据
+  // 源；文件由 Rust 侧原子整写）。
+  // F-TERM-160：写入经串行链——两次快速变更的 rail_sync 在线程池里可能
+  // 乱序（旧列表覆盖新列表），链式排队保证末次落盘即最新列表。失败不再
+  // 静默：全局错误横幅说明后果（桌面端开着、主 agent 却被闸门按
+  // 「请先打开桌面端」拒绝时，用户要能看到原因），并每 5s 重试直到收敛。
+  const railSyncChainRef = useRef<Promise<void>>(Promise.resolve())
+  /** F-TERM-160：hook 存活标志——链上迟来 settle 的回调不得在卸载后
+   * setState。F-TERM-162：mount 时**重新置 true**——StrictMode 的
+   * mount→unmount→remount 之后旧写法永远是 false，tauri:dev 下提示
+   * 从不显示。 */
+  const railSyncAliveRef = useRef(true)
+  useEffect(() => {
+    railSyncAliveRef.current = true
+    return () => { railSyncAliveRef.current = false }
+  }, [])
+  /** F-TERM-162：railNotice 是否在屏（镜像）——成功路径只在有提示时才
+   * 发清零 setState（避免常态空更新） */
+  const railNoticeActiveRef = useRef(false)
+  /** F-TERM-160：上次同步失败（定时重试的工作条件）；成功即清 */
+  const railSyncFailedRef = useRef(false)
+  /** F-TERM-163：最新的列表——链上每一步与重试都写它，不写各自闭包捕获
+   * 的旧 paths：失败时记下的列表 X 排到在途新写入 B 之后的话，B 成功后
+   * X 仍会落盘，已移除的工作区回到 rail.json（闸门放行）。 */
+  const railSyncLatestRef = useRef<string[]>([])
+  const railSyncNoticeOf = (err: unknown): string =>
+    // F-TERM-167：两种后果都写——同步失败时 rail.json 停在旧列表：新加的
+    // 工作区派不进（误拒），已移除的工作区仍能被派进
+    `图标栏列表未生效（${String(err)}）：主 agent 可能无法派发到新加的工作区，或仍能派进已移除的工作区——将自动重试，也可重启桌面端`
+  const railSyncEnqueue = useCallback((paths: string[]) => {
+    // F-TERM-163：入口同步更新「最新列表」——链上每一步执行时读它，
+    // 排队靠后的旧轮次 thus 写的也是最新内容（重复写一次无害）
+    railSyncLatestRef.current = paths
+    railSyncChainRef.current = railSyncChainRef.current
+      .then(() => invoke('rail_sync', { paths: railSyncLatestRef.current }))
+      .then(() => {
+        // 收敛：清失败标记；提示只在屏上时才发清零 setState（常态发空
+        // 更新会驱动渲染循环，F-TERM-160 调试中实测）
+        railSyncFailedRef.current = false
+        if (!railNoticeActiveRef.current || !railSyncAliveRef.current) return
+        railNoticeActiveRef.current = false
+        setState(s => (s.railNotice !== null ? { ...s, railNotice: null } : s))
+      })
+      .catch(err => {
+        railSyncFailedRef.current = true
+        if (!railSyncAliveRef.current) return
+        // F-TERM-162：粘性字段——成功刷新不清、清掉后再次失败能回屏，
+        // updater 值比较避免重复 setState 产生新对象
+        const text = railSyncNoticeOf(err)
+        railNoticeActiveRef.current = true
+        setState(s => (s.railNotice === text ? s : { ...s, railNotice: text }))
+      })
+  }, [])
+  useEffect(() => {
+    if (!railSyncableRef.current) return
+    railSyncEnqueue(state.workspaces.map(w => w.path))
+  }, [state.workspaces, railSyncEnqueue])
+  // F-TERM-160：失败后的定时重试（列表不再变化时镜像也要能收敛——否则
+  // 用户移除工作区那一刻同步失败，闸门永远停在旧列表上）
+  useEffect(() => {
+    const timer = setInterval(() => {
+      // F-TERM-163：重试写**最新**列表（闭包里不捕获旧 paths）
+      if (railSyncFailedRef.current) railSyncEnqueue(railSyncLatestRef.current)
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [railSyncEnqueue])
 
   /** 列表变更统一落点：更新 state 同时落盘（localStorage 抛错 → 降级为不持久化）。
    * F-TERM-10：未初始化时的首个变更先补初始化（迁移）——首次成功刷新前
@@ -1544,6 +1893,31 @@ export function useTreeStore() {
     },
     [initializeWorkspaces],
   )
+
+  // 旧版迁移可能把同一个 home 的原始路径和规范路径一并落盘。
+  // 历史 homeId 可重复，只有文件系统确认指向同一目录才移除别名。
+  useEffect(() => {
+    const list = state.workspaces
+    const seenIds = new Set<string>()
+    const repeatedIds = new Set<string>()
+    for (const { homeId } of list) {
+      if (!homeId) continue
+      if (seenIds.has(homeId)) repeatedIds.add(homeId)
+      seenIds.add(homeId)
+    }
+    if (repeatedIds.size === 0) return
+    const paths = [...new Set(list.filter(w => repeatedIds.has(w.homeId)).map(w => w.path))]
+    if (paths.length < 2) return
+    let canceled = false
+    void invoke<string[]>('workspace_path_aliases', { paths }).then(aliases => {
+      if (canceled || !aliases.length) return
+      const redundantPaths = new Set(aliases)
+      updateWorkspaces(current => current === list
+        ? current.filter(w => !redundantPaths.has(w.path))
+        : current)
+    }).catch(() => {})
+    return () => { canceled = true }
+  }, [state.workspaces, updateWorkspaces])
 
   /**
    * U1：图标栏点击切换（KTD14 懒声明）。已开（homeId/路径命中 daemon 的
@@ -1677,6 +2051,8 @@ export function useTreeStore() {
           parseFailed: false,
           legacyUnmigrated: null,
           corruptAgents: [],
+          crossHomeChildren: [],
+          nodesLoaded: false,
         }))
         try {
           window.localStorage.removeItem(LAST_HOME_KEY)
@@ -1896,11 +2272,14 @@ export function useTreeStore() {
 
   // 稳定标识（[] deps，只读 activeHomeRef）：消费方把 fetchRun 放进 effect
   // 依赖时，raw flush 引起的重渲染不得反复 teardown 请求（U7 评审修复）。
-  const fetchRun = useCallback(async (runId: string) => {
-    const home = activeHomeRef.current
-    if (!home) throw new Error('no active home')
+  // F-TERM-151：可选 homeId 指明 run 所属的工作区（缺省 = 当前 home）——
+  // run 编号每个 home 各自计数，跨工作区子 agent 的统计必须查它自己的
+  // home（RunsPanel 单参调用不受影响）。
+  const fetchRun = useCallback(async (runId: string, homeId?: string) => {
+    const homeIdOfRun = homeId ?? activeHomeRef.current?.homeId
+    if (!homeIdOfRun) throw new Error('no active home')
     const detail = await omtCall<RunDetail & { run: RunSummary & { runId?: string } }>('run/get', {
-      homeId: home.homeId,
+      homeId: homeIdOfRun,
       runId,
     })
     return { ...detail, run: { ...detail.run, id: detail.run.runId ?? detail.run.id } }
@@ -1924,6 +2303,8 @@ export function useTreeStore() {
     clearWorkspaceErrors,
     /** CF2：手动关闭粘性超时提示 */
     dismissTimeoutNotice,
+    /** F-TERM-162：手动关闭 rail 同步失败提示 */
+    dismissRailNotice,
     refreshHomes,
     refreshNodes,
     // ── U5：agents / transcript 切片 ─────────────────────────────────────
@@ -1947,6 +2328,12 @@ export function useTreeStore() {
     transcriptWindow: (execId: string): TranscriptEvent[] =>
       transcriptsRef.current.get(execId) ?? EMPTY_TRANSCRIPT,
     startDispatch,
+    // ── U8：内嵌终端 ─────────────────────────────────────────────────
+    openTerminal,
+    setTerminalConn,
+    reconnectTerminalSessions,
+    resumeTerminalSession,
+    openTakeover,
     fetchRun,
     updateNode: async (id: string, patch: Record<string, unknown>, revision?: number) => {
       const home = activeHomeRef.current

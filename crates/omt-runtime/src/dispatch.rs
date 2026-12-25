@@ -83,6 +83,8 @@ pub struct Ctx<'a> {
     pub auth: &'a Credential,
     /// Resource bounds (R21) enforced inside dispatch.
     pub limits: &'a Limits,
+    /// Only a caller-supplied key needs to survive acknowledgement.
+    replay_key: Option<&'a str>,
     /// Client-cancellation probe honored at the storage layer's
     /// linearization-safe points only (U5b).
     pub cancel: &'a AtomicBool,
@@ -109,6 +111,23 @@ impl MillisClock for SystemClockBox {
 }
 
 impl Ctx<'_> {
+    fn for_request(
+        &self,
+        mutation: omt_storage::PreparedMutation,
+    ) -> omt_storage::PreparedMutation {
+        if self.replay_key == Some(mutation.command_id.as_str()) {
+            mutation
+        } else {
+            // Also applies to internal cascades of a keyed request.
+            mutation.recovery_only()
+        }
+    }
+
+    fn execute_node(&mut self, mutation: omt_storage::PreparedMutation) -> Result<Value> {
+        let mutation = self.for_request(mutation);
+        self.storage.execute(&mutation)
+    }
+
     pub fn home_id(&self) -> Result<&str> {
         self.storage
             .home_id()
@@ -208,10 +227,22 @@ pub fn dispatch_cancellable(
             return Err(not_found_home(home_id));
         }
         if !auth_credential.home_allowed(home_id) {
-            return Err(auth::forbidden(
+            let mut denial = auth::forbidden(
                 "home-not-scoped",
                 json!({ "homeId": home_id, "requiresRehandshake": true }),
-            ));
+            );
+            // F-TERM-149：master 的凭据只覆盖自己的工作区，按「先读再派」
+            // 的常规流程先调 node__get 读目标工单会被这里拒绝——验收第 12
+            // 项里 claude 据此推断 exec__start 也会被拒而自我放弃。在拒绝
+            // 信息里如实告知：跨工作区派发不需要先读工单，直接 exec__start
+            //（KTD13 声明路径）；读取范围不扩大（F-TERM-113 的收紧不变）。
+            // 提示只给 master 命名空间——普通 MCP 会话没有派发豁免可指路。
+            if auth_credential.actor_namespace.contains("/master:") {
+                denial.message.push_str(
+                    "；跨工作区派发不需要先读目标工单——直接以目标 homeId 调用 exec__start（会自动声明目标工作区）",
+                );
+            }
+            return Err(denial);
         }
     }
 
@@ -220,6 +251,7 @@ pub fn dispatch_cancellable(
         hub,
         auth: auth_credential,
         limits,
+        replay_key: requested_command_id(&params),
         cancel,
         clock: SystemClockBox,
         subscribe,
@@ -333,22 +365,25 @@ fn require_node(conn: &rusqlite::Connection, id: &str) -> Result<NodeRow> {
     store::get_node(conn, id)?.ok_or_else(|| error::not_found_node(id))
 }
 
-fn command_id(params: &Value) -> String {
-    // Optional test/idempotency affordance (R9 seed): callers may pin the
-    // journal commandId; identical replays return the stored result, reuse
-    // with different input fails closed CONFLICT command-id-reuse.
-    match params.get("commandId").and_then(|v| v.as_str()) {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => crate::problem::entropy::short_id(),
-    }
+fn requested_command_id(params: &Value) -> Option<&str> {
+    params
+        .get("commandId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
-/// Idempotency-table quota (R21/U5b): enforced only for NEW commands —
-/// a committed commandId replaying its stored result is ALWAYS allowed,
-/// regardless of table pressure. Called by every client-initiated journaled
-/// handler right after its idempotency probe; internal cascade commands
-/// (ancestor activation) skip the gate.
-fn check_idempotency_room(ctx: &Ctx, command: &str) -> Result<()> {
+fn command_id(params: &Value) -> String {
+    requested_command_id(params)
+        .map(str::to_owned)
+        .unwrap_or_else(crate::problem::entropy::short_id)
+}
+
+/// Only NEW durable replay keys consume quota. Internal command IDs are
+/// journaled through acknowledgement but are never client replay keys.
+fn check_idempotency_room(ctx: &Ctx) -> Result<()> {
+    let Some(command) = ctx.replay_key else {
+        return Ok(());
+    };
     if stored_operation(ctx.storage.conn(), command)?.is_some() {
         return Ok(());
     }
@@ -472,7 +507,7 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     }
     // New command: enforce the idempotency-table quota (committed replays
     // returned above).
-    check_idempotency_room(ctx, &command)?;
+    check_idempotency_room(ctx)?;
 
     let node_type_text = require_str(params, "type")?;
     let node_type: NodeType = node_type_text.parse().map_err(|_| {
@@ -537,10 +572,10 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         None => omt_domain::core::default_body(&node.node_type),
     };
 
-    let mutation =
-        ctx.storage
-            .plan_create(&command_id(params), &node, parent.as_ref(), &body, true)?;
-    ctx.storage.execute(&mutation)?;
+    let mutation = ctx
+        .storage
+        .plan_create(&command, &node, parent.as_ref(), &body, true)?;
+    ctx.execute_node(mutation)?;
 
     let node_row = require_node(ctx.storage.conn(), &id)?;
     Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &node_row) }))
@@ -799,7 +834,7 @@ fn node_update(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             "body and append are mutually exclusive",
         ));
     }
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     // Optimistic concurrency gate BEFORE planning (R9).
     if let Some(expected) = opt_i64(params, "expectedRevision")? {
         let current = store::current_revision(ctx.storage.conn(), &id)?;
@@ -940,7 +975,7 @@ fn apply_update(
             append_children_block_rewrite(ctx.storage, &mut mutation.files, parent_node)?;
         }
     }
-    ctx.storage.execute(&mutation)?;
+    ctx.execute_node(mutation)?;
 
     // Passive observation mirrors core.update: broadcast to active runs.
     observe_node_status(
@@ -1326,7 +1361,7 @@ fn node_move(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     omt_domain::hierarchy::check_self_parent(id, new_parent_id)?;
     omt_domain::hierarchy::check_child_type(&new_parent, node.node_type)?;
     check_descendant_cycle(conn, id, new_parent_id)?;
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
 
     let old_parent = store::parent_of(conn, id)?;
     let old_path = node.path.clone();
@@ -1365,7 +1400,7 @@ fn node_move(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         },
         vec![],
     )?;
-    ctx.storage.execute(&mutation)?;
+    ctx.execute_node(mutation)?;
 
     let moved = require_node(ctx.storage.conn(), id)?;
     Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &moved) }))
@@ -1419,7 +1454,7 @@ fn node_archive(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let id = require_str(params, "nodeId")?.to_string();
     let changes = json!({ "archived": true });
     let command = command_id(params);
-    check_idempotency_room(ctx, &command)?;
+    check_idempotency_room(ctx)?;
     apply_update_and_activate(
         ctx,
         &id,
@@ -1447,7 +1482,7 @@ fn node_execute(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             },
         ));
     }
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     let binding_key = format!("exec:{id}");
     let binding = json!({
         "principalId": ctx.auth.principal_id,
@@ -1558,6 +1593,7 @@ fn run_view_full(ctx: &mut Ctx, home_id: &str, run_id: &str) -> Result<Value> {
 }
 
 fn run_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    check_idempotency_room(ctx)?;
     let home_id = ctx.home_id()?.to_string();
     let conn = ctx.storage.conn();
     let node_ids: Vec<String> = params
@@ -1650,7 +1686,7 @@ fn run_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let mutation = ctx
         .storage
         .plan_run_create(&command_id(params), &run, &items, &home_id)?;
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
 
     run_view_full(ctx, &home_id, &run_id)
 }
@@ -1685,6 +1721,21 @@ fn run_list(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     Ok(json!({ "runs": views }))
 }
 
+fn check_run_transition(run_id: &str, from: RunStatus, to: RunStatus) -> Result<()> {
+    if !omt_domain::types::run_transition_allowed(from, to) {
+        return Err(conflict_rule(
+            "run-transition",
+            format!("illegal run transition for {run_id}: {from} → {to}"),
+            json!({
+                "runId": run_id,
+                "from": from.to_string(),
+                "to": to.to_string(),
+            }),
+        ));
+    }
+    Ok(())
+}
+
 /// Validated run status change (finished_at semantics mirror
 /// core.set_run_status); emits the run.changed event inside the tx.
 fn set_run_status_tx(
@@ -1695,20 +1746,7 @@ fn set_run_status_tx(
     clock: &dyn MillisClock,
     before: &omt_domain::types::RunRow,
 ) -> Result<()> {
-    if !omt_domain::types::run_transition_allowed(before.status, to) {
-        return Err(conflict_rule(
-            "run-transition",
-            format!(
-                "illegal run transition for {run_id}: {} → {}",
-                before.status, to
-            ),
-            json!({
-                "runId": run_id,
-                "from": before.status.to_string(),
-                "to": to.to_string(),
-            }),
-        ));
-    }
+    check_run_transition(run_id, before.status, to)?;
     let now = iso_from_ms(clock.now_ms());
     let finished_at: Option<Option<String>> = match to {
         RunStatus::Running => None,
@@ -1765,7 +1803,7 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let action: omt_contracts::RunControlAction = action_text
         .parse()
         .map_err(|_| invalid_input("action", "unknown control action"))?;
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     let conn = ctx.storage.conn();
     let run = store::get_run(conn, &run_id)?.ok_or_else(|| error::not_found_run(&run_id))?;
     let now = ctx.now_iso();
@@ -1797,7 +1835,7 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 vec![run_changed_event(&home_id, &run_id)],
                 json!({ "runId": run_id, "status": "running" }),
             );
-            execute_journaled(ctx, &mutation)?;
+            execute_journaled(ctx, mutation)?;
         }
         omt_contracts::RunControlAction::Pause => {
             if run.status != RunStatus::Running {
@@ -1813,7 +1851,7 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 vec![run_changed_event(&home_id, &run_id)],
                 json!({ "runId": run_id, "status": "paused" }),
             );
-            execute_journaled(ctx, &mutation)?;
+            execute_journaled(ctx, mutation)?;
         }
         omt_contracts::RunControlAction::Resume => {
             if !matches!(run.status, RunStatus::Paused | RunStatus::Interrupted) {
@@ -1833,9 +1871,10 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 vec![run_changed_event(&home_id, &run_id)],
                 json!({ "runId": run_id, "status": "running" }),
             );
-            execute_journaled(ctx, &mutation)?;
+            execute_journaled(ctx, mutation)?;
         }
         omt_contracts::RunControlAction::Cancel => {
+            check_run_transition(&run_id, run.status, RunStatus::Canceled)?;
             let mutation = ctx.storage.plan_run_mutation(
                 &command,
                 "run_control",
@@ -1846,7 +1885,7 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 vec![run_changed_event(&home_id, &run_id)],
                 json!({ "runId": run_id, "status": "canceled" }),
             );
-            execute_journaled(ctx, &mutation)?;
+            execute_journaled(ctx, mutation)?;
         }
         omt_contracts::RunControlAction::Retry => {
             let node_id = require_str(params, "nodeId")?;
@@ -1862,10 +1901,11 @@ fn run_control(ctx: &mut Ctx, params: &Value) -> Result<Value> {
 
 /// Execute one prepared run-plane mutation through the phased journal with
 /// the connection's cancellation probe (linearization-safe abort points).
-fn execute_journaled(ctx: &mut Ctx, mutation: &omt_storage::PreparedMutation) -> Result<Value> {
+fn execute_journaled(ctx: &mut Ctx, mutation: omt_storage::PreparedMutation) -> Result<Value> {
+    let mutation = ctx.for_request(mutation);
     let cancel: &AtomicBool = ctx.cancel;
     let probe = move || cancel.load(AtomicOrdering::SeqCst);
-    ctx.storage.execute_cancellable(mutation, &probe)
+    ctx.storage.execute_cancellable(&mutation, &probe)
 }
 
 fn status_gate(run_id: &str, current: RunStatus, required: &[RunStatus]) -> Problem {
@@ -1943,7 +1983,7 @@ fn retry_item(
         events,
         json!({ "runId": run_id, "nodeId": node_id, "state": "pending" }),
     );
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
     leases()
         .lock()
         .expect("leases")
@@ -2033,7 +2073,7 @@ fn remove_item(ctx: &mut Ctx, run_id: &str, node_id: &str, command: &str) -> Res
         events,
         json!({ "runId": run_id, "nodeId": node_id, "removed": true }),
     );
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
     leases()
         .lock()
         .expect("leases")
@@ -2268,7 +2308,7 @@ fn run_report(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         .filter(|n| !n.is_empty());
 
     let conn = ctx.storage.conn();
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     let run_for_gate =
         store::get_run(conn, &run_id)?.ok_or_else(|| error::not_found_run(&run_id))?;
     drop(run_for_gate);
@@ -2381,7 +2421,7 @@ fn run_report(ctx: &mut Ctx, params: &Value) -> Result<Value> {
 
     let parent = store::parent_of(conn, &node_id)?;
     let command = command_id(params);
-    check_idempotency_room(ctx, &command)?;
+    check_idempotency_room(ctx)?;
     let mut mutation = ctx.storage.plan_report(
         &command,
         &node,
@@ -2403,7 +2443,7 @@ fn run_report(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             "state": final_state_text,
         }),
     );
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
     leases()
         .lock()
         .expect("leases")
@@ -2465,7 +2505,7 @@ fn run_add_members(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     if node_ids.is_empty() {
         return Err(invalid_input("nodeIds", "minItems 1"));
     }
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     let run = store::get_run(conn, &run_id)?.ok_or_else(|| error::not_found_run(&run_id))?;
     if run.status != RunStatus::Pending {
         return Err(Problem::with_details(
@@ -2557,7 +2597,7 @@ fn run_add_members(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         events,
         json!({ "runId": run_id, "addedCount": node_ids.len() }),
     );
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
     let items = store::list_run_items(ctx.storage.conn(), &run_id)?;
     let counts = state_counts(ctx.storage.conn(), &run_id)?;
     let final_run = store::get_run(ctx.storage.conn(), &run_id)?.expect("run");
@@ -2574,7 +2614,7 @@ fn run_nudge_record(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let conn = ctx.storage.conn();
     let run_id = require_str(params, "runId")?.to_string();
     let node_id = opt_str(params, "nodeId").map(str::to_string);
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     store::get_run(conn, &run_id)?.ok_or_else(|| error::not_found_run(&run_id))?;
     let now = ctx.now_iso();
     let targets: Vec<RunItemRow> = match &node_id {
@@ -2632,7 +2672,7 @@ fn run_nudge_record(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         events,
         json!({ "runId": run_id, "nudged": nudged }),
     );
-    execute_journaled(ctx, &mutation)?;
+    execute_journaled(ctx, mutation)?;
     Ok(json!({
         "homeId": home_id,
         "runId": run_id,
@@ -2646,7 +2686,7 @@ fn run_interrupt(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let home_id = ctx.home_id()?.to_string();
     let conn = ctx.storage.conn();
     let run_id = require_str(params, "runId")?.to_string();
-    check_idempotency_room(ctx, &command_id(params))?;
+    check_idempotency_room(ctx)?;
     let run_before = store::get_run(conn, &run_id)?.ok_or_else(|| error::not_found_run(&run_id))?;
     if !matches!(run_before.status, RunStatus::Running | RunStatus::Paused) {
         return Err(Problem::with_details(
@@ -2703,7 +2743,7 @@ fn run_interrupt(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             vec![],
             Value::Null,
         );
-        execute_journaled(ctx, &mutation)?;
+        execute_journaled(ctx, mutation)?;
     }
     let final_run = store::get_run(ctx.storage.conn(), &run_id)?.expect("run");
     let final_items = store::list_run_items(ctx.storage.conn(), &run_id)?;

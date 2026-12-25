@@ -58,6 +58,8 @@ pub enum ExecFile {
     Prompt,
     Spec,
     ShimLog,
+    /// KTD3：交互式 exec 的最后一屏（0600，随 agent 删除；R28 只读回放）。
+    Screen,
 }
 
 impl ExecFile {
@@ -68,6 +70,7 @@ impl ExecFile {
             ExecFile::Prompt => "prompt.md",
             ExecFile::Spec => "spec.json",
             ExecFile::ShimLog => "shim.log",
+            ExecFile::Screen => "screen",
         }
     }
 }
@@ -113,6 +116,17 @@ pub fn exec_dir(runtime_dir: &Path) -> PathBuf {
 /// 设计 §3.6：`<runtime>/exec/policy.json`。
 pub fn policy_file(runtime_dir: &Path) -> PathBuf {
     exec_dir(runtime_dir).join("policy.json")
+}
+
+/// KTD5：桌面端自有设置 `<runtime>/exec/desktop.json`（与 policy.json 分开，
+/// 见 desktop_settings.rs）。
+pub fn desktop_settings_file(runtime_dir: &Path) -> PathBuf {
+    exec_dir(runtime_dir).join("desktop.json")
+}
+
+/// F-TERM-113：桌面端图标栏工作区列表的镜像（rail.rs）。
+pub fn rail_file(runtime_dir: &Path) -> PathBuf {
+    exec_dir(runtime_dir).join("rail.json")
 }
 
 /// Q-6：跨进程派发锁的目标路径（`atomic_json::lock_exclusive` 在其 `.lock` 上加 flock）。

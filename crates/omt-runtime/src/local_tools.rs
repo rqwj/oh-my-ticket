@@ -14,6 +14,16 @@ pub enum LocalCaller {
 
 pub trait LocalTools: Send + Sync {
     fn call(&self, caller: LocalCaller, tool: &str, args: Value) -> Result<Value, Problem>;
+
+    /// KTD6：本进程的终端主 agent 身份校验。实现侧（`local_impl.rs`，仅 omt
+    /// 二进制）经 omt-exec 落地——本 trait 被 omt-daemon 链接，不得在此引用
+    /// omt_exec（KD-E9），lib 侧只有这枚缝。Ok(true) = 环境携带**校验通过**
+    /// 的 master 标记（OMT_MASTER_EXEC 指向 interactive+master 的 exec、shim
+    /// 存活、与 `--actor` 同指）；Ok(false) = 无标记（普通顶层会话）；
+    /// Err(reason) = 伪造 / 已死 / 与 actor 错配——按嵌套调用处理。
+    fn master_gate(&self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub struct LocalToolSpec {

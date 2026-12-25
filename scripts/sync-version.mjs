@@ -9,9 +9,10 @@
  *
  * Consumers rewritten:
  *   - package.json                          (npm root = the DSH plugin)
+ *   - apps/desktop-nsh/nsh.json             (NSH desktop)
  *   - apps/desktop/package.json             (desktop shell)
  *   - apps/desktop/src-tauri/tauri.conf.json (Tauri bundle / app version —
- *     feeds the「安装 DSH 插件」flow: it installs oh-my-ticket@<app version>)
+ *     feeds the「安装 DSH 插件」flow: it installs dsh-oh-my-ticket@<app version>)
  *
  * NOT touched: the npm/platform-packages templates keep the
  * `0.0.0-semantically-released` placeholder — release.yml stamps the real
@@ -85,6 +86,7 @@ function syncOptionalDeps() {
 console.log(`canonical version: ${canonical} (Cargo.toml [workspace.package])`)
 syncJson('package.json')
 syncJson('apps/desktop/package.json')
+syncJson('apps/desktop-nsh/nsh.json')
 syncJson(join('apps', 'desktop', 'src-tauri', 'tauri.conf.json'))
 syncOptionalDeps()
 console.log('lockstep OK')

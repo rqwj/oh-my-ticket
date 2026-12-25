@@ -12,11 +12,11 @@ members = ["crates/*", "apps/desktop/src-tauri"]
 # desktop app (package.json + tauri.conf.json) and these crates all carry
 # the SAME number. `pnpm sync-version` (scripts/sync-version.mjs) rewrites
 # every consumer from this canonical line, and the desktop「安装 DSH 插件」
-# flow installs `oh-my-ticket@<this version>` so surfaces never drift.
-version = "0.6.6"
+# flow installs `dsh-oh-my-ticket@<this version>` so surfaces never drift.
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/deepseek-ai/oh-my-ticket"
+repository = "https://github.com/rqwj/oh-my-ticket"
 
 # U1 (R22): release profile tuned for distributable binaries — stripped
 # symbols, thin LTO, single codegen unit for size.
@@ -41,3 +41,7 @@ tempfile = { version = "3" }
 # U5 runtime plane (KTD1/KTD9): unix domain socket peer credentials
 # (SO_PEERCRED / LOCAL_PEERCRED) and signal-masked SIGTERM/SIGINT handling.
 libc = "0.2"
+# 内嵌终端（KTD1/KTD3）：PTY 承载（setsid + TIOCSCTTY 由库完成，进程组号
+# 等于 pid，按进程组 kill 的既有路径继续可用）与重连时的屏幕模型快照。
+portable-pty = "0.9"
+vt100 = "0.18"

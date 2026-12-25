@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Oh My Ticket</title>
+  <defs>
+    <linearGradient id="tile" x1="0.23" y1="0" x2="0.73" y2="1">
+      <stop stop-color="#18c6ad"/>
+      <stop offset=".46" stop-color="#029992"/>
+      <stop offset="1" stop-color="#02405a"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".04" cy="0" r=".84">
+      <stop stop-color="#81ffee" stop-opacity=".66"/>
+      <stop offset="1" stop-color="#35f9c5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#cdfff1" stop-opacity=".73"/>
+      <stop offset=".48" stop-color="#cbfff6" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#001b30" stop-opacity=".43"/>
+    </linearGradient>
+    <linearGradient id="back" x1=".1" y1="0" x2=".72" y2="1">
+      <stop stop-color="#d1ffcd"/>
+      <stop offset=".54" stop-color="#68f7c6"/>
+      <stop offset="1" stop-color="#19d0aa"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".22" y1="0" x2=".83" y2="1">
+      <stop stop-color="white"/>
+      <stop offset=".52" stop-color="#f7fffd"/>
+      <stop offset="1" stop-color="#c9ebe9"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="1" x2=".95" y2="0">
+      <stop stop-color="#01354d"/>
+      <stop offset=".58" stop-color="#007e7b"/>
+      <stop offset="1" stop-color="#00b88e"/>
+    </linearGradient>
+    <filter id="ambient" x="-.25" y="-.25" width="1.5" height="1.6">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+    <filter id="shadow" x="-.3" y="-.4" width="1.6" height="1.8">
+      <feGaussianBlur stdDeviation="25"/>
+    </filter>
+    <path id="squircle" d="M392 102H632C719 102 758 102 803 124C844 144 880 180 900 221C922 266 922 305 922 392V632C922 719 922 758 900 803C880 844 844 880 803 900C758 922 719 922 632 922H392C305 922 266 922 221 900C180 880 144 844 124 803C102 758 102 719 102 632V392C102 305 102 266 124 221C144 180 180 144 221 124C266 102 305 102 392 102Z"/>
+    <path id="ticket" d="M297 332H593C608 332 611 338 615 351C628 393 687 393 700 351C704 338 707 332 722 332H740Q810 332 810 402V662Q810 732 740 732H722C707 732 704 726 700 713C687 671 628 671 615 713C611 726 608 732 593 732H297Q214 732 214 649V415Q214 332 297 332Z"/>
+  </defs>
+  <use xlink:href="#squircle" transform="translate(0 16)" fill="#021725" opacity=".24" filter="url(#ambient)"/>
+  <use xlink:href="#squircle" fill="url(#tile)"/>
+  <use xlink:href="#squircle" fill="url(#light)" stroke="url(#edge)" stroke-width="6"/>
+  <g transform="rotate(11 512 512) translate(0 -42)">
+    <use xlink:href="#ticket" transform="translate(0 35)" fill="#00182d" opacity=".44" filter="url(#shadow)"/>
+    <use xlink:href="#ticket" transform="translate(0 8)" fill="#139c91"/>
+    <use xlink:href="#ticket" fill="url(#back)" stroke="#cafcea" stroke-opacity=".68" stroke-width="4"/>
+  </g>
+  <g transform="rotate(-10 512 512)">
+    <use xlink:href="#ticket" transform="translate(0 27)" fill="#00253a" opacity=".47" filter="url(#shadow)"/>
+    <use xlink:href="#ticket" transform="translate(0 10)" fill="#9fd6d3"/>
+    <use xlink:href="#ticket" fill="url(#paper)" stroke="white" stroke-width="5"/>
+    <path d="M658 431V457M658 519V545M658 607V633" fill="none" stroke="#80bdba" stroke-width="26" stroke-linecap="round"/>
+    <path d="M322 527L406 612L570 448" fill="none" stroke="url(#ink)" stroke-width="80" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

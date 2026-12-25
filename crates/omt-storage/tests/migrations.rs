@@ -36,6 +36,54 @@ fn file_hashes(db_path: &Path) -> Vec<(String, String)> {
 }
 
 #[test]
+fn restore_never_migrates_a_legacy_database_or_recovers_its_marker() {
+    use omt_storage::{OpenConfig, Storage, DB_FILE_NAME};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    drop(fixtures::build_v1(&db, true));
+    let before = file_hashes(&db);
+    let result = Storage::open_checked(OpenConfig::new(dir.path()), Some("h_original"), || {
+        panic!("a rejected store must never reach marker recovery")
+    });
+    assert_eq!(result.err().unwrap().code, "CONFLICT");
+    assert_eq!(file_hashes(&db), before);
+}
+
+#[test]
+fn restore_rechecks_identity_on_the_actual_handle_and_never_recreates_a_directory() {
+    use omt_storage::{OpenConfig, Storage, DB_FILE_NAME};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("original");
+    let moved = dir.path().join("moved");
+    let replacement = dir.path().join("replacement");
+    let mut config = OpenConfig::new(&home);
+    let expected = Storage::open(config.clone())
+        .unwrap()
+        .home_id()
+        .unwrap()
+        .to_owned();
+    config.acquire_lock = true;
+    let result = Storage::open_checked(config.clone(), Some(&expected), || {
+        std::fs::rename(&home, &moved).unwrap();
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!home.exists());
+
+    std::fs::rename(&moved, &home).unwrap();
+    drop(Storage::open(OpenConfig::new(&replacement)).unwrap());
+    let before = file_hashes(&replacement.join(DB_FILE_NAME));
+    let result = Storage::open_checked(config, Some(&expected), || {
+        std::fs::rename(&home, &moved).unwrap();
+        std::fs::rename(&replacement, &home).unwrap();
+        Ok(())
+    });
+    assert_eq!(result.err().unwrap().code, "CONFLICT");
+    assert!(!home.join(omt_storage::home_lock::LOCK_FILE_NAME).exists());
+    assert_eq!(file_hashes(&home.join(DB_FILE_NAME)), before);
+}
+
+#[test]
 fn v1_fixture_migrates_losslessly() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("omt.db");

@@ -74,7 +74,14 @@ pub fn harness_open_login(harness: String) -> Result<serde_json::Value, String> 
         let runtime_dir = daemon::runtime_dir();
         let program = omt_harness::harness::resolve_listing_program(&runtime_dir, &harness)?;
         let descriptor = descriptor_of(&harness).expect("checked in resolve_listing_program");
-        let mut shell_command = shell_quote(&program.display().to_string());
+        let mut shell_command = String::new();
+        if let Some(node_bin) = omt_harness::harness::pi_node_bin_dir(&program) {
+            shell_command.push_str(&format!(
+                "PATH={}:\"$PATH\" ",
+                shell_quote(&node_bin.display().to_string())
+            ));
+        }
+        shell_command.push_str(&shell_quote(&program.display().to_string()));
         for arg in descriptor.login_args {
             shell_command.push(' ');
             shell_command.push_str(&shell_quote(arg));

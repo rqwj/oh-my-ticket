@@ -13,10 +13,11 @@ mod rpc_bridge;
 /// U2-1（CF6）：pub 仅为 doctest 的 compile_fail 证明可用（会话锁在库外
 /// 拿不到、令牌不可构造）；命令面不变。
 pub mod state;
+mod terminal;
 /// U2（嵌入式终端计划）：工作区命令（reveal / 会话计数）。
 mod workspace;
 
-use quit_dialog::{QuitChoice, DIALOG_KEEP};
+use quit_dialog::{QuitAction, DIALOG_KEEP};
 use state::SharedSession;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -54,8 +55,15 @@ static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// F-EXEC-6 / review F6：退出或关窗前的「全部停止」——逐 home 停止，单个
 /// 失败不吞掉其余（F-EXEC-3 最小诚实版：错误如实记录，至少留下可诊断的
 /// 日志；退出前再弹一次提示属设计选择，见跟进备注）。
-fn stop_all_execs(runtime_dir: &Path) {
+fn stop_all_execs(runtime_dir: &Path, include_terminals: bool) {
     for home_id in omt_exec::layout::home_ids(runtime_dir) {
+        if !include_terminals {
+            // R33：默认只停 headless exec——逐 exec 过滤交互式
+            if let Err(err) = stop_headless_of_home(runtime_dir, &home_id) {
+                eprintln!("退出停止（home {home_id}）失败：{err}");
+            }
+            continue;
+        }
         match omt_exec::control::stop_all(runtime_dir, &home_id) {
             Ok(outcome) if outcome.errors.is_empty() => {}
             Ok(outcome) => {
@@ -69,6 +77,43 @@ fn stop_all_execs(runtime_dir: &Path) {
     }
 }
 
+/// R33：停一个 home 的全部 headless exec（交互式终端不动）。逐 exec 选择性
+/// 停止——单个失败继续其余（与 stop_all 的最小诚实语义一致）。
+fn stop_headless_of_home(runtime_dir: &Path, home_id: &str) -> Result<(), String> {
+    let (agents, _) = omt_exec::agents::list_agents(runtime_dir, home_id)?;
+    for exec_id in headless_active_exec_ids(&agents) {
+        if let Err(err) = omt_exec::control::stop_exec(runtime_dir, &exec_id) {
+            eprintln!("退出停止（exec {exec_id}）失败：{err}");
+        }
+    }
+    Ok(())
+}
+
+/// R33 的选择内核（F-PB-3 抽出以便单测）：活跃 agent 的最新 exec 里，非
+/// interactive 的那些 exec id。终端会话由用户经「同时停止终端会话」勾选项
+/// 单独决定，默认不动。
+fn headless_active_exec_ids(agents: &[omt_exec::agents::AgentRecord]) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|agent| {
+            matches!(
+                agent.status,
+                omt_exec::agents::AgentRecordStatus::Starting
+                    | omt_exec::agents::AgentRecordStatus::Running
+            )
+        })
+        .filter_map(|agent| {
+            let exec_id = agent.last_exec_id.as_deref()?;
+            let interactive = agent
+                .execs
+                .iter()
+                .find(|e| e.exec_id == exec_id)
+                .is_some_and(|e| e.mode == omt_exec::agents::ExecMode::Interactive);
+            (!interactive).then(|| exec_id.to_string())
+        })
+        .collect()
+}
+
 /// §49 quit-stop-off-main：Stop 分支的「停止全部 → 退出」序列放到工作线程。
 /// 确认框的 `on_choice` 在 GCD 主队列里跑（quit_dialog.rs），而
 /// stop_all_execs（逐 agent flock + 对账 + 停止信号）可能耗时数秒——在主
@@ -78,11 +123,12 @@ fn stop_all_execs(runtime_dir: &Path) {
 /// 序列体在 [`run_quit_stop_worker`]。
 fn stop_and_exit_off_main(
     runtime_dir: &Path,
-    stop: impl FnOnce(&Path) + Send + 'static,
+    include_terminals: bool,
+    stop: impl FnOnce(&Path, bool) + Send + 'static,
     exit: impl FnOnce() + Send + 'static,
 ) {
     let runtime_dir = runtime_dir.to_path_buf();
-    std::thread::spawn(move || run_quit_stop_worker(&runtime_dir, stop, exit));
+    std::thread::spawn(move || run_quit_stop_worker(&runtime_dir, include_terminals, stop, exit));
 }
 
 /// §53 P3-12：两个 STOP 分支（CloseRequested / ExitRequested 的
@@ -96,13 +142,14 @@ fn stop_and_exit_off_main(
 /// 微秒窗口。
 fn quit_stop_branch(
     runtime_dir: &Path,
-    stop: impl FnOnce(&Path) + Send + 'static,
+    include_terminals: bool,
+    stop: impl FnOnce(&Path, bool) + Send + 'static,
     mark_stopping: impl FnOnce(),
     exit: impl FnOnce() + Send + 'static,
 ) {
     QUIT_STOPPING.store(true, Ordering::SeqCst);
     mark_stopping();
-    stop_and_exit_off_main(runtime_dir, stop, exit);
+    stop_and_exit_off_main(runtime_dir, include_terminals, stop, exit);
 }
 
 /// §51 F-SP2-4：停止+退出序列的可测内芯。
@@ -114,9 +161,17 @@ fn quit_stop_branch(
 ///   spawn 前同步完成——worker 只负责 `exit()` 前清零（静态位卫生）。
 /// - panic 兜底：`stop` panic 时也必须置位并退出——否则 `DIALOG_OPEN` 永远
 ///   卡在 true，窗口再也关不掉。
-fn run_quit_stop_worker(runtime_dir: &Path, stop: impl FnOnce(&Path), exit: impl FnOnce()) {
-    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop(runtime_dir)))
-    {
+fn run_quit_stop_worker(
+    runtime_dir: &Path,
+    include_terminals: bool,
+    stop: impl FnOnce(&Path, bool),
+    exit: impl FnOnce(),
+) {
+    // §51 F-SP2-4：QUIT_CONFIRMED 只在 stop 完成、exit 之前置位（时序契约
+    // 的具名承担者——CF8 的动作枚举不碰它）
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stop(runtime_dir, include_terminals)
+    })) {
         eprintln!("退出停止 panic（{panic:?}）——跳过剩余停止，强制退出");
     }
     QUIT_CONFIRMED.store(true, Ordering::SeqCst);
@@ -205,8 +260,8 @@ pub fn run() {
                 return;
             }
             let runtime_dir = daemon::runtime_dir();
-            let running = omt_exec::control::active_exec_count(&runtime_dir);
-            if running == 0 {
+            let counts = omt_exec::control::active_exec_counts(&runtime_dir);
+            if counts.total() == 0 {
                 return;
             }
             api.prevent_close();
@@ -220,36 +275,36 @@ pub fn run() {
             quit_dialog::confirm_quit_dialog(
                 &dialog_app,
                 "关闭 oh-my-ticket".to_string(),
-                format!(
-                    "还有 {running} 个 agent 在运行。选择「{DIALOG_KEEP}」后窗口会隐藏，\
-                     它们继续执行到完成或超时；点击 dock 图标可重新打开本应用查看或停止。"
-                ),
-                move |choice| match choice {
-                    QuitChoice::Keep => {
-                        // 后台继续：隐藏保活的窗口，应用不退出——回到正常运行，
-                        // 清 DIALOG_OPEN 放行后续弹框
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let _ = win.hide();
+                quit_message(&counts),
+                // R33：终端单独计数；「全部停止」默认不停止终端，勾选项决定
+                quit_checkbox(&counts),
+                move |choice, include_terminals| {
+                    // CF8：主体是 quit_action_close 纯函数，闭包只执行动作
+                    match quit_dialog::quit_action_close(choice, include_terminals) {
+                        QuitAction::Hide => {
+                            // 后台继续：隐藏保活的窗口，应用不退出——回到正常
+                            // 运行，清 DIALOG_OPEN 放行后续弹框
+                            if let Some(win) = handle.get_webview_window("main") {
+                                let _ = win.hide();
+                            }
+                            DIALOG_OPEN.store(false, Ordering::SeqCst);
                         }
-                        DIALOG_OPEN.store(false, Ordering::SeqCst);
+                        QuitAction::StopThenExit { include_terminals } => {
+                            // 退出路径（P3-a）：DIALOG_OPEN 保持置位直到进程退出。
+                            let stopping_handle = handle.clone();
+                            let exit_handle = handle.clone();
+                            quit_stop_branch(
+                                &runtime_dir,
+                                include_terminals,
+                                stop_all_execs,
+                                move || mark_stopping(&stopping_handle),
+                                move || exit_handle.exit(0),
+                            );
+                        }
+                        QuitAction::Dismiss => DIALOG_OPEN.store(false, Ordering::SeqCst),
+                        // 关窗分支不存在确认退出形态
+                        QuitAction::ConfirmAndExit => DIALOG_OPEN.store(false, Ordering::SeqCst),
                     }
-                    QuitChoice::Stop => {
-                        // 退出路径（P3-a）：DIALOG_OPEN 保持置位直到进程退出。
-                        // §53 P3-12：分支主体抽为共用的 quit_stop_branch（两个
-                        // STOP 分支同体）；QUIT_CONFIRMED 的置位时序由
-                        // run_quit_stop_worker 承担（§51 F-SP2-4）。
-                        let stopping_handle = handle.clone();
-                        let exit_handle = handle.clone();
-                        quit_stop_branch(
-                            &runtime_dir,
-                            stop_all_execs,
-                            move || mark_stopping(&stopping_handle),
-                            move || exit_handle.exit(0),
-                        );
-                    }
-                    // 取消 / Esc：窗口保持原样（close 已被 prevent）——回到正常
-                    // 运行，清 DIALOG_OPEN
-                    QuitChoice::Cancel => DIALOG_OPEN.store(false, Ordering::SeqCst),
                 },
             );
         })
@@ -337,8 +392,22 @@ pub fn run() {
             executor::exec_attach,
             executor::exec_policy_get,
             executor::exec_policy_set,
+            executor::desktop_settings_get,
+            executor::desktop_settings_set,
             workspace::workspace_reveal,
             workspace::workspace_session_counts,
+            workspace::rail_sync,
+            workspace::workspace_path_aliases,
+            terminal::terminal_open,
+            terminal::terminal_attach,
+            terminal::terminal_write,
+            terminal::terminal_resize,
+            terminal::terminal_detach,
+            terminal::terminal_resume,
+            terminal::terminal_takeover,
+            terminal::takeover_decision_clear,
+            terminal::terminal_ack,
+            terminal::terminal_screen,
         ])
         .build(tauri::generate_context!())
         .expect("error while building oh-my-ticket desktop")
@@ -370,8 +439,8 @@ pub fn run() {
                         return;
                     }
                     let runtime_dir = daemon::runtime_dir();
-                    let running = omt_exec::control::active_exec_count(&runtime_dir);
-                    if running == 0 {
+                    let counts = omt_exec::control::active_exec_counts(&runtime_dir);
+                    if counts.total() == 0 {
                         return;
                     }
                     api.prevent_exit();
@@ -384,33 +453,26 @@ pub fn run() {
                     quit_dialog::confirm_quit_dialog(
                         app,
                         "退出 oh-my-ticket".to_string(),
-                        format!(
-                            "还有 {running} 个 agent 在运行。选择「{DIALOG_KEEP}」后，它们会一直执行到完成或超时；\
-                             随时可以重新打开本应用查看或停止。"
-                        ),
-                        move |choice| {
-                            match choice {
+                        quit_message(&counts),
+                        quit_checkbox(&counts),
+                        move |choice, include_terminals| {
+                            // CF8：主体是 quit_action_exit 纯函数，闭包只执行动作
+                            match quit_dialog::quit_action_exit(choice, include_terminals) {
                                 // KEEP / STOP 都是退出路径（P3-a）：DIALOG_OPEN
-                                // 保持置位直到进程退出。
-                                // §57 P3：确认+退出由各分支自带（Keep 直接置位
-                                // 退出；Stop 经 quit_stop_branch 的 worker 在 exit
-                                // 前置位）——match 后没有共享尾部，任何分支都
-                                // 不可能「落入」置位+退出（§51 F-SP2-4 的回归
-                                // 形态在结构上不可复现；源文本断言
-                                // run_quit_stop_arms_never_touch_quit_confirmed_in_any_form
-                                // 锁定）。
-                                QuitChoice::Keep => {
+                                // 保持置位直到进程退出。§57 P3：确认+退出由各
+                                // 分支自带——QUIT_CONFIRMED 的时序契约由
+                                // run_quit_stop_worker 与本分支的单测承担（CF8
+                                // 后源文本断言已删除）。
+                                QuitAction::ConfirmAndExit => {
                                     QUIT_CONFIRMED.store(true, Ordering::SeqCst);
                                     handle.exit(0);
                                 }
-                                // §53 P3-12：分支主体抽为共用的 quit_stop_branch
-                                //（两个 STOP 分支同体）；确认的置位时序由
-                                // run_quit_stop_worker 承担（§51 F-SP2-4）
-                                QuitChoice::Stop => {
+                                QuitAction::StopThenExit { include_terminals } => {
                                     let stopping_handle = handle.clone();
                                     let exit_handle = handle.clone();
                                     quit_stop_branch(
                                         &runtime_dir,
+                                        include_terminals,
                                         stop_all_execs,
                                         move || mark_stopping(&stopping_handle),
                                         move || exit_handle.exit(0),
@@ -418,9 +480,11 @@ pub fn run() {
                                 }
                                 // 取消 / Esc：不退出——只有回到正常运行的分支
                                 // 清 DIALOG_OPEN（P3-a）
-                                QuitChoice::Cancel => {
+                                QuitAction::Dismiss => {
                                     DIALOG_OPEN.store(false, Ordering::SeqCst);
                                 }
+                                // ⌘Q 分支没有「隐藏」形态
+                                QuitAction::Hide => DIALOG_OPEN.store(false, Ordering::SeqCst),
                             }
                         },
                     );
@@ -437,6 +501,29 @@ pub fn run() {
         });
 }
 
+/// R33：确认框正文——终端与其他 exec 分开计数（只有终端时只提终端）。
+fn quit_message(counts: &omt_exec::control::ActiveExecCounts) -> String {
+    match (counts.terminals, counts.others) {
+        (0, others) => format!(
+            "还有 {others} 个 agent 在运行。选择「{DIALOG_KEEP}」后，它们会一直执行到完成或超时；\
+             随时可以重新打开本应用查看或停止。"
+        ),
+        (terminals, 0) => format!(
+            "还有 {terminals} 个终端会话在运行。选择「{DIALOG_KEEP}」后它们会继续在后台运行；\
+             随时可以重新打开本应用接回。"
+        ),
+        (terminals, others) => format!(
+            "还有 {others} 个 agent 与 {terminals} 个终端会话在运行。选择「{DIALOG_KEEP}」后它们会继续；\
+             随时可以重新打开本应用查看或停止。"
+        ),
+    }
+}
+
+/// R33：有终端会话时提供「同时停止终端会话」勾选（默认不勾）。
+fn quit_checkbox(counts: &omt_exec::control::ActiveExecCounts) -> Option<String> {
+    (counts.terminals > 0).then(|| "同时停止终端会话".to_string())
+}
+
 /// F-U15-4：按仓库 env 约定（docs/runtime/config.md「空即未设置」）解析布尔开关——
 /// 未设置/空串/纯空白/`0`/`false`（忽略大小写）均为关，其余非空值为开。
 fn parse_allow_multi_instance(v: Option<&str>) -> bool {
@@ -450,8 +537,9 @@ fn parse_allow_multi_instance(v: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_allow_multi_instance, quit_stop_branch, run_quit_stop_worker, stop_all_execs,
-        stop_and_exit_off_main, QUIT_CONFIRMED, QUIT_STOPPING,
+        headless_active_exec_ids, parse_allow_multi_instance, quit_checkbox, quit_message,
+        quit_stop_branch, run_quit_stop_worker, stop_all_execs, stop_and_exit_off_main,
+        QUIT_CONFIRMED, QUIT_STOPPING,
     };
     use std::sync::atomic::Ordering;
 
@@ -487,7 +575,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let caller_thread = std::thread::current().id();
-        stop_and_exit_off_main(dir.path(), stop_all_execs, move || {
+        stop_and_exit_off_main(dir.path(), true, stop_all_execs, move || {
             tx.send(std::thread::current().id()).unwrap();
         });
         let worker_thread = rx
@@ -513,7 +601,8 @@ mod tests {
         let probe_exit = seen.clone();
         run_quit_stop_worker(
             std::path::Path::new("/nonexistent-rt"),
-            move |_dir| {
+            false,
+            move |_dir, _include_terminals| {
                 probe_stop
                     .lock()
                     .unwrap()
@@ -551,7 +640,8 @@ mod tests {
         let probe_exit = seen.clone();
         run_quit_stop_worker(
             std::path::Path::new("/nonexistent-rt"),
-            move |_dir| {
+            false,
+            move |_dir, _include_terminals| {
                 probe_stop
                     .lock()
                     .unwrap()
@@ -593,7 +683,8 @@ mod tests {
         let exit_events = events.clone();
         quit_stop_branch(
             std::path::Path::new("/nonexistent-rt"),
-            move |_dir| {
+            true,
+            move |_dir, _include_terminals| {
                 stop_events.lock().unwrap().push((
                     "stop",
                     QUIT_CONFIRMED.load(Ordering::SeqCst),
@@ -663,7 +754,8 @@ mod tests {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_quit_stop_worker(
                 std::path::Path::new("/nonexistent-rt"),
-                |_| panic!("stop_all_execs 崩溃（§51 兜底测试）"),
+                false,
+                |_, _| panic!("stop_all_execs 崩溃（§51 兜底测试）"),
                 move || {
                     probe.store(true, Ordering::SeqCst);
                 },
@@ -707,139 +799,81 @@ mod tests {
     ///   闭包其余部分（含 Cancel 与 match 之后的尾部）两者皆无。
     ///
     ///（needle 运行时拼接，避免本测的字面量被自己扫到。）
+    /// F-PB-3：R33 的「全部停止（不勾终端）」选择内核——活跃 agent 的最新
+    /// exec 中只挑 headless；终态 agent 与 interactive（终端）都不选。
     #[test]
-    fn run_quit_stop_arms_never_touch_quit_confirmed_in_any_form() {
-        let full = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
-            .expect("read lib.rs source");
-        // 只扫 run() 的生产代码：截断到本测试模块之前（测试模块的注释会
-        // 引用 arm 字面量，混进扫描会造出假 arm）
-        let test_module = ["#[cfg(", "test)]"].join("");
-        let src = &full[..full.find(&test_module).expect("lib.rs 应有测试模块")];
-        let next_choice = ["QuitChoice", "::"].join("");
-        let helper = ["quit_stop_branch", "("].join("");
-        // 代码形态 needle：`QUIT_CONFIRMED.<method>`（去空白后）——命中
-        // `QUIT_CONFIRMED.store` / `QUIT_CONFIRMED\n.store` / `.swap(true` /
-        // 任何其它方法调用形态；分支注释里的说明文字（后接中文/空格）不算
-        let confirm_ref = ["QUIT_", "CONFIRMED."].join("");
-        let confirm_store = ["QUIT_", "CONFIRMED.store"].join("");
-        // §61 P3：exit needle 放宽为 `exit(`（去空白后）——`.exit(0` 认不出
-        // `std::process::exit(0)` / `handle.exit(1)`（§61 变异确认存活）。
-        let exit_call = ["exit", "("].join("");
-        let collapse =
-            |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-        // ── §61 P3：Stop 分支改在闭包区内检查（剥注释），arm 无下一个
-        // QuitChoice:: 时延伸到闭包区结束——Stop 为末分支时 match 之后的
-        // 尾部并入 Stop 区域，由 confirm 断言兜住，不再从剩余区豁免 ──
-        // 闭包区结束锚：CloseRequested（on_window_event 内）之后是 `.menu(`
-        // builder 调用；ExitRequested（run 事件 arm 内）之后是 Reopen 事件臂
-        let choice_head = ["move |choice", "|"].join("");
-        let keep_arm_c = ["QuitChoice::Keep", "=>"].concat();
-        let stop_arm_c = ["QuitChoice::Stop", "=>"].concat();
-        // 区间会延伸到闭包结束锚（下一个 builder 调用 / 下一个事件臂），
-        // 中间的说明注释（如菜单 Quit 的 `app.exit(0)` 说明）不是代码——
-        // 扫描前剥掉行注释（本文件生产区不用块注释，字符串里无 `//`）
-        let strip_comments = |text: &str| -> String {
-            text.lines()
-                .map(|line| match line.find("//") {
-                    Some(at) => &line[..at],
-                    None => line,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+    fn headless_active_exec_selection_skips_terminals_and_finished() {
+        use omt_exec::agents::{AgentRecord, AgentRecordStatus, ExecMode, ExecRecord};
+        let exec = |id: &str, mode: ExecMode| ExecRecord {
+            exec_id: id.into(),
+            mode,
+            ..Default::default()
         };
-        let mut closure_regions: Vec<String> = Vec::new();
-        {
-            let mut rest = src;
-            while let Some(idx) = rest.find(&choice_head) {
-                let tail = &rest[idx..];
-                let end = tail
-                    .find(".menu(")
-                    .or_else(|| tail.find("RunEvent::Reopen"))
-                    .expect("§59：on_choice 闭包区应有结束锚（.menu( / RunEvent::Reopen）");
-                closure_regions.push(collapse(&strip_comments(&rest[idx..idx + end])));
-                rest = &rest[idx + end..];
-            }
-        }
-        assert!(
-            closure_regions.len() >= 2,
-            "应锁定 CloseRequested / ExitRequested 两个 on_choice 闭包，实际 {} 个",
-            closure_regions.len()
-        );
-        // arm 子区（去空白后的 needle；闭包区内到下一个 QuitChoice::，没有
-        // 下一个时到闭包区结束——见上方 §61 P3 说明）
-        let arm_in = |region: &str, arm: &str| -> String {
-            let start = region
-                .find(arm)
-                .unwrap_or_else(|| panic!("on_choice 闭包区应有 {arm}"));
-            let end = region[start + arm.len()..]
-                .find(&next_choice)
-                .map(|off| start + arm.len() + off)
-                .unwrap_or(region.len());
-            region[start..end].to_string()
+        let agent = |id: &str, status: AgentRecordStatus, execs: Vec<ExecRecord>| AgentRecord {
+            id: id.into(),
+            status,
+            last_exec_id: execs.last().map(|e| e.exec_id.clone()),
+            execs,
+            ..Default::default()
         };
-        // 去掉 Keep / Stop 两个 arm 后的闭包剩余（闭包头 / Cancel arm /
-        // match 之后的任何尾部——§59 变异确认的共享尾部落点）
-        let remainder_of = |region: &str| -> String {
-            let keep = arm_in(region, &keep_arm_c);
-            let stop = arm_in(region, &stop_arm_c);
-            region.replacen(&keep, "", 1).replacen(&stop, "", 1)
+        let agents = vec![
+            agent(
+                "headless",
+                AgentRecordStatus::Running,
+                vec![exec("exec-h1", ExecMode::Headless)],
+            ),
+            agent(
+                "terminal",
+                AgentRecordStatus::Running,
+                vec![exec("exec-t1", ExecMode::Interactive)],
+            ),
+            agent(
+                "finished",
+                AgentRecordStatus::Exited,
+                vec![exec("exec-f1", ExecMode::Headless)],
+            ),
+            // 活跃但 last_exec_id 悬空（防御）：不选
+            agent("dangling", AgentRecordStatus::Running, vec![]),
+        ];
+        assert_eq!(
+            headless_active_exec_ids(&agents),
+            vec!["exec-h1".to_string()],
+            "只停 headless 的活跃 exec；终端与终态不动"
+        );
+    }
+
+    /// CF8/R33：确认框正文按终端与其他 exec 分开计数；勾选项只在有终端时
+    /// 提供。源文本断言（run_quit_stop_arms_never_touch_quit_confirmed_in_any_form）
+    /// 已由 quit_dialog 的具名动作函数单测取代（quit_action_close/exit 不碰
+    /// QUIT_CONFIRMED 是类型层面的事实——动作枚举不携带标志位）。
+    #[test]
+    fn quit_message_splits_terminal_counts_and_gates_checkbox() {
+        let terminals_only = omt_exec::control::ActiveExecCounts {
+            terminals: 2,
+            others: 0,
         };
-        // Stop 分支：必须经 helper 收尾；不得直接触碰 QUIT_CONFIRMED（任何
-        // 形态）。exit( 不能在 Stop 上断言——helper 的 exit 闭包实参
-        // （`move || …exit(0)`）是合法内容；exit 形态收紧由 Keep/剩余区承担。
-        let mut stop_arms = 0usize;
-        for region in &closure_regions {
-            if region.find(&stop_arm_c).is_some() {
-                let arm = arm_in(region, &stop_arm_c);
-                assert!(
-                    arm.contains(&helper),
-                    "每个 Stop 分支都必须经 quit_stop_branch 收尾"
-                );
-                assert!(
-                    !arm.contains(&confirm_ref),
-                    "run() 的 QuitChoice::Stop 分支（含 Stop 为末分支时并入的 match \
-                     尾部）不得触碰 QUIT_CONFIRMED（任何方法形态：store / swap / 跨行；\
-                     时序契约由 run_quit_stop_worker 承担）"
-                );
-                stop_arms += 1;
-            }
-        }
+        let others_only = omt_exec::control::ActiveExecCounts {
+            terminals: 0,
+            others: 3,
+        };
+        let mixed = omt_exec::control::ActiveExecCounts {
+            terminals: 2,
+            others: 1,
+        };
+
+        assert!(quit_message(&terminals_only).contains("2 个终端会话"));
+        assert!(quit_message(&terminals_only).contains("后台运行"));
+        assert!(quit_message(&others_only).contains("3 个 agent"));
         assert!(
-            stop_arms >= 2,
-            "应锁定 CloseRequested / ExitRequested 两个 STOP 分支，实际找到 {stop_arms} 个"
+            quit_message(&mixed).contains("1 个 agent")
+                && quit_message(&mixed).contains("2 个终端会话")
         );
-        // CloseRequested（关窗）：Keep 只隐藏窗口——无 store 无 exit
-        let close_requested = &closure_regions[0];
-        let close_keep = arm_in(close_requested, &keep_arm_c);
-        assert!(
-            !close_keep.contains(&exit_call),
-            "CloseRequested 的 Keep 分支只隐藏窗口、后台继续——不得 exit（§59 变异：\
-             给它加 store+exit 曾让旧断言仍绿）"
+
+        assert_eq!(
+            quit_checkbox(&terminals_only).as_deref(),
+            Some("同时停止终端会话")
         );
-        assert!(
-            !close_keep.contains(&confirm_ref),
-            "CloseRequested 的 Keep 分支不得触碰 QUIT_CONFIRMED（任何形态）"
-        );
-        let close_remainder = remainder_of(close_requested);
-        assert!(
-            !close_remainder.contains(&exit_call) && !close_remainder.contains(&confirm_ref),
-            "CloseRequested 的 on_choice 闭包除 Stop 分支外不得出现 .exit(0 / \
-             QUIT_CONFIRMED（任何形态，含 match 之后的尾部）"
-        );
-        // ExitRequested（⌘Q）：Keep 自带确认+退出；其余（含尾部）两者皆无
-        let exit_requested = &closure_regions[1];
-        let exit_keep = arm_in(exit_requested, &keep_arm_c);
-        assert!(
-            exit_keep.contains(&confirm_store) && exit_keep.contains(&exit_call),
-            "ExitRequested 的 Keep 分支必须自带 QUIT_CONFIRMED.store + exit(0)（§57 重构后\
-             无共享尾部可落入——把确认+退出挪回 match 之后是 §57/§59 点名的回归位点）"
-        );
-        let exit_remainder = remainder_of(exit_requested);
-        assert!(
-            !exit_remainder.contains(&confirm_ref) && !exit_remainder.contains(&exit_call),
-            "ExitRequested 的 on_choice 闭包除 Keep/Stop 分支外不得出现 .exit(0 / \
-             QUIT_CONFIRMED（任何形态）——match 之后加回共享尾部（§59 变异确认的\
-             漏网位点，Stop/Cancel 落入即 F-SP2-4 复现）必须被抓"
-        );
+        assert_eq!(quit_checkbox(&mixed).as_deref(), Some("同时停止终端会话"));
+        assert_eq!(quit_checkbox(&others_only), None);
     }
 }

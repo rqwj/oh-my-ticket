@@ -161,7 +161,7 @@ body {
   padding: 4px 10px 4px 6px; color: var(--text);
   cursor: pointer; font-size: 13px; user-select: none;
 }
-.tree-row:hover { background: rgba(88, 166, 255, 0.08); }
+.tree-row:hover { background: rgba(255, 255, 255, 0.08); }
 .tree-row.selected { background: rgba(88, 166, 255, 0.16); }
 .chevron { width: 14px; color: var(--muted); font-size: 11px; text-align: center; flex-shrink: 0; }
 .chevron.empty { visibility: hidden; }
@@ -371,7 +371,7 @@ body {
 .row-spacer { flex: 1; }
 
 /* ── U7：设置页 Harnesses 管理面（R-A：左类型列表右详情）──────────────── */
-.harness-manager { margin-bottom: 24px; }
+.harness-manager { margin-bottom: 24px; max-width: 1040px; }
 .hm-layout { display: flex; gap: 16px; align-items: flex-start; }
 .hm-nav {
   width: 220px; flex-shrink: 0;
@@ -392,15 +392,17 @@ body {
 }
 .hm-state-badge.ready { color: #3fb950; border-color: #3fb950; }
 .hm-state-badge.pendingVerification { color: #d29922; border-color: #d29922; }
-.hm-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.hm-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .hm-detail-header { display: flex; gap: 8px; align-items: center; }
 .hm-detail-header h4 { margin: 0; font-size: 15px; }
+.hm-detail-header .hm-switch-row { margin-left: auto; }
+.hm-switch-text { font-size: 12px; color: var(--muted); }
+.hm-detail .settings-card .hm-textarea { background: var(--bg); }
+.hm-detail .settings-card .hm-input { background: var(--bg); }
 .hm-muted-chip {
   font-size: 11px; padding: 1px 8px; border-radius: 999px; flex-shrink: 0;
   border: 1px solid var(--border); color: var(--muted);
 }
-.hm-field { display: flex; flex-direction: column; gap: 6px; }
-.hm-label { color: var(--muted); font-size: 12px; font-weight: 600; }
 .hm-hint { color: var(--muted); font-size: 12px; margin: 0; }
 .hm-hint .mono { margin: 0 4px; word-break: break-all; }
 .hm-warn { color: #d29922; }
@@ -440,8 +442,6 @@ body {
 .error-cell { color: var(--danger); font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .modal-header-actions { display: flex; gap: 8px; align-items: center; }
-.section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-.section-header h3 { margin: 0; }
 
 /* ── U5：Tickets 视图内层 tab（详情 | Agents）────────────────────────── */
 .inner-tabs { display: flex; gap: 14px; margin-bottom: 12px; }
@@ -463,32 +463,78 @@ body {
 .agents-layout { display: flex; gap: 12px; flex: 1; min-height: 0; }
 .agents-list {
   width: 340px; flex-shrink: 0; overflow-y: auto; padding-bottom: 12px;
-  display: flex; flex-direction: column; gap: 4px;
+  display: flex; flex-direction: column; gap: 2px;
 }
 .agents-transcript { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.agents-transcript > .origin-chip { align-self: flex-start; margin-bottom: 6px; }
 .agents-group-label {
   color: var(--muted); font-size: 11px; font-weight: 600; margin: 8px 0 2px;
   text-transform: uppercase; letter-spacing: 0.04em;
 }
 .agent-row {
-  display: flex; flex-direction: column; gap: 4px; padding: 8px 10px;
-  border: 1px solid var(--border); border-radius: 6px; background: var(--panel);
+  display: flex; flex-direction: column; gap: 2px; padding: 6px 8px;
+  border: 1px solid transparent; border-radius: 6px;
   cursor: pointer; user-select: none; flex-shrink: 0;
 }
-.agent-row:hover { border-color: var(--muted); }
+.agent-row:hover { background: rgba(255, 255, 255, 0.08); }
 .agent-row.selected { border-color: var(--accent); background: rgba(88, 166, 255, 0.08); }
-.agent-row-main { display: flex; align-items: center; gap: 8px; }
-.agent-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 操作放不下时整组折到下一行，不挤名字 */
+.agent-row-main { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-height: 22px; }
+.agent-name { flex: none; font-weight: 600; font-size: 13px; white-space: nowrap; }
+.agent-row .row-spacer { min-width: 0; }
+.agent-row .chip { flex: none; font-size: 11px; padding: 1px 7px; white-space: nowrap; }
 .agent-row-sub {
-  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-  color: var(--muted); font-size: 12px;
+  display: flex; gap: 6px; align-items: center; min-width: 0;
+  color: var(--muted); font-size: 12px; white-space: nowrap;
 }
+.agent-row-sub > * { flex: none; }
+.agent-row-sub > * + *::before { content: '·'; margin-right: 6px; }
+.agent-row-sub .node-title { flex: 0 1 auto; min-width: 0; }
+.agent-row-sub .run-progress { font-family: inherit; }
+.agent-row-flags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+/* 状态、连接、来源是读数不是按钮：去掉胶囊，只留文字 */
+.agent-row .agent-status,
+.agent-row .terminal-status,
+.agent-row .origin-chip {
+  border: none; background: none; padding: 0; border-radius: 0; cursor: inherit;
+}
+.agent-row .terminal-status { color: var(--muted); }
+/* F-TERM-150：跨工作区行的目标工作区名（弱化，跟在行名后） */
+.agent-ws-name { color: var(--muted); font-size: 11px; flex: none; }
+/* F-TERM-155：详情面板的 exec 切换条 */
+.exec-switch .exec-switch-id { color: var(--muted); font-size: 10px; }
+/* F-TERM-169：详情面板的完整失败详情——换行原样呈现，不截断 */
+.t-failure-detail {
+  margin-bottom: 8px; padding: 8px 12px;
+  white-space: pre-wrap; word-break: break-word;
+  color: var(--danger); font-size: 12px;
+  border: 1px solid rgba(248, 81, 73, 0.4); border-radius: 6px;
+  max-height: 30vh; overflow-y: auto;
+}
+.agent-row .origin-chip { color: inherit; font-size: inherit; }
 .agent-status { font-size: 11px; padding: 1px 8px; flex-shrink: 0; }
+.t-header .agent-status { border: none; background: none; padding: 0; cursor: inherit; }
+.agent-row .agent-status, .t-header .agent-status { display: inline-flex; align-items: center; gap: 5px; }
+.agent-row .agent-status::before, .t-header .agent-status::before {
+  content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
 .agent-status.st-starting { color: #d29922; border-color: #d29922; }
 .agent-status.st-running { color: #3fb950; border-color: #3fb950; }
 .agent-status.st-exited { color: var(--muted); }
 .agent-status.st-failed { color: var(--danger); border-color: var(--danger); }
 .agent-status.st-killed { color: #d29922; border-color: #d29922; }
+.agent-takeover-btn { border-color: transparent; background: none; color: var(--muted); }
+.agent-takeover-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+/* 删除只在行被指向或选中时出现——长列表里每行一个垃圾桶太吵 */
+.agent-delete-icon {
+  flex: none; display: inline-flex; padding: 3px; border: none; border-radius: 4px;
+  background: none; color: var(--muted); cursor: pointer;
+}
+.agent-delete-icon:hover { color: var(--danger); background: rgba(255, 255, 255, 0.1); }
+.agent-row .agent-delete-icon { opacity: 0; }
+.agent-row:hover .agent-delete-icon,
+.agent-row.selected .agent-delete-icon,
+.agent-row:focus-within .agent-delete-icon { opacity: 1; }
 .orphan-badge {
   font-size: 10px; font-weight: 700; color: #d29922;
   border: 1px solid #d29922; border-radius: 4px; padding: 0 5px; flex-shrink: 0;
@@ -522,8 +568,16 @@ body {
 .transcript-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .transcript-hint { padding: 24px 0; text-align: center; }
 .t-header {
-  display: flex; align-items: center; gap: 8px; padding-bottom: 8px;
+  display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px;
   border-bottom: 1px solid var(--border); margin-bottom: 8px;
+}
+/* §117 / F-TERM-182：两行固定高度；窄面板里按钮整体换行，不折字 */
+.t-header-main, .t-header-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 28px;
+}
+.t-header .chip { flex: none; white-space: nowrap; }
+.t-header .origin-chip {
+  border: none; background: none; padding: 0; cursor: inherit;
 }
 .t-scroll-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
 .t-scroll { flex: 1; overflow-y: auto; }
@@ -665,6 +719,7 @@ body {
 /* review F8（P-10）：失败说明（describeFailure 的展示文案）用危险色 */
 .agent-failure {
   color: var(--danger, #cf222e);
+  font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
 /* §41：归档失败就地提示（降级横幅内、按钮旁） */
@@ -681,3 +736,166 @@ body {
 .lease-notices .lease-notice + .lease-notice {
   margin-top: 8px;
 }
+/* 设置页三个分段（通用 / Harnesses / 派发策略）共用：分组卡片 + 小号说明 */
+.settings-page { max-width: 860px; display: flex; flex-direction: column; gap: 14px; }
+.settings-hint { color: var(--muted); font-size: 12px; line-height: 1.6; margin: 0; }
+.settings-hint .mono { word-break: break-all; }
+.settings-card {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+}
+.settings-card h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+.settings-card-head { display: flex; align-items: center; gap: 12px; }
+.settings-card-head h4 { flex: 1; }
+.settings-panel .settings-page > section { margin-bottom: 0; }
+.settings-kv { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 13px; }
+.settings-kv dt { color: var(--muted); }
+.settings-kv dd { margin: 0; min-width: 0; word-break: break-all; }
+.status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: middle; }
+.status-dot.on { background: #3fb950; }
+.status-dot.off { background: var(--danger); }
+
+/* A8 / U3：设置页「派发策略」——开关说明紧跟开关，数值项三列对齐 */
+.ep-header .settings-hint + .settings-hint { margin-top: 2px; }
+.ep-option { display: flex; flex-direction: column; gap: 4px; }
+.ep-option-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.ep-option .settings-hint { padding-left: 24px; }
+.ep-divider { height: 1px; background: var(--border); }
+.ep-callout { margin: 0; padding: 8px 12px; border-radius: 6px; font-size: 12px; line-height: 1.6; border: 1px solid; }
+.ep-callout.warn { color: #d29922; border-color: rgba(210, 153, 34, 0.4); background: rgba(210, 153, 34, 0.08); }
+.ep-callout.danger { color: var(--danger); border-color: rgba(248, 81, 73, 0.4); background: rgba(248, 81, 73, 0.08); }
+.ep-callout code { color: inherit; }
+.ep-grid { display: grid; grid-template-columns: 120px minmax(0, max-content) auto; gap: 10px 16px; align-items: center; justify-content: start; }
+.ep-row-label { font-size: 13px; }
+.ep-harnesses { display: inline-flex; gap: 16px; flex-wrap: wrap; }
+.ep-inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.ep-duration-input { display: inline-flex; align-items: center; gap: 6px; }
+.ep-input {
+  width: 96px; padding: 5px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
+}
+.ep-input:disabled { opacity: 0.45; }
+.ep-input[aria-invalid="true"] { border-color: var(--danger); }
+.ep-unit { color: var(--muted); font-size: 12px; }
+.ep-human { color: var(--muted); font-size: 12px; min-width: 90px; }
+.ep-actions { display: flex; gap: 8px; align-items: center; }
+.ep-saved { color: #3fb950; font-size: 12px; }
+/* U8（KTD15）：内嵌终端 */
+.terminal-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.terminal-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border, #333);
+  font-size: 12px;
+  flex: none;
+}
+.terminal-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px;
+  overflow: hidden;
+}
+.terminal-host .terminal-container,
+.terminal-host .xterm {
+  height: 100%;
+}
+.terminal-host.readonly {
+  opacity: 0.75;
+}
+.terminal-ended-overlay {
+  pointer-events: none;
+  text-align: center;
+  color: var(--muted, #888);
+  font-size: 12px;
+  padding: 4px;
+}
+.terminal-approval-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 8px;
+}
+.terminal-open {
+  position: relative;
+  display: inline-block;
+  margin: 4px 0;
+}
+.terminal-open-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  margin-top: 4px;
+  border: 1px solid var(--border, #333);
+  border-radius: 6px;
+  background: var(--panel, #1e1e1e);
+  position: relative;
+  z-index: 5;
+}
+.terminal-container.hidden {
+  display: none;
+}
+.terminal-cap-warning {
+  border-color: var(--warning, #d29922);
+}
+.rail-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent, #388bfd);
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+.rail-icon {
+  position: relative;
+}
+/* U9/KTD16：拖放落点高亮 */
+.terminal-host.drop-armed {
+  outline: 2px dashed var(--accent, #388bfd);
+  outline-offset: -4px;
+}
+
+/* U12/KTD8：父子嵌套——子 agent 行缩进挂在父行下；跨 home 子行弱化 */
+.agent-nest { display: flex; flex-direction: column; gap: 2px; }
+.agent-nest .agent-nest { margin-left: 12px; padding-left: 6px; border-left: 1px solid var(--border); }
+.child-scope-chip {
+  font-size: 0.72em;
+  padding: 1px 6px;
+  border: 1px solid var(--muted);
+  border-radius: 8px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* U13/R23：接管结束的状态裁决对话框 */
+.status-decision-dialog {
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.status-decision-title { font-size: 13px; font-weight: 600; margin: 0; }
+.status-decision-item {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px;
+}
+.status-decision-item .node-ref { color: var(--muted); }
+.agent-takeover-btn[disabled] { opacity: 0.55; cursor: not-allowed; }

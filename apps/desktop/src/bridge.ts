@@ -7,7 +7,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { AgentsListResult, BindingsGcResult, BindingsResult, ExecPolicy, ExecPolicyView } from './types'
+import type { AgentsListResult, BindingsGcResult, BindingsResult, DesktopSettings, DesktopSettingsView, ExecPolicy, ExecPolicyView } from './types'
 
 export interface DaemonStatus {
   running: boolean
@@ -238,101 +238,8 @@ export async function subscribeEvents(
 // TranscriptEvent 经 Tauri Channel 推送（随子进程生命周期，KD-D3：绝不进
 // daemon 事件流）。三类事件统一 §5.3 envelope：{execId, seq, ts, kind, ...}。
 
-interface SessionStartEvent {
-  execId: string
-  seq: number
-  /** epoch 毫秒字符串（Rust 侧 agents::now_epoch_ms，字典序 = 时间序） */
-  ts: string
-  kind: 'session_start'
-  harness: string
-  program: string
-  args: string[]
-  cwd: string
-  pid: number
-}
-
-interface RawTranscriptEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'raw'
-  stream: 'stdout' | 'stderr'
-  text: string
-}
-
-interface ExitTranscriptEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'exit'
-  status: 'exited' | 'failed' | 'killed'
-  code: number | null
-  killReason: string | null
-  durationMs: number
-}
-
-/** U12 结构化事件（§5.3 折叠为平铺字段；payload 由 adapters.rs 产出） */
-interface AssistantTextEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'assistant_text'
-  text: string
-}
-
-interface AssistantThinkingEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'assistant_thinking'
-  text: string
-}
-
-interface ToolCallEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'tool_call'
-  name: string
-  input: unknown
-}
-
-interface ToolResultEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'tool_result'
-  summary: string
-  isError: boolean
-}
-
-interface UsageEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'usage'
-  tokens?: number | null
-  cost?: number | null
-}
-
-interface ErrorEvent {
-  execId: string
-  seq: number
-  ts: string
-  kind: 'error'
-  message: string
-}
-
-export type TranscriptEvent =
-  | SessionStartEvent
-  | RawTranscriptEvent
-  | ExitTranscriptEvent
-  | AssistantTextEvent
-  | AssistantThinkingEvent
-  | ToolCallEvent
-  | ToolResultEvent
-  | UsageEvent
-  | ErrorEvent
+import type { TranscriptEvent } from '../../desktop-shared/transcript'
+export type { TranscriptEvent } from '../../desktop-shared/transcript'
 
 /** agents_list（F-U4a-8）：pull 契约 = tab 首开 / window focus / 派发后主动拉。 */
 export async function agentsList(homeId: string): Promise<AgentsListResult> {
@@ -414,7 +321,8 @@ export async function execAttach(options: {
 export interface ExecStartOutcome {
   execId: string
   agentId: string
-  runId: string
+  /** KTD4：Workspace 目标（内嵌终端）不创建 run → null */
+  runId: string | null
   /** 非阻断警告（如绑定写失败）——成功后作为 Agents 面持久警告条 */
   warnings: string[]
 }
@@ -539,4 +447,137 @@ export async function execPolicyGet(): Promise<ExecPolicyView> {
 /** 保存策略（Rust 侧校验 + 原子落盘），返回保存后的 exec_policy_get 结果。 */
 export async function execPolicySet(policy: ExecPolicy): Promise<ExecPolicyView> {
   return invoke<ExecPolicyView>('exec_policy_set', { policy })
+}
+
+// ── U8 内嵌终端（KTD15；wire = terminal_* 命令）──────────────────────────
+
+/** terminal_attach 的结构化结果（R13/R28 恢复流程的分支依据）。generation
+ * 是连接代（F-TERM-31）：write/resize/detach/ack 携带它，旧面板迟到的
+ * 操作不作用于新连接。 */
+export type TerminalAttachResult =
+  | { status: 'attached'; offset: number; generation: number }
+  | { status: 'incompatible'; detail: string }
+  | { status: 'stale' }
+
+/** Channel<InvokeResponseBody> 的前端形态：Raw → ArrayBuffer，Json → 已解析对象。 */
+export type TerminalChannelMessage = ArrayBuffer | { type: string; [key: string]: unknown }
+
+/** 打开内嵌终端主 agent（terminal_open；交互式/Workspace/master）。 */
+export async function terminalOpen(input: {
+  homeId: string
+  harness: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  // home 路径由后端按 homeId 从握手 homes 解析（F-TERM-50），前端不传
+  return invoke<ExecStartOutcome>('terminal_open', {
+    homeId: input.homeId,
+    harness: input.harness,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
+/** 连接终端：字节经 channel（ArrayBuffer）送达；stale/incompatible 是合法
+ * 结果（不抛错）。同一 exec 只保留一个 attach（宿主端踢旧）。 */
+export async function terminalAttach(input: {
+  execId: string
+  cols: number
+  rows: number
+  lastOffset: number
+  channel: Channel<TerminalChannelMessage>
+}): Promise<TerminalAttachResult> {
+  return invoke<TerminalAttachResult>('terminal_attach', {
+    execId: input.execId,
+    cols: input.cols,
+    rows: input.rows,
+    lastOffset: input.lastOffset,
+    channel: input.channel,
+  })
+}
+
+export async function terminalWrite(
+  execId: string,
+  generation: number,
+  bytes: Uint8Array,
+): Promise<void> {
+  return invoke<void>('terminal_write', { execId, generation, bytes: Array.from(bytes) })
+}
+
+/** F-TERM-30 credit/ack：xterm write 回调落地后回报已消费字节数。 */
+export async function terminalAck(
+  execId: string,
+  generation: number,
+  bytes: number,
+): Promise<void> {
+  return invoke<void>('terminal_ack', { execId, generation, bytes })
+}
+
+export async function terminalResize(
+  execId: string,
+  generation: number,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  return invoke<void>('terminal_resize', { execId, generation, cols, rows })
+}
+
+export async function terminalDetach(
+  execId: string,
+  generation: number,
+): Promise<void> {
+  return invoke<void>('terminal_detach', { execId, generation })
+}
+
+/** F-TERM-40(3)：读取 shim 收尾写出的最后一屏（`<execId>.screen`）。 */
+export async function terminalScreen(execId: string): Promise<string> {
+  return invoke<string>('terminal_screen', { execId })
+}
+
+/** U10/R13：恢复会话——旧 shim 仍存活时先停止（等待 finalize），再在同一
+ * agent 上以 interactive/master 追加 exec（resume 用最新 harnessSessionRef）。 */
+export async function terminalResume(input: {
+  execId: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  return invoke<ExecStartOutcome>('terminal_resume', {
+    execId: input.execId,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
+/** U13/R22：接管已停止的子 agent（terminal_takeover；interactive/takeover，
+ * 续接 last_session_id，cwd 是子 agent 自己的工作区）。 */
+export async function terminalTakeover(input: {
+  homeId: string
+  agentId: string
+  cols: number
+  rows: number
+}): Promise<ExecStartOutcome> {
+  return invoke<ExecStartOutcome>('terminal_takeover', {
+    homeId: input.homeId,
+    agentId: input.agentId,
+    cols: input.cols,
+    rows: input.rows,
+  })
+}
+
+/** U13/KTD18：接管 exec 的状态裁决完成（或节点已删除）——清除待裁决标记。 */
+export async function takeoverDecisionClear(execId: string): Promise<void> {
+  return invoke<void>('takeover_decision_clear', { execId })
+}
+
+// ── U3 桌面端自有设置（exec/desktop.json，KTD5）──────────────────────────
+
+/** 读桌面端设置视图：文件缺失/损坏回落默认值（损坏带 warning，不阻塞）。 */
+export async function desktopSettingsGet(): Promise<DesktopSettingsView> {
+  return invoke<DesktopSettingsView>('desktop_settings_get')
+}
+
+/** merge 语义保存（只覆盖 patch 里出现的键），返回保存后的视图。
+ * 无效值返回 `INVALID_INPUT：…` 文本错误。 */
+export async function desktopSettingsSet(patch: Partial<DesktopSettings>): Promise<DesktopSettingsView> {
+  return invoke<DesktopSettingsView>('desktop_settings_set', { patch })
 }

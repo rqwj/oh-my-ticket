@@ -256,15 +256,53 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
     const VALUE_FLAGS: &[&str] = &["auth"];
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
+    let mut config_next = false;
+    let mut json_values = false;
     for arg in args {
+        // Claude accepts file paths and inline JSON in the same --mcp-config
+        // list. Track the flag even when a preceding heuristic masks it.
+        let is_flag = arg.starts_with('-');
+        let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+        if is_flag {
+            json_values = matches!(name, "--settings" | "--mcp-config");
+        }
         if redact_next {
             out.push("***".to_string());
             redact_next = false;
             continue;
         }
+        if config_next {
+            config_next = false;
+            // Claude's -c is a valueless flag. Do not consume the next flag:
+            // it may itself introduce a credential-bearing argument.
+            if !arg.starts_with('-') && arg.contains('=') {
+                out.push(sanitize_config_override(arg));
+                continue;
+            }
+        }
+        if json_values && looks_like_inline_json(if is_flag { value } else { arg }) {
+            out.push(if is_flag {
+                format!("{name}=***")
+            } else {
+                "***".into()
+            });
+            continue;
+        }
+        if arg == "-c" || arg == "--config" {
+            out.push(arg.clone());
+            config_next = true;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            out.push(format!("--config={}", sanitize_config_override(value)));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-c").filter(|v| v.contains('=')) {
+            out.push(format!("-c{}", sanitize_config_override(value)));
+            continue;
+        }
         let lower = arg.to_ascii_lowercase();
         let bare = lower.trim_start_matches('-');
-        let is_flag = arg.starts_with('-');
         if let Some(eq) = bare.find('=') {
             let name = &bare[..eq];
             if KEYWORDS.iter().any(|kw| name.ends_with(kw))
@@ -299,6 +337,101 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
     out
 }
 
+// Never require a successful parse: malformed settings can still contain
+// credentials. Keep the paths of generated and user-supplied files visible.
+fn looks_like_inline_json(value: &str) -> bool {
+    value
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\u{feff}'))
+        .starts_with(['{', '['])
+}
+
+/// Config is an arbitrary TOML value: env/header credentials need not have a
+/// sensitive key name. Keep only the non-secret fields/shapes OMT owns, rather
+/// than exempting the whole server namespace (or an inline server table).
+fn sanitize_config_override(arg: &str) -> String {
+    let Some((key, value)) = arg.split_once('=') else {
+        return "***".into();
+    };
+    let retained = key.strip_prefix("mcp_servers.omt-exec.").and_then(|field| {
+        if !matches!(
+            field,
+            "required" | "default_tools_approval_mode" | "command" | "args"
+        ) {
+            return None;
+        }
+        let Ok(parsed) = toml::from_str::<toml::Table>(&format!("value={value}")) else {
+            return None;
+        };
+        if parsed.len() != 1 || sanitize_line(value) != value {
+            return None;
+        }
+        let value = &parsed["value"];
+        let safe = match field {
+            "required" => value.as_bool() == Some(true),
+            "default_tools_approval_mode" => value.as_str() == Some("approve"),
+            "command" => value
+                .as_str()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute()),
+            "args" => value.as_array().is_some_and(|args| {
+                args.len() == 5
+                    && args[0].as_str() == Some("--runtime-dir")
+                    && args[1]
+                        .as_str()
+                        .is_some_and(|s| std::path::Path::new(s).is_absolute())
+                    && args[2].as_str() == Some("--actor")
+                    && args[3]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("exec:"))
+                        .is_some_and(|id| {
+                            !id.is_empty()
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        })
+                    && args[4].as_str() == Some("mcp")
+            }),
+            _ => false,
+        };
+        if !safe {
+            return None;
+        }
+        // Re-serialize so comments cannot carry secrets alongside a safe value,
+        // then inspect decoded strings too (TOML escapes can conceal keywords).
+        let diagnostic = format!("{key}={value}");
+        (sanitize_line(&diagnostic) == diagnostic).then_some(diagnostic)
+    });
+    retained.unwrap_or_else(|| format!("{key}=***"))
+}
+
+/// Codex `-c` accepts arbitrary nested TOML (including opaque HTTP header
+/// credentials). Redact whole config values before the initial exec snapshot;
+/// key-name heuristics cannot safely inspect this language.
+pub fn sanitize_codex_args(args: &[String]) -> Vec<String> {
+    let mut next_config = false;
+    let redacted: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if next_config {
+                next_config = false;
+                if !arg.starts_with('-') {
+                    return "***".into();
+                }
+            }
+            if arg == "-c" || arg == "--config" {
+                next_config = true;
+                arg.clone()
+            } else if arg.starts_with("--config=") {
+                "--config=***".into()
+            } else if arg.starts_with("-c") && !arg.starts_with("--") {
+                "-c***".into()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    sanitize_args(&redacted)
+}
+
 /// §53 F-SP2-6：curl 的 header flag——大写 `-H`（大小写敏感：`-h` 是
 /// help）或 `--header`（大小写不敏感）。返回 flag 前缀的字节长度（连写
 /// 值紧跟其后）。
@@ -327,6 +460,112 @@ fn header_flag_prefix(arg: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_inline_configs_are_redacted_without_hiding_paths_or_later_flags() {
+        let args = [
+            "-c",
+            "--settings",
+            r#"  {"env":{"OPAQUE":"canary-env"}}"#,
+            r#"--settings={"env":{"OPAQUE":"canary=joined"}}"#,
+            "--mcp-config",
+            "./my config.json",
+            r#"{"mcpServers":{"test":{"headers":{"X-Client":"canary-header"}}}}"#,
+            r#" [{"env":{"OPAQUE":"canary-list"}}]"#,
+            r#"--mcp-config={"other":"canary-joined"}"#,
+            "remote.json",
+            r#"{"bad":"canary-incomplete"#,
+            "--settings=/tmp/user settings.json",
+            "--mcp-config=/tmp/exec.mcp.json",
+            "--settings",
+            "/tmp/exec.settings.json",
+            "--api-key",
+            "canary-next",
+            "--other",
+            r#"{"visible":true}"#,
+        ]
+        .map(str::to_owned);
+        let out = sanitize_args(&args);
+        assert_eq!(
+            out,
+            [
+                "-c",
+                "--settings",
+                "***",
+                "--settings=***",
+                "--mcp-config",
+                "./my config.json",
+                "***",
+                "***",
+                "--mcp-config=***",
+                "remote.json",
+                "***",
+                "--settings=/tmp/user settings.json",
+                "--mcp-config=/tmp/exec.mcp.json",
+                "--settings",
+                "/tmp/exec.settings.json",
+                "--api-key",
+                "***",
+                "--other",
+                r#"{"visible":true}"#,
+            ]
+        );
+        assert_eq!(sanitize_args(&out), out);
+    }
+
+    #[test]
+    fn c4_config_overrides_redact_opaque_values_and_keep_only_safe_diagnostics() {
+        let args: Vec<String> = [
+            "-c", "mcp_servers.remote.env={OPAQUE=\"canary-env\"}",
+            "--config", "mcp_servers.omt-exec.http_headers={Authorization=\"Basic canary-header\"}",
+            "--config=mcp_servers.omt-exec.env={OPAQUE=\"canary-owned-env\"}",
+            "-cmcp_servers.remote.http_headers={Authorization=\"Basic canary-attached\"}",
+            "-c", "mcp_servers.omt-exec={command=\"omt\",env={OPAQUE=\"canary-table\"}}",
+            "-c", "mcp_servers.omt-exec.required=true",
+            "-c", "mcp_servers.omt-exec.required=true # canary-comment",
+            "--config=mcp_servers.omt-exec.default_tools_approval_mode=\"approve\"",
+            "-c", "mcp_servers.omt-exec.command=\"/tmp/omt\"",
+            "-c", "mcp_servers.omt-exec.args=[\"--runtime-dir\",\"/tmp/rt\",\"--actor\",\"exec:e1\",\"mcp\"]",
+            "-c", "mcp_servers.omt-exec.required={opaque=\"canary-required\"}",
+            "-c", "mcp_servers.omt-exec.command={opaque=\"canary-command\"}",
+            "-c", "mcp_servers.omt-exec.args=[\"--token\",\"canary-args\"]",
+            "-c", "mcp_servers.omt-exec.default_tools_approval_mode=\"canary-approval\"",
+            "-c", "--verbose", "--api-key", "canary-key",
+        ].into_iter().map(str::to_string).collect();
+        let expected: Vec<String> = [
+            "-c", "mcp_servers.remote.env=***",
+            "--config", "mcp_servers.omt-exec.http_headers=***",
+            "--config=mcp_servers.omt-exec.env=***",
+            "-cmcp_servers.remote.http_headers=***",
+            "-c", "mcp_servers.omt-exec=***",
+            "-c", "mcp_servers.omt-exec.required=true",
+            "-c", "mcp_servers.omt-exec.required=true",
+            "--config=mcp_servers.omt-exec.default_tools_approval_mode=\"approve\"",
+            "-c", "mcp_servers.omt-exec.command=\"/tmp/omt\"",
+            "-c", "mcp_servers.omt-exec.args=[\"--runtime-dir\", \"/tmp/rt\", \"--actor\", \"exec:e1\", \"mcp\"]",
+            "-c", "mcp_servers.omt-exec.required=***",
+            "-c", "mcp_servers.omt-exec.command=***",
+            "-c", "mcp_servers.omt-exec.args=***",
+            "-c", "mcp_servers.omt-exec.default_tools_approval_mode=***",
+            "-c", "--verbose", "--api-key", "***",
+        ].into_iter().map(str::to_string).collect();
+        assert_eq!(sanitize_args(&args), expected);
+        assert_eq!(sanitize_args(&expected), expected, "idempotent projection");
+        let initial = sanitize_codex_args(&args).join(" ");
+        assert!(!initial.contains("canary"));
+        assert!(
+            !initial.contains("/tmp/omt"),
+            "initial snapshot still hides overrides"
+        );
+        assert_eq!(
+            sanitize_args(&["-c".into(), "--api-key".into(), "opaque".into()]),
+            ["-c", "--api-key", "***"]
+        );
+        assert_eq!(
+            sanitize_codex_args(&["-c".into(), "--api-key".into(), "opaque".into()]),
+            ["-c", "--api-key", "***"]
+        );
+    }
 
     #[test]
     fn sanitize_stderr_tail_redacts_secret_lines() {

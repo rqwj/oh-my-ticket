@@ -54,23 +54,19 @@ pub fn omt_sidecar_path() -> Result<PathBuf, String> {
 }
 
 /// The shared per-user runtime dir (same resolution rule as every other
-/// surface — see docs/runtime/config.md).
+/// surface — see docs/runtime/config.md). CF7：与 `omt` CLI / shim 共用
+/// `omt_client::runtime_dir::resolve` 的同一实现——此前的本地副本把空白
+/// `OMT_RUNTIME_DIR` 当已设置、缺 `HOME` 回退 `/tmp`，会让 `<rt>` 键控的
+/// 产物（daemon socket、exec/desktop.json、pty/*.sock）解析到不同目录。
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("OMT_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".omt").join("run")
+    omt_client::runtime_dir::resolve(None)
 }
 
 /// Live descriptor = pid alive AND endpoint connectable.
+/// F-TERM-153：判据下沉到 `omt_client::live_descriptor`，与 shim 侧
+/// （daemon_link.rs）共用同一实现。
 pub fn live_descriptor(dir: &Path) -> Option<Descriptor> {
-    let descriptor = omt_client::read_descriptor(dir)?;
-    if omt_client::pid_live(descriptor.pid) && omt_client::endpoint_live(&descriptor.endpoint) {
-        Some(descriptor)
-    } else {
-        None
-    }
+    omt_client::live_descriptor(dir)
 }
 
 /// Spawn the sidecar daemon detached (own process group) and wait for its
@@ -78,8 +74,18 @@ pub fn live_descriptor(dir: &Path) -> Option<Descriptor> {
 /// app; an idle watchdog exits it when truly unused.
 #[cfg(unix)]
 pub fn spawn_sidecar(dir: &Path) -> Result<Descriptor, String> {
-    use std::os::unix::process::CommandExt;
     let binary = sidecar_path("omt-daemon")?;
+    spawn_sidecar_process(&binary, dir)?;
+    // F-TERM-153：只等**存活**的 descriptor——`wait_for_descriptor` 只看文件
+    // 存在，重启残留的旧 descriptor（pid 已死）会被立刻接受，随后 enroll 连
+    // 旧 socket 必然 `Connection refused`（§39 已在 shim 侧修过同一问题）。
+    omt_client::wait_for_live_descriptor(dir, Duration::from_secs(10))
+        .ok_or_else(|| "sidecar produced no live descriptor within 10s".to_string())
+}
+
+#[cfg(unix)]
+fn spawn_sidecar_process(binary: &Path, dir: &Path) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
     let mut command = Command::new(binary);
     command
         .arg("--runtime-dir")
@@ -98,11 +104,17 @@ pub fn spawn_sidecar(dir: &Path) -> Result<Descriptor, String> {
             Ok(())
         });
     }
-    command
+    let mut child = command
         .spawn()
         .map_err(|err| format!("spawn sidecar: {err}"))?;
-    omt_client::wait_for_descriptor(dir, Duration::from_secs(10))
-        .ok_or_else(|| "sidecar produced no descriptor within 10s".to_string())
+    let pid = child.id();
+    // Retain the Child until it exits. A detached session still needs its
+    // parent to reap it; otherwise bootstrap mistakes the zombie for a live
+    // predecessor. App exit drops the waiter, leaving the daemon running.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 /// §49 desktop-dispatch-rpc-bound：desktop 会话 socket 的读写超时。桌面端
@@ -161,11 +173,63 @@ pub fn discover_or_spawn_and_enroll(dir: &Path) -> Result<(Enrollment, bool), St
     Ok((enrollment, spawned))
 }
 
+/// Reopen only workspace homes remembered by this live desktop connection.
+/// The daemon's known-home catalog deliberately includes closed homes; it is
+/// not a startup list. Never initialize a missing/replaced directory here.
+pub fn restore_enrollment_homes(
+    dir: &Path,
+    mut enrollment: Enrollment,
+    previous: &serde_json::Value,
+) -> Result<Enrollment, String> {
+    let mut declared = false;
+    for home in previous.as_array().into_iter().flatten() {
+        if home["kind"] != "workspace" {
+            continue;
+        }
+        let (Some(id), Some(path)) = (home["homeId"].as_str(), home["path"].as_str()) else {
+            continue;
+        };
+        if enrollment.handshake["homes"]
+            .as_array()
+            .is_some_and(|homes| homes.iter().any(|h| h["homeId"] == id))
+        {
+            continue;
+        }
+        // Older daemons silently ignore extra params and could initialize a
+        // replacement. Leave that workspace closed until explicitly opened.
+        if enrollment.handshake["features"]["homeDeclareExpectedId"] != true {
+            eprintln!("cannot restore home {id}: daemon lacks identity checks");
+            continue;
+        }
+        if !Path::new(path).join("omt.db").is_file() {
+            eprintln!("cannot restore home {id}: initialized directory is missing");
+            continue;
+        }
+        match enrollment.client.call(
+            "home/declare",
+            serde_json::json!({"path":path, "expectedHomeId":id}),
+        ) {
+            Ok(result) if result["homeId"] == id => declared = true,
+            Ok(_) => eprintln!("cannot restore home {id}: directory identity changed"),
+            Err(p) if is_transport_failure(&p) => {
+                // Discard the broken socket. The next connection will first
+                // check which declarations actually reached the daemon.
+                return Err(format!("restore home {id}: {} ({})", p.message, p.code));
+            }
+            Err(p) => eprintln!("cannot restore home {id} ({})", p.code),
+        }
+    }
+    if declared {
+        enrollment = discover_or_spawn_and_enroll(dir)?.0;
+    }
+    Ok(enrollment)
+}
+
 /// §51 timeout-no-replay：30s 读超时（socket 的 WouldBlock / TimedOut 一族）
 /// **不是**「daemon 已断」——是慢但存活的 daemon。omt_client 把读错误包成
 /// `connection closed: <io err>`，超时形态的文案是
 /// "Resource temporarily unavailable"（macOS 的 WouldBlock）或 "timed out"
-/// 一族，此前恰好命中 is_daemon_gone 的 "connection closed" 子串，触发
+/// 一族，此前恰好命中 "connection closed" 子串，触发
 /// 「重连 + 重放一次」：不带 commandId 的写（node/create、run/create、
 /// node/update …）会被重复提交。
 /// §53 P3：规则限定在**会话 socket 自身**的错误形态（`connection closed:`
@@ -204,19 +268,65 @@ pub const DAEMON_TIMEOUT_MESSAGE: &str =
     "[daemon-timeout] daemon 无响应（30s）：请求结果未知、可能已生效——\
      为避免重复提交未自动重试；请刷新确认结果后再决定是否重试（连接已丢弃，下次调用将重建）";
 
-/// Whether an IO-shaped failure means "the daemon is gone — rediscover"
-/// (legal idle exit, crash, generation rotation): connection closed /
-/// refused / broken pipe all qualify; protocol problems do not.
-/// §51：读超时形态（[`is_read_timeout`]）不算——那是慢但存活的 daemon，
-/// 重连重放会造成非幂等写重复提交。
-pub fn is_daemon_gone(problem_message: &str, problem_code: &str) -> bool {
-    if is_read_timeout(problem_message, problem_code) {
-        return false;
+/// F-TERM-159（KTD3 客户端半边，桌面版）：home 族调用被拒且带服务端的
+/// `requiresRehandshake: true` 提示（只有 FORBIDDEN home-not-scoped 与
+/// NOT_FOUND kind:home 带；操作族 FORBIDDEN 故意不带——重握手扩不了操作
+/// 族，带提示只会招来无限重试）。桌面凭据的 home 范围在 enroll 那一刻
+/// 固定，声明后的新 home 要重握手才能进范围。判据与 CLI 的
+/// `home_scope_rehandshake_hint`（cli/mod.rs）一致。
+pub fn home_scope_rehandshake_hint(problem: &omt_domain::error::Problem) -> bool {
+    let hint = problem
+        .details
+        .as_ref()
+        .and_then(|d| d.get("requiresRehandshake"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    hint && (problem.code == "FORBIDDEN" || problem.code == "NOT_FOUND")
+}
+
+/// Only the client's transport tags distinguish a dead socket from a
+/// server-side IO error (including an error while opening one workspace).
+pub fn is_transport_failure(problem: &omt_domain::error::Problem) -> bool {
+    problem.code == "IO"
+        && problem
+            .details
+            .as_ref()
+            .is_some_and(|d| d["transport"] == true)
+}
+
+/// Default deny. A missing reply does not establish whether a write ran.
+pub fn is_replayable_read(method: &str) -> bool {
+    matches!(
+        method,
+        "home/list-known"
+            | "node/tree"
+            | "node/get"
+            | "node/list"
+            | "node/search"
+            | "run/list"
+            | "run/get"
+            | "ui/filters-get"
+            | "ui/recent-get"
+    )
+}
+
+/// Both desktop clients discard the failed socket before consulting this
+/// policy. Only a first, non-timeout read failure permits a retry.
+pub fn allow_transport_retry(
+    problem: &omt_domain::error::Problem,
+    method: &str,
+    first_attempt: bool,
+) -> Result<(), String> {
+    if is_read_timeout(&problem.message, problem.code) {
+        return Err(DAEMON_TIMEOUT_MESSAGE.into());
     }
-    problem_code == "IO"
-        && (problem_message.contains("connection closed")
-            || problem_message.contains("endpoint connect")
-            || problem_message.contains("request write"))
+    if !is_replayable_read(method) {
+        return Err("连接中断，请求结果未知、可能已生效。未自动重试，请刷新确认结果。".into());
+    }
+    if !first_attempt {
+        return Err(format!("{} ({})", problem.message, problem.code));
+    }
+    Ok(())
 }
 
 /// Single-entry admin-grant registration for this desktop principal
@@ -254,9 +364,271 @@ pub fn status(dir: &Path) -> DaemonStatus {
     }
 }
 
+/// Drive both desktop session implementations through the same wire exchange.
+/// An expired credential must trigger the usual identity-checked restoration,
+/// then one write attempt, even when the second reply also asks for renewal.
+#[cfg(test)]
+pub(crate) fn check_credential_renewal(
+    call: impl Fn(&Path, Enrollment) -> Result<serde_json::Value, String>,
+) {
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    for denied_again in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("renew.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::write(
+            omt_client::descriptor_path(tmp.path()),
+            json!({"schemaVersion":1, "endpoint":socket, "generation":1,
+                "pid":std::process::id(), "bootToken":"test"})
+            .to_string(),
+        )
+        .unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("omt.db"), []).unwrap();
+        let home = json!({"homeId":"h_original","kind":"workspace","path":workspace});
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(stream);
+        client.set_token("old".into());
+        let enrollment = Enrollment {
+            client,
+            handshake: json!({"homes":[home]}),
+        };
+        let server = std::thread::spawn(move || {
+            let denied = json!({"error":{"code":-32000,"data":{"code":"UNAUTHORIZED",
+                "message":"credential rejected","details":{"reason":"unknown-credential"}}}});
+            let mut step = 0;
+            for stream in std::iter::once(Ok(peer)).chain(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                // The endpoint probe closes without sending a request. Darwin
+                // can reject setsockopt on that already-disconnected socket.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let params = &request["params"];
+                    let mut reply = match (step, request["method"].as_str().unwrap()) {
+                        (0, "node/create") => {
+                            assert_eq!(params["credential"]["token"], "old");
+                            denied.clone()
+                        }
+                        (1, "handshake/request") => json!({"result":{"homes":[],
+                            "features":{"homeDeclareExpectedId":true},"credential":{"token":"restore"}}}),
+                        (2, "home/declare") => {
+                            assert_eq!(params["path"], home["path"]);
+                            assert_eq!(params["expectedHomeId"], home["homeId"]);
+                            json!({"result":{"homeId":"h_original"}})
+                        }
+                        (3, "handshake/request") => json!({"result":{"homes":[home],
+                            "credential":{"token":"fresh"}}}),
+                        (4, "node/create") => {
+                            assert_eq!(params["homeId"], home["homeId"]);
+                            assert_eq!(params["credential"]["token"], "fresh");
+                            if denied_again {
+                                denied.clone()
+                            } else {
+                                json!({"result":{"created":true}})
+                            }
+                        }
+                        (_, method) => panic!("unexpected {method} at step {step}"),
+                    };
+                    reply["id"] = request["id"].clone();
+                    writeln!(stream, "{reply}").unwrap();
+                    step += 1;
+                    if step == 3 {
+                        break; // restoration re-enrolls on another socket
+                    }
+                    if step == 5 {
+                        return;
+                    }
+                }
+            }
+        });
+        let result = call(tmp.path(), enrollment);
+        if denied_again {
+            assert!(result.unwrap_err().contains("UNAUTHORIZED"));
+        } else {
+            assert_eq!(result.unwrap()["created"], true);
+        }
+        server.join().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SidecarChild(u32);
+
+    impl Drop for SidecarChild {
+        fn drop(&mut self) {
+            // Red-test/panic cleanup only. Successful assertions disarm this
+            // guard, so the test cannot accidentally reap on behalf of code.
+            if self.0 == 0 {
+                return;
+            }
+            unsafe {
+                let mut status = 0;
+                if libc::waitpid(self.0 as i32, &mut status, libc::WNOHANG) == 0 {
+                    libc::kill(self.0 as i32, libc::SIGKILL);
+                    libc::waitpid(self.0 as i32, &mut status, 0);
+                }
+            }
+        }
+    }
+
+    fn check_sidecar_child_reaped(script: &str, kill: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-daemon");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\n: > \"$OMT_RUNTIME_DIR/ready\"\n{script}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pid = spawn_sidecar_process(&binary, dir.path()).unwrap();
+        let mut cleanup = SidecarChild(pid);
+        // macOS can delay loading a fresh script. Start the reap budget only
+        // once the fixture has actually entered its exit/long-running path.
+        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("ready").exists() {
+            assert!(
+                std::time::Instant::now() < startup_deadline,
+                "sidecar fixture did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if kill {
+            assert_eq!(
+                unsafe { libc::getsid(pid as i32) },
+                pid as i32,
+                "daemon stays detached"
+            );
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let disappeared = loop {
+            if unsafe { libc::kill(pid as i32, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            disappeared,
+            "desktop left daemon child {pid} unreaped after exit"
+        );
+        cleanup.0 = 0;
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_successful_exit() {
+        check_sidecar_child_reaped("exit 0", false);
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_startup_failure() {
+        check_sidecar_child_reaped("exit 17", false);
+    }
+
+    #[test]
+    fn sidecar_child_is_reaped_after_sigkill() {
+        check_sidecar_child_reaped("exec /bin/sleep 60", true);
+    }
+
+    #[test]
+    fn missing_workspace_and_older_daemons_never_trigger_blind_declarations() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("removed/.omt");
+        let unverified = dir.path().join("unverified");
+        std::fs::create_dir(&unverified).unwrap();
+        std::fs::write(unverified.join("omt.db"), []).unwrap();
+        for (path, features) in [
+            (&missing, serde_json::json!({"homeDeclareExpectedId":true})),
+            (&unverified, serde_json::json!({"homeDeclare":true})),
+        ] {
+            let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let healthy = serde_json::json!({"homeId":"h_healthy","kind":"workspace"});
+            let enrollment = Enrollment {
+                client: Client::from_stream(client),
+                handshake: serde_json::json!({"homes":[healthy],"features":features}),
+            };
+            let restored = restore_enrollment_homes(
+                dir.path(),
+                enrollment,
+                &serde_json::json!([
+                    {"homeId":"h_previous","kind":"workspace","path":path}, healthy
+                ]),
+            )
+            .expect("one stale workspace must not block the healthy home");
+            assert_eq!(restored.handshake["homes"], serde_json::json!([healthy]));
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn rejected_restoration_keeps_the_healthy_workspace_connected() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("omt.db"), []).unwrap();
+        let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reply = std::thread::spawn(move || {
+            let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+            let mut next = || {
+                serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap()
+            };
+            let request = next();
+            assert_eq!(request["method"], "home/declare");
+            assert_eq!(request["params"]["expectedHomeId"], "h_previous");
+            writeln!(peer,"{}",serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                "error":{"code":-32000,"data":{"code":"CONFLICT","message":"workspace identity changed"}}})).unwrap();
+            let read = next();
+            assert_eq!(read["method"], "node/list");
+            assert_eq!(read["params"]["homeId"], "h_healthy");
+            writeln!(
+                peer,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","id":read["id"],"result":{"nodes":[]}})
+            )
+            .unwrap();
+        });
+        let enrollment = Enrollment {
+            client: Client::from_stream(client),
+            handshake: serde_json::json!({"homes":[{"homeId":"h_healthy"}],"features":{"homeDeclareExpectedId":true}}),
+        };
+        let mut restored = restore_enrollment_homes(
+            dir.path(),
+            enrollment,
+            &serde_json::json!([
+                {"homeId":"h_previous", "kind":"workspace", "path":path}
+            ]),
+        )
+        .unwrap();
+        let result = restored
+            .client
+            .call("node/list", serde_json::json!({"homeId":"h_healthy"}))
+            .unwrap();
+        assert_eq!(result["nodes"], serde_json::json!([]));
+        reply.join().unwrap();
+    }
 
     #[test]
     fn admin_grant_registration_replaces_desktop_entries() {
@@ -318,44 +690,101 @@ mod tests {
         assert_eq!(*desktop_entries[0], "desktop:1000");
     }
 
+    /// F-TERM-159：requiresRehandshake 提示只认 FORBIDDEN / NOT_FOUND +
+    /// details.requiresRehandshake==true——操作族 FORBIDDEN 与不带提示的
+    /// 拒绝不得触发重握手。
     #[test]
-    fn daemon_gone_classification_covers_shutdown_shapes_only() {
-        assert!(is_daemon_gone("connection closed: eof", "IO"));
-        assert!(is_daemon_gone("endpoint connect: refused", "IO"));
-        assert!(is_daemon_gone("request write: broken pipe", "IO"));
-        assert!(!is_daemon_gone("home not in credential scope", "FORBIDDEN"));
-        assert!(!is_daemon_gone("unrelated io error", "IO"));
+    fn home_scope_rehandshake_hint_classification() {
+        use omt_domain::error::Problem;
+        let hint_problem =
+            Problem::with_details("FORBIDDEN", "home not in credential scope", |d| {
+                d.insert("requiresRehandshake".into(), true.into());
+            });
+        assert!(home_scope_rehandshake_hint(&hint_problem));
+        let not_found_hint = Problem::with_details("NOT_FOUND", "home h_x unknown", |d| {
+            d.insert("requiresRehandshake".into(), true.into());
+        });
+        assert!(home_scope_rehandshake_hint(&not_found_hint));
+        // 不带提示的 FORBIDDEN（如操作族 operation-not-granted）与其他
+        // code 带提示：都不触发。服务端不会对操作族 FORBIDDEN 带
+        // requiresRehandshake（dispatch.rs：带了只会招来无限重试），判据
+        // 不必按消息再细分。
+        let plain_forbidden = Problem::with_details("FORBIDDEN", "operation-not-granted", |d| {
+            d.insert("operations".into(), vec!["node"].into());
+        });
+        assert!(!home_scope_rehandshake_hint(&plain_forbidden));
+        let io_hinted = Problem::with_details("IO", "boom", |d| {
+            d.insert("requiresRehandshake".into(), true.into());
+        });
+        assert!(!home_scope_rehandshake_hint(&io_hinted));
+        assert!(!home_scope_rehandshake_hint(&Problem::new(
+            "FORBIDDEN",
+            "no details"
+        )));
+        assert!(!home_scope_rehandshake_hint(&Problem::new(
+            "FORBIDDEN",
+            "home not in credential scope"
+        )));
     }
 
-    /// §51 timeout-no-replay：30s 读超时必须与「daemon 已断」分开分类——
-    /// 超时是慢但存活的 daemon，重连 + 重放会把不带 commandId 的写
-    /// （node/create 等）重复提交。§51 实测的超时文案形态
-    /// （`connection closed: Resource temporarily unavailable`）此前恰好
-    /// 命中 is_daemon_gone。
     #[test]
-    fn read_timeouts_are_not_daemon_gone_and_never_replayed() {
-        // macOS SO_RCVTIMEO 到期的实测形态
-        assert!(is_read_timeout(
+    fn only_allowlisted_reads_retry_after_a_lost_reply() {
+        use omt_domain::error::Problem;
+        let problem = Problem::with_details("IO", "connection closed before response", |d| {
+            d.insert("transport".into(), true.into());
+            d.insert("phase".into(), "read".into());
+        });
+        assert!(is_transport_failure(&problem));
+        assert!(!is_transport_failure(&Problem::new(
+            "IO",
+            "connection closed: server-side error"
+        )));
+        for method in [
+            "node/list",
+            "node/tree",
+            "node/get",
+            "node/search",
+            "run/get",
+            "run/list",
+            "home/list-known",
+            "ui/filters-get",
+            "ui/recent-get",
+        ] {
+            assert!(allow_transport_retry(&problem, method, true).is_ok());
+            assert!(allow_transport_retry(&problem, method, false).is_err());
+        }
+        for method in [
+            "node/create",
+            "run/create",
+            "node/update",
+            "home/declare",
+            "ui/recent-set",
+            "unknown/future",
+        ] {
+            let error = allow_transport_retry(&problem, method, true).unwrap_err();
+            assert!(error.contains("结果未知"), "{method}: {error}");
+        }
+    }
+
+    #[test]
+    fn read_timeouts_are_never_replayed() {
+        use omt_domain::error::Problem;
+        for message in [
             "connection closed: Resource temporarily unavailable",
-            "IO"
-        ));
-        // TimedOut 一族（Linux / 其它读路径）
-        assert!(is_read_timeout(
             "connection closed: Operation timed out",
-            "IO"
-        ));
-        assert!(is_read_timeout("connection closed: read timed out", "IO"));
-        // 超时形态不得再命中 daemon-gone（否则 state.rs 会重连 + 重放）
-        assert!(!is_daemon_gone(
-            "connection closed: Resource temporarily unavailable",
-            "IO"
-        ));
-        assert!(!is_daemon_gone("connection closed: read timed out", "IO"));
-        // 非超时的 IO 形态仍按 daemon-gone 分类（合法退出 / 断连 → 重放）
-        assert!(is_daemon_gone("connection closed: eof", "IO"));
-        assert!(is_daemon_gone("connection closed before response", "IO"));
-        // 非 IO 不属于任何一类
-        assert!(!is_read_timeout("connection closed: eof", "CANCELED"));
+            "connection closed: read timed out",
+            "request write: Operation timed out",
+        ] {
+            let timeout = Problem::with_details("IO", message, |d| {
+                d.insert("transport".into(), true.into());
+            });
+            for method in ["node/tree", "node/create"] {
+                assert_eq!(
+                    allow_transport_retry(&timeout, method, true).unwrap_err(),
+                    DAEMON_TIMEOUT_MESSAGE
+                );
+            }
+        }
         assert!(!is_read_timeout(
             "Operation timed out somewhere",
             "FORBIDDEN"
@@ -480,5 +909,49 @@ mod tests {
     fn runtime_dir_prefers_env_then_home_default() {
         let dir = runtime_dir();
         assert!(dir.ends_with(".omt/run") || std::env::var("OMT_RUNTIME_DIR").is_ok());
+    }
+
+    /// CF7：桌面端与 CLI 解析规则完全一致（同一实现），此前桌面端副本把空白
+    /// `OMT_RUNTIME_DIR` 当已设置、缺 `HOME` 回退 `/tmp`。env 是进程全局的，
+    /// 用例串行并恢复原值。
+    #[test]
+    fn runtime_dir_matches_the_shared_resolution_contract() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap();
+        let saved_rt = std::env::var("OMT_RUNTIME_DIR").ok();
+        let saved_home = std::env::var("HOME").ok();
+
+        let restore = || {
+            match saved_rt.clone() {
+                Some(v) => std::env::set_var("OMT_RUNTIME_DIR", v),
+                None => std::env::remove_var("OMT_RUNTIME_DIR"),
+            }
+            match saved_home.clone() {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        };
+
+        // 空白 env = 未设置：走 HOME 默认
+        std::env::set_var("OMT_RUNTIME_DIR", "  ");
+        std::env::set_var("HOME", "/users/parity");
+        assert_eq!(
+            runtime_dir(),
+            std::path::PathBuf::from("/users/parity/.omt/run"),
+            "空白 OMT_RUNTIME_DIR 必须视为未设置"
+        );
+
+        // 缺 HOME：回退 `.`（与 paths.rs 一致），不再是 /tmp
+        std::env::remove_var("OMT_RUNTIME_DIR");
+        std::env::remove_var("HOME");
+        assert_eq!(
+            runtime_dir(),
+            std::path::PathBuf::from("./.omt/run"),
+            "缺 HOME 时回退 cwd，与 omt CLI 同规则"
+        );
+
+        restore();
+        // 任意 env 形态下与共享实现逐字节一致
+        assert_eq!(runtime_dir(), omt_client::runtime_dir::resolve(None));
     }
 }

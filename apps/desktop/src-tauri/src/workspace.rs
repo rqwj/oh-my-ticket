@@ -17,6 +17,7 @@
 //! `spawn_blocking` 跑在阻塞线程池；会话锁只经阻塞令牌取得（模块外无同步
 //! 锁入口）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use tauri::State;
@@ -151,25 +152,32 @@ pub async fn workspace_reveal(
 
 /// 一个 home 的活跃 exec 判定（活跃口径 = `control::exec_active`：shim 存活
 /// 或仍在拉起宽限期内，进程身份在服务端解析——绝不信任 renderer 的 pid）。
-fn active_count_of_home(runtime_dir: &Path, home_id: &str) -> usize {
+/// KTD4/U4：按最近 exec 的 mode 拆交互式终端与 headless。
+fn active_counts_of_home(runtime_dir: &Path, home_id: &str) -> (usize, usize) {
     let Ok((agents, _)) = omt_exec::agents::list_agents(runtime_dir, home_id) else {
-        return 0; // 读不出的 home 计 0（图标栏计数宁可少报）
+        return (0, 0); // 读不出的 home 计 0（图标栏计数宁可少报）
     };
-    agents
-        .iter()
-        .filter(|agent| {
-            matches!(
-                agent.status,
-                omt_exec::agents::AgentRecordStatus::Starting
-                    | omt_exec::agents::AgentRecordStatus::Running
-            )
-        })
-        .filter(|agent| {
-            agent.last_exec_id.as_deref().is_some_and(|exec_id| {
-                omt_exec::control::exec_active(runtime_dir, home_id, &agent.id, exec_id)
-            })
-        })
-        .count()
+    let mut terminals = 0;
+    let mut others = 0;
+    for agent in agents.iter() {
+        let active_exec = agent.last_exec_id.as_deref().is_some_and(|exec_id| {
+            omt_exec::control::exec_active(runtime_dir, home_id, &agent.id, exec_id)
+        });
+        if !active_exec {
+            continue;
+        }
+        let interactive = agent
+            .execs
+            .iter()
+            .find(|e| Some(e.exec_id.as_str()) == agent.last_exec_id.as_deref())
+            .is_some_and(|e| e.mode == omt_exec::agents::ExecMode::Interactive);
+        if interactive {
+            terminals += 1;
+        } else {
+            others += 1;
+        }
+    }
+    (terminals, others)
 }
 
 /// R2/R9/R32：`workspace_session_counts` 的可测内芯。
@@ -233,11 +241,10 @@ fn session_counts_value(
             omt_exec::local::workspace_scope_denial(&kind, Path::new(&path), user_home.as_deref())
                 .is_none()
         });
-        let others = active_count_of_home(runtime_dir, &home_id);
+        let (terminals, others) = active_counts_of_home(runtime_dir, &home_id);
         homes.push(serde_json::json!({
             "homeId": home_id,
-            // 交互式 exec 在 U4 落地前不存在——字段恒为 0，UI/Rust 契约先立好
-            "terminals": 0,
+            "terminals": terminals,
             "others": others,
             "terminalCapable": terminal_capable,
         }));
@@ -269,9 +276,57 @@ pub async fn workspace_session_counts(
         .await
 }
 
+/// F-TERM-113（用户决定 2026-10-30）：把图标栏工作区列表（home 目录路径）
+/// 镜像到 `<runtime>/exec/rail.json`——master 派发闸门（omt_exec::local）
+/// 据此拒绝向已移出列表的工作区派发。图标栏列表只存在 webview 的
+/// localStorage（KTD14），派发判定在 `omt mcp` 进程里读不到它。整列表
+/// 原子整写；store 在每次列表变化（含首次初始化）时调用。
+/// agents_list 同款形态：`#[tauri::command(async)]` 让同步体跑在命令线程
+/// 池（Tauri 侧调度），本体是几 KB 的单文件原子写。
+#[tauri::command(async)]
+pub fn rail_sync(paths: Vec<String>) -> Result<(), String> {
+    let owned: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    omt_exec::rail::save(&daemon::runtime_dir(), &owned)
+}
+
+/// 返回列表中指向同一目录的后续路径。解析失败的路径保留在侧栏。
+#[tauri::command(async)]
+pub fn workspace_path_aliases(paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| std::fs::canonicalize(path).is_ok_and(|canonical| !seen.insert(canonical)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_path_aliases_removes_only_resolved_duplicate_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global");
+        let alias = tmp.path().join("alias");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&global).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&global, &alias).unwrap();
+
+        for (first, second) in [(&global, &alias), (&alias, &global)] {
+            let paths = [
+                first.clone(),
+                other.clone(),
+                tmp.path().join("missing"),
+                second.clone(),
+            ];
+            assert_eq!(
+                workspace_path_aliases(paths.map(|p| p.display().to_string()).into()),
+                [second.display().to_string()]
+            );
+        }
+    }
 
     /// 记录型 spawn：不真正执行，记下 (program, args)。
     struct Recorder {
@@ -362,7 +417,8 @@ mod tests {
     }
 
     /// 写一个最小 agent.json（运行中 + 最近启动无 shim pid → 拉起宽限期内）。
-    fn seed_running_agent(runtime_dir: &Path, home_id: &str, agent_id: &str) {
+    /// `interactive` 决定最近 exec 的 mode（KTD4：终端计数的数据源）。
+    fn seed_running_agent(runtime_dir: &Path, home_id: &str, agent_id: &str, interactive: bool) {
         let dir = runtime_dir.join("agents").join(home_id).join(agent_id);
         std::fs::create_dir_all(&dir).expect("create agent dir");
         let record = serde_json::json!({
@@ -387,6 +443,7 @@ mod tests {
                 "binaryArgs": [],
                 "pid": null,
                 "processStartId": null,
+                "mode": if interactive { "interactive" } else { "headless" },
             }],
         });
         std::fs::write(dir.join("agent.json"), record.to_string()).expect("write agent.json");
@@ -397,7 +454,7 @@ mod tests {
     #[test]
     fn session_counts_count_undeclared_home_and_split_terminal_capability() {
         let runtime = tempfile::tempdir().expect("tempdir");
-        seed_running_agent(runtime.path(), "h_x", "agent-1");
+        seed_running_agent(runtime.path(), "h_x", "agent-1", false);
         // 另一个 home 只有目录、没有任何 agent
         std::fs::create_dir_all(runtime.path().join("agents/h_g")).expect("create home dir");
 
@@ -414,8 +471,11 @@ mod tests {
         assert_eq!(homes.len(), 2, "{value}");
 
         let h_x = homes.iter().find(|h| h["homeId"] == "h_x").expect("h_x");
-        assert_eq!(h_x["others"], 1, "宽限期内的运行中 exec 计 1：{h_x}");
-        assert_eq!(h_x["terminals"], 0, "交互式在 U4 前恒为 0");
+        assert_eq!(
+            h_x["others"], 1,
+            "宽限期内的运行中 headless exec 计 1：{h_x}"
+        );
+        assert_eq!(h_x["terminals"], 0);
         assert_eq!(h_x["terminalCapable"], true, "普通 workspace 根可开终端");
 
         let h_g = homes.iter().find(|h| h["homeId"] == "h_g").expect("h_g");
@@ -431,6 +491,45 @@ mod tests {
         let h_x = list.iter().find(|h| h["homeId"] == "h_x").expect("h_x");
         assert_eq!(h_x["others"], 1, "未声明的 home 也能计数：{undeclared}");
         assert_eq!(h_x["terminalCapable"], false, "无法判定 kind → fail-closed");
+    }
+
+    /// KTD4/U4：交互式 exec 计入 `terminals` 而不是 `others`（R2 角标与
+    /// R32/R33 的移除确认都以它为准）。
+    #[test]
+    fn session_counts_split_terminals_from_headless_by_mode() {
+        let runtime = tempfile::tempdir().expect("tempdir");
+        seed_running_agent(runtime.path(), "h_x", "agent-t1", true);
+        seed_running_agent(runtime.path(), "h_x", "agent-t2", true);
+        seed_running_agent(runtime.path(), "h_x", "agent-h1", false);
+        // 旧记录（无 mode 字段）：serde default = headless，计入 others
+        let legacy = runtime.path().join("agents/h_x/agent-old");
+        std::fs::create_dir_all(&legacy).expect("create agent dir");
+        std::fs::write(
+            legacy.join("agent.json"),
+            serde_json::json!({
+                "id": "agent-old", "displayName": "Agent 0", "harness": "omp",
+                "status": "running", "attachment": "none", "lastExecId": "exec-1",
+                "execs": [{
+                    "execId": "exec-1", "startedAt": omt_exec::agents::now_epoch_ms(),
+                    "binaryArgs": [],
+                }],
+            })
+            .to_string(),
+        )
+        .expect("write legacy agent.json");
+
+        let value = session_counts_value(
+            &handshake(&[("h_x", "workspace", "/tmp/ws1/.omt")]),
+            &known(&[]),
+            runtime.path(),
+            None,
+        );
+        let h_x = &value["homes"][0];
+        assert_eq!(h_x["terminals"], 2, "{value}");
+        assert_eq!(
+            h_x["others"], 2,
+            "1 个 headless + 1 个无 mode 字段的旧记录：{value}"
+        );
     }
 
     /// F-TERM-20：从未派发过（没有 agents 目录）的工作区也要有条目——只在

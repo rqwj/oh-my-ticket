@@ -11,6 +11,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import type { AgentRecord, OmtNode, SavedFilters } from './types'
+import { OMT_NODE_MIME } from './dropPayload'
 import { STATUS_COLORS } from './types'
 import { bindingViewsForNodes, nodesById, type NodeBindingView } from './store'
 import { agentDisplayName } from './agentUi'
@@ -89,6 +90,20 @@ function matches(node: OmtNode, filters: SavedFilters): boolean {
   return true
 }
 
+/** F-TERM-168：折叠时按钮的「有筛选在生效」标记判定——只看**被折叠
+ * 隐藏**的维度（类型/状态/Archived/排序）：数组显式设置、showArchived、
+ * sortOrder 显式。搜索词不算——搜索框折叠时仍显示，原因看得见。 */
+function hasHiddenActiveFilters(
+  filters: { types?: string[]; statuses?: string[]; showArchived?: boolean; sortOrder?: string },
+): boolean {
+  return Boolean(
+    filters.types?.length
+      || filters.statuses?.length
+      || filters.showArchived
+      || filters.sortOrder,
+  )
+}
+
 function sortSiblings(nodes: OmtNode[], sortOrder?: string): OmtNode[] {
   if (sortOrder === 'priority-desc') return [...nodes].sort((a, b) => b.priority - a.priority)
   if (sortOrder === 'priority-asc') return [...nodes].sort((a, b) => a.priority - b.priority)
@@ -140,6 +155,14 @@ function NodeRow({ node, depth, filters, selectedId, collapsed, views, onToggle,
       <div
         className={`tree-row${selectedId === node.id ? ' selected' : ''}`}
         style={{ paddingLeft: 6 + depth * 18 }}
+        // U9/KTD16：ticket 可拖进终端（自定义载荷 + text/plain 兜底）；
+        // 拖放从不提交输入（bracketed paste 由投放侧组装）
+        draggable={node.type === 'ticket' || node.type === 'subticket'}
+        onDragStart={event => {
+          if (node.type !== 'ticket' && node.type !== 'subticket') return
+          event.dataTransfer.setData(OMT_NODE_MIME, JSON.stringify({ id: node.id, title: node.title }))
+          event.dataTransfer.setData('text/plain', node.id)
+        }}
         onClick={() => onSelect(node.id)}
       >
         <span
@@ -185,6 +208,8 @@ function toggleInList<T>(list: T[] | undefined, value: T, all: readonly T[]): T[
 }
 
 export function TreePanel({ nodes, filters, recentIds, selectedId, bindings = {}, agents = [], bindingsDegraded = false, onSelect, onFilters, onCreateNode }: Props) {
+  // F-TERM-168：折叠状态下被隐藏维度是否仍有非默认筛选在生效
+  const filterMarker = hasHiddenActiveFilters(filters)
   const [query, setQuery] = useState(filters.query ?? '')
   // 新建子节点表单（U14 验收诉求）：父节点 = 当前选中（无选中 = 根 → epic）
   const [createOpen, setCreateOpen] = useState(false)
@@ -241,34 +266,50 @@ export function TreePanel({ nodes, filters, recentIds, selectedId, bindings = {}
             onFilters({ query: e.target.value })
           }}
         />
+        {/* F-TERM-168：筛选面板折叠——折叠时隐藏类型/状态/Archived/排序，
+            只留搜索框、新建、# ID、P0–P3；被隐藏的筛选仍生效（matches 照常
+            消费 filters），有非默认筛选时按钮带 ● 标记（否则用户看不出
+            列表为什么变少）。状态随 filter bag 持久化。 */}
+        <button
+          className={`chip filters-collapse${filters.collapsed ? '' : ' active'}`}
+          aria-expanded={!filters.collapsed}
+          title={filters.collapsed ? '展开筛选（类型 / 状态 / Archived / 排序）' : '折叠筛选——只留搜索、新建、# ID 与优先级；已设置的筛选继续生效'}
+          onClick={() => onFilters({ collapsed: !filters.collapsed })}
+        >
+          筛选{filters.collapsed ? (filterMarker ? ' ●' : ' ▸') : ' ▾'}
+        </button>
         <div className="chip-row">
-          {Object.entries(TYPE_META).map(([type, meta]) => {
-            const active = !filters.types?.length || filters.types.includes(type)
-            return (
-              <button
-                key={type}
-                className={`chip type-chip${active ? ' active' : ''}`}
-                onClick={() => onFilters({ types: toggleInList(filters.types, type, Object.keys(TYPE_META)) })}
-              >
-                <span className="type-badge mini" style={{ background: meta.color }}>{meta.badge}</span>
-              </button>
-            )
-          })}
-          <span className="chip-sep" />
-          {STATUS_ORDER.map(status => {
-            const active = !filters.statuses?.length || filters.statuses.includes(status)
-            return (
-              <button
-                key={status}
-                className={`chip status-chip${active ? ' active' : ''}`}
-                onClick={() => onFilters({ statuses: toggleInList(filters.statuses, status, STATUS_ORDER) })}
-              >
-                <span className="status-dot" style={{ background: STATUS_COLORS[status] }} />
-                {STATUS_LABEL[status]}
-              </button>
-            )
-          })}
-          <span className="chip-sep" />
+          {!filters.collapsed && (
+            <>
+              {Object.entries(TYPE_META).map(([type, meta]) => {
+                const active = !filters.types?.length || filters.types.includes(type)
+                return (
+                  <button
+                    key={type}
+                    className={`chip type-chip${active ? ' active' : ''}`}
+                    onClick={() => onFilters({ types: toggleInList(filters.types, type, Object.keys(TYPE_META)) })}
+                  >
+                    <span className="type-badge mini" style={{ background: meta.color }}>{meta.badge}</span>
+                  </button>
+                )
+              })}
+              <span className="chip-sep" />
+              {STATUS_ORDER.map(status => {
+                const active = !filters.statuses?.length || filters.statuses.includes(status)
+                return (
+                  <button
+                    key={status}
+                    className={`chip status-chip${active ? ' active' : ''}`}
+                    onClick={() => onFilters({ statuses: toggleInList(filters.statuses, status, STATUS_ORDER) })}
+                  >
+                    <span className="status-dot" style={{ background: STATUS_COLORS[status] }} />
+                    {STATUS_LABEL[status]}
+                  </button>
+                )
+              })}
+              <span className="chip-sep" />
+            </>
+          )}
           {PRIORITIES.map(priority => {
             const active = !filters.priorities?.length || filters.priorities.includes(priority)
             return (
@@ -281,13 +322,17 @@ export function TreePanel({ nodes, filters, recentIds, selectedId, bindings = {}
               </button>
             )
           })}
-          <span className="chip-sep" />
-          <button
-            className={`chip${filters.showArchived ? ' active' : ''}`}
-            onClick={() => onFilters({ showArchived: !filters.showArchived })}
-          >
-            🗃 Archived
-          </button>
+          {!filters.collapsed && (
+            <>
+              <span className="chip-sep" />
+              <button
+                className={`chip${filters.showArchived ? ' active' : ''}`}
+                onClick={() => onFilters({ showArchived: !filters.showArchived })}
+              >
+                🗃 Archived
+              </button>
+            </>
+          )}
         </div>
         <div className="chip-row">
           <button
@@ -371,16 +416,20 @@ export function TreePanel({ nodes, filters, recentIds, selectedId, bindings = {}
           >
             # ID
           </button>
-          <span className="chip-sep" />
-          {SORTS.map(sort => (
-            <button
-              key={sort.key}
-              className={`chip${(filters.sortOrder ?? 'none') === sort.key ? ' active' : ''}`}
-              onClick={() => onFilters({ sortOrder: sort.key === 'none' ? undefined : sort.key })}
-            >
-              {sort.label}
-            </button>
-          ))}
+          {!filters.collapsed && (
+            <>
+              <span className="chip-sep" />
+              {SORTS.map(sort => (
+                <button
+                  key={sort.key}
+                  className={`chip${(filters.sortOrder ?? 'none') === sort.key ? ' active' : ''}`}
+                  onClick={() => onFilters({ sortOrder: sort.key === 'none' ? undefined : sort.key })}
+                >
+                  {sort.label}
+                </button>
+              ))}
+            </>
+          )}
         </div>
       </div>
       {recentNodes.length > 0 && (
