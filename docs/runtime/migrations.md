@@ -1,5 +1,9 @@
 # 迁移指南（migrations）
 
+## GitHub 关联（选择性升级 v5）
+
+首次确认项目配置或重建索引时应用 GitHub 标记，才会启用 v5 的关联表。普通 v4 工作区不因查询状态自动升级。旧版 v0.7.0 无法保护这些票，会拒绝打开 v5。停用与解绑均保留 v5。回退请使用升级前的完整副本，不能直接修改 `user_version`。操作步骤见[独立试用与回退](github.md#首次试用)。
+
 ## 从 pre-daemon 时代（ts-bridge 直接读写 home）
 
 1. `omt doctor <home>` 看 cohorts：`tsBridgeMarkers`（live/stale）、

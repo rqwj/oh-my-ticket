@@ -1,0 +1,150 @@
+# 用 GitHub Issue 建票与本地派工
+
+本文对应开发分支的 CLI、Tauri 和 NSH。已发布的 v0.7.0 尚无这些入口。首次试用请用独立副本、独立工单库和独立运行目录。不要用开发版打开日常工作的工单库。
+
+| 想做的事 | 从哪里开始 | 什么时候启动 Agent |
+| --- | --- | --- |
+| 把一个 Issue 加入 OMT，或关联已有 Ticket | GitHub → 导入 Issue | 导入、刷新、解绑都不会启动 |
+| 让 Pi 处理已关联的单张票 | 票内的 GitHub 派工，或 GitHub → 关联票 | 本机核对本次目标、文件、验收脚本、模型和期限，点「确认并运行」 |
+| 从开放的 `omt:ready` Issue 挑一件事做 | GitHub → 收件箱 → 读取收件箱 | 点「确认并运行」后新建或复用一张票，登记专用 Run 和一次尝试 |
+| 找到上一次执行或要求停止 | GitHub → 派工记录 | 查看或停止不会启动新的尝试 |
+
+只有本机操作员能确认。GitHub 连接器使用本机已登录的 `gh`，只向 GitHub.com 发起读取请求。没有后台抓取、评论指令、Webhook、远程派工或 GitHub 回写。MCP、DSH 和常规批量运行都不能代替本机确认。
+
+## 首次试用
+
+1. 同次编译开发版 CLI 和 daemon。运行开发桌面时也要使用同一源码的 sidecar。开发分支仍显示 `0.7.0`，请按可执行文件路径区分版本。
+2. 准备一份独立的 Git 仓库副本，一开始就把工单放在这份副本的 `.omt` 下。需要先有 Epic 和下属 Story 或 Substory。全局工单库支持导入，派工还要求当前工作区恰好是所选 Git 根目录下的 `.omt`。
+3. 在终端通过 `gh auth status --hostname github.com` 检查已保存的登录配置和仓库读权限。连接器不会转交环境变量里的 `GH_TOKEN` 或 `GITHUB_TOKEN`。不要把 token 放在 URL、任务、文件、启动参数或配置表单里。
+4. 在 GitHub → 项目填写 `owner/repo`、默认父项和代码根目录的绝对路径。核对仓库、可见性、工单库及代码路径后再启用。OMT 不会猜测这些目录与 Git 远端的对应关系。
+5. 要派工时，在 Harnesses 中启用可信、已登录的 Pi，确保程序位于仓库外且能解析到绝对路径。此流程要求没有附加参数和自定义环境。适用本机执行策略，包括允许 CLI、允许 Pi、并发上限和时限。GitHub 入口只实现 macOS 的受限补丁流程，依赖 `/usr/bin/git`、`/usr/bin/sandbox-exec` 与 `/bin/sh`。
+
+**兼容性**　启用项目会把这个工单库升级到数据格式 v5。重建索引时应用已有的 GitHub 关联标记也可能启用 v5。未启用且没有标记的 v4 库只读查询后仍为 v4。v0.7.0 拒绝打开 v5，停用项目或解绑都不会降级。若必须复用已有库，先退出使用它的客户端，停止对应 daemon，备份完整工单库和运行目录。回退使用独立旧库或恢复升级前的一致备份，保留新库和证据供比对。不要手改 SQLite 版本号。详见[配置解析](config.md)与[迁移指南](migrations.md)。
+
+以下命令使用新建的私有临时目录。示例需要把 `repo` 换成独立的、已受 Git 管理的项目副本。选择**没有现存工单库**的副本，切勿把 `repo` 指到日常工作树。示例中的仓库、票号、路径、回执和编号均需换成实际值。
+
+```sh
+# 从本项目开发源码的根目录开始
+cargo build --locked -p omt-runtime --bin omt --bin omt-daemon
+omt_dev="$PWD/target/debug/omt"
+lab="$(mktemp -d)"
+export OMT_HOME="$lab/global" OMT_RUNTIME_DIR="$lab/run"
+repo="/absolute/path/to/disposable-clone"
+tickets="$repo/.omt"
+mkdir -p "$OMT_HOME" "$OMT_RUNTIME_DIR"
+mkdir "$tickets"  # 此步成功后再继续，若已存在请换用新副本
+"$omt_dev" --home "$tickets" daemon-start
+"$omt_dev" --home "$tickets" create --type epic --title "个人开发"
+"$omt_dev" --home "$tickets" create --type story --parent EPIC-0001 --title "待处理"
+"$omt_dev" --home "$tickets" github configure owner/repo --parent STORY-0001 --code-dir "$repo"
+# 阅读 warning 和 project，将上一步的 receipt 填入下行
+"$omt_dev" --home "$tickets" github configure owner/repo --parent STORY-0001 --code-dir "$repo" --confirm RECEIPT
+```
+
+桌面试用也应从设置了上述两个环境变量的终端启动同批开发构建，再打开该副本的工作区。不要把开发进程连接到稳定版的 socket。在该终端中完成试用后运行 `"$omt_dev" --home "$tickets" daemon-stop`，关闭终端即可结束这些临时环境设置。
+
+## 导入或关联
+
+输入 `owner/repo#42` 或 `https://github.com/owner/repo/issues/42`。核对目标与来源后选择新建或关联。已有绑定会显示原票。每次只执行预览结果中 `action` 对应的一条写入命令。下面用 shell 函数简化命令，只在上面那个终端中有效。
+
+```sh
+omt_issue() { "$omt_dev" --home "$tickets" github "$@"; }
+omt_issue state
+omt_issue preview 'owner/repo#42'
+omt_issue create 'owner/repo#42' --confirm RECEIPT
+
+# 另一个 Issue 关联一张已有票
+omt_issue preview 'owner/repo#43' --ticket TICKET-0002
+omt_issue attach 'owner/repo#43' --ticket TICKET-0002 --confirm RECEIPT
+
+# 核对已关联来源的当前内容和变化项，确认后只更新来源记录
+omt_issue preview --ticket TICKET-0001
+omt_issue accept --ticket TICKET-0001 --confirm RECEIPT
+```
+
+- 自选父项时，给预览和创建都传 `--parent STORY-0002`，与 `--ticket` 二选一。不能直接挂到根或 Epic。PR、其他主机、非法编号和来源冲突均会拒绝。
+- 关联依据本地库、仓库 ID 和 Issue ID，同号的不同仓库互不混淆。重复创建会定位原票或提示重新核对。仓库更名可按身份复核。仓库转移、访问丢失、票文件缺失或标记冲突应先处理来源，避免手工复制标记。
+- 远端标题和正文仅供本次核对。终端可见明文，注意录屏、日志和重定向。数据库保存来源身份、仓库名、编号、开关状态、标签状态、可见性和内容摘要。Markdown 保存不透明标记。新票的公开标题采用仓库与编号，私有来源用通用标题。原票笔记不会因来源刷新被覆盖。
+- `receipt` 用于比较预览与确认时的实际状态。仓库、父项、目标版本或改写内容发生变化时需重新核对。不要把预览输出自动接到确认命令。
+
+## 确认一次派工
+
+**已关联票**可以直接拟定任务，无需标签。**收件箱**手动完整读取开放且带 `omt:ready` 的候选。列表只在完整读取成功后更新，失败会标记为不可用并保留上次成功时间。限流时按重试时间操作。两条路径最终都要求开放的 Issue、一张未归档且未完成的叶子 Ticket，以及无冲突的运行状态。派工不展开子树。
+
+```sh
+# 把这个任务文件保存在仓库外，示例假定两个文件已经提交到 HEAD
+cat > "$lab/task.json" <<'JSON'
+{
+  "goal": "修复计数器从零开始时首次递增的错误，保持其他行为不变",
+  "paths": ["src/counter.js"],
+  "check": "tests/check-counter.sh",
+  "maxDurationSec": 600
+}
+JSON
+
+# 两种入口选一种。已有工单从票号进入
+omt_issue plan --ticket TICKET-0001 --stdin < "$lab/task.json"
+
+# 或先读取收件箱，再用确实位于列表中的 Issue 拟定
+omt_issue inbox owner/repo
+omt_issue plan 'owner/repo#42' --stdin < "$lab/task.json"
+```
+
+核对 `preview` 内的来源、票或父项、Git 基线、任务、文件、验收脚本、模型与时限。预览有效期 10 分钟，daemon 重启后重新拟定。下列命令的 `PREVIEW_ID` 是 `preview.previewId`，确认后同一个值也是 `attempt.attemptId`。
+
+```sh
+# 放弃时只执行这一行
+omt_issue discard PREVIEW_ID
+
+# 决定运行时，在未撤销的预览上执行
+omt_issue run PREVIEW_ID --confirm
+omt_issue status PREVIEW_ID
+
+# 需要停止时
+omt_issue stop PREVIEW_ID --confirm
+omt_issue status PREVIEW_ID
+```
+
+- 从本机用自己的话填写 `goal`，最多 4096 字节。模型可用 `model` 指定，时限为 60–3600 秒且不高于本机策略，默认策略上限 1800 秒。默认最多 4 个并发执行，受本机现有任务占用影响。
+- 使用干净的 Git 根目录。基线只支持常规文件，最多 20,000 个候选树条目和 64 MiB。符号链接、子模块、索引与基线差异、未忽略的新文件或工作树内容不一致都可能阻止派工。工单目录不会进入候选副本。
+- 选 1–12 个已有 UTF-8 文本文件和另一个已提交的 `.sh` 验收脚本，合计最多 256 KiB。按仓库根目录填写字面相对路径，各段使用 ASCII 字母、数字、点、下划线和短横线，不以点或短横线开头。禁止隐藏目录、常见凭据文件、重复路径和通配符。
+- **模型会收到本地目标、选定路径及完整文件内容。** 请先检查这些内容是否允许发给 Pi 所选的模型服务。即使仓库私有，也需要单独判断授权。真实调用可能计费。OMT 不自动转交 Issue 原文、评论、工单笔记、验收脚本或 GitHub 凭据。Pi 使用本机登录，处于无工具、无扩展、无 MCP、无持久会话的提案模式。请使用可信的 Pi 安装和本机配置。
+- Pi 只能返回指定路径的完整替换文本，输出上限 1 MiB。独立检查使用基线脚本，通过 `/bin/sh` 在只读候选树内运行，网络不可用，只能写临时目录。可执行程序来自系统路径 `/usr/bin:/bin`。验收脚本要提前审阅，能够独立运行。依赖下载、写源码树或直接调用本机用户目录中的构建工具不适合此流程。
+
+## 验收、重试与停止
+
+派工使用单成员 Run，关闭桌面窗口不代表撤销。再次打开派工记录或使用 `status` 查询同一编号。桌面列表显示最近 100 条尝试。原始工作树不会被应用补丁，工单不会因为脚本退出码为零而自动完成。
+
+| 观察结果 | 处理方式 |
+| --- | --- |
+| `queued` / `running` / `reported` | 分别对应排队、执行和已收到候选。需要等待独立验收。重发同一个确认只会返回原尝试或拒绝过期操作 |
+| `verified` | 查看 `attempt.evidence`、`attempt.candidateHash` 和 `patchPath`。先人工审查。若文件缺失或摘要不一致，显示 `patchUnavailable`，不要应用 |
+| `failed` / `verificationFailed` | 区分执行失败与验收失败，查看原因及退出码。排查后在原票上重新拟定，再次确认才会新建尝试 |
+| `stopping` / `stopped` | 前者仅表示已撤销接纳，后者表示已确认停止。停止动作根据受管执行身份核对进程 |
+| `unknown` | 无法证明原执行是否结束。按同一编号复查、核对执行记录并保留工单库和运行目录，不会自动补发。无法确认时不得删除状态来强制重试 |
+
+核对补丁时先切到原项目目录，比较实际 HEAD 与 `attempt.preview.base`，比较摘要与本次 `candidateHash`。将 `patch_path` 设为本次 `status` 返回的 `patchPath`。以下命令只检查补丁。
+
+```sh
+git -C "$repo" rev-parse HEAD
+shasum -a 256 "$patch_path"
+git -C "$repo" apply --stat "$patch_path"
+git -C "$repo" apply --check "$patch_path"
+```
+
+完整补丁和本地目标可能包含私有代码，运行目录也需限制访问。验收通过只代表这份补丁在记录的基线和脚本下通过了本次检查，合入前还需人工审阅差异并运行项目自己的回归测试。
+
+派工会在确认、领取、汇报及验收等关键节点重新读取来源。手动刷新可以更早观察变更。已观察到的关闭、需求变化、来源失联、收件箱任务移除就绪标签等会撤销相应授权。两次读取之间如果发生关闭又重开且最终数据相同，轮询无法还原中间事件。重新打开不会自动派工。
+
+## 停用与解除关联
+
+下列动作可以离线执行。先省略 `--confirm`，核对预览后用相同参数加上 `--confirm RECEIPT`。每一步需要自己的回执。
+
+```sh
+omt_issue disable owner/repo
+omt_issue unlink --ticket TICKET-0001
+# 可选。新标题与正文放在仓库外的 JSON 文件中
+omt_issue localize --ticket TICKET-0001 --stdin < "$lab/rewrite.json"
+```
+
+停用保留项目历史，撤销待执行的授权，执行中的任务需继续查证停止结果。解绑前先处理活动执行。解绑保留原票和笔记，也保留执行限制。恢复关联可在「导入 Issue」中显式选择原票。要转成普通工单，先备份笔记，再用仅含 `title` 和 `body` 两个非空字符串的 JSON 预览并确认改写。确认会替换原有标题和正文。

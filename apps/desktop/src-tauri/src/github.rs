@@ -62,6 +62,8 @@ mod tests {
             json!({"homeId":"h_other","action":"state"}),
             json!({"homeId":"h_open","home":"/tmp/home","action":"state"}),
             json!({"homeId":"h_open","action":"github/confirm"}),
+            json!({"homeId":"h_open","action":"disable","repository":"acme/app","confirm":true}),
+            json!({"homeId":"h_open","action":"localize","nodeId":"TICKET-0001","confirm":true}),
             json!({"homeId":"h_open","action":"verify","proof":"abc"}),
             json!({"homeId":"h_open","action":"stop","confirm":true,"previewId":"0".repeat(24),"pid":1}),
             json!({"homeId":"h_open","action":"run","previewId":"0".repeat(24)}),

@@ -23,11 +23,16 @@ if test -e "$HOME/offline"; then
   printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{"message":"do-not-leak-secret"}'
   exit 1
 fi
+if test "$9" = repos/acme/app/issues/99; then
+  printf 'HTTP/2.0 404 Not Found\r\n\r\n{}'
+  exit 1
+fi
 printf 'HTTP/2.0 200 OK\r\n\r\n'
 case "$9" in
   repos/acme/other) printf '{"id":555,"full_name":"acme/other","private":false}' ;;
   repos/acme/app|repos/acme/renamed) cat "$HOME/repo.json" ;;
   repos/acme/app/issues/42|repos/acme/renamed/issues/42) cat "$HOME/issue.json" ;;
+  repos/acme/app/issues/43) cat "$HOME/pr.json" ;;
   repos/acme/app/issues\?state=open\&labels=omt%3Aready\&per_page=100\&page=1) cat "$HOME/list.json" ;;
   *) exit 2 ;;
 esac
@@ -115,6 +120,15 @@ impl Rig {
         assert!(!out.status.success(), "{args:?}");
         String::from_utf8(out.stderr).unwrap()
     }
+    fn reviewed(&self, args: &[&str]) -> Value {
+        let preview = self.ok(args);
+        let receipt = preview["receipt"]
+            .as_str()
+            .expect("review must return a receipt");
+        let mut confirm = args.to_vec();
+        confirm.extend(["--confirm", receipt]);
+        self.ok(&confirm)
+    }
     fn configure(&self) {
         self.configure_at(self.ctx.dir.path())
     }
@@ -131,7 +145,7 @@ impl Rig {
         let read = self.ok(&args);
         assert!(read["warning"].as_str().unwrap().contains("v5"));
         assert_eq!(self.ok(&["github", "state"])["projects"], json!([]));
-        args.push("--confirm");
+        args.extend(["--confirm", read["receipt"].as_str().unwrap()]);
         self.ok(&args);
     }
     fn requests(&self) -> String {
@@ -208,6 +222,47 @@ fn preview_uses_live_read_only_source_and_guards_confirmation() {
 }
 
 #[test]
+fn configuring_a_project_requires_reviewing_the_same_repository_and_parent() {
+    let rig = Rig::new();
+    let dir = rig.ctx.dir.path().to_str().unwrap();
+    let args = [
+        "github",
+        "configure",
+        "acme/app",
+        "--code-dir",
+        dir,
+        "--parent",
+        "STORY-0001",
+    ];
+    let preview = rig.ok(&args);
+    let mut confirm = args.to_vec();
+    confirm.push("--confirm");
+    rig.fail(&confirm);
+    confirm.push(preview["receipt"].as_str().unwrap());
+    rig.fixture("acme/app", 2, "new identity");
+    rig.fail(&confirm);
+    rig.fixture("acme/app", 1, "restored");
+    rig.ok(&["update", "STORY-0001", "--title", "changed parent"]);
+    rig.fail(&confirm);
+    assert_eq!(rig.ok(&["github", "state"])["projects"], json!([]));
+    rig.reviewed(&args);
+    let old = rig.ok(&["github", "disable", "acme/app"]);
+    let child = rig.ctx.dir.path().join("other-code");
+    fs::create_dir(&child).unwrap();
+    let mut changed = args;
+    changed[4] = child.to_str().unwrap();
+    rig.reviewed(&changed);
+    rig.fail(&[
+        "github",
+        "disable",
+        "acme/app",
+        "--confirm",
+        old["receipt"].as_str().unwrap(),
+    ]);
+    assert_eq!(rig.ok(&["github", "state"])["projects"][0]["enabled"], true);
+}
+
+#[test]
 fn attach_refresh_relink_and_local_rewrite_are_explicit() {
     let rig = Rig::new();
     rig.configure();
@@ -273,8 +328,11 @@ fn attach_refresh_relink_and_local_rewrite_are_explicit() {
     let offline = rig.ctx.dir.path().join("offline");
     fs::write(&offline, []).unwrap();
     let before = rig.requests();
-    let unlink = || rig.ok(&["github", "unlink", "--ticket", id, "--confirm"]);
-    rig.ok(&["github", "unlink", "--ticket", id]);
+    let unlink = || rig.reviewed(&["github", "unlink", "--ticket", id]);
+    let read = rig.ok(&["github", "unlink", "--ticket", id]);
+    let stale = read["receipt"].as_str().unwrap();
+    rig.ok(&["update", id, "--body", "note two amended"]);
+    rig.fail(&["github", "unlink", "--ticket", id, "--confirm", stale]);
     assert_eq!(
         rig.ok(&["github", "state"])["bindings"][0]["detached"],
         false
@@ -284,17 +342,16 @@ fn attach_refresh_relink_and_local_rewrite_are_explicit() {
     assert_eq!(rig.requests(), before);
     fs::remove_file(&offline).unwrap();
     assert_eq!(attach(&preview())["nodeId"], id);
-    rig.ok(&[
+    rig.reviewed(&[
         "github",
         "configure",
         "acme/other",
         "--code-dir",
-        ".",
+        rig.ctx.dir.path().to_str().unwrap(),
         "--parent",
         "STORY-0001",
-        "--confirm",
     ]);
-    rig.ok(&["github", "disable", "acme/app", "--confirm"]);
+    rig.reviewed(&["github", "disable", "acme/app"]);
     let requests = rig.requests();
     rig.fail(&["github", "preview", "acme/renamed#42"]);
     assert_eq!(requests, rig.requests());
@@ -303,21 +360,46 @@ fn attach_refresh_relink_and_local_rewrite_are_explicit() {
         .as_str()
         .unwrap()
         .contains("note two"));
-    let mut child = rig
-        .cmd()
-        .args(["github", "localize", "--ticket", id, "--stdin", "--confirm"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
+    let rewrite = |receipt: Option<&str>, body: &str| {
+        let mut cmd = rig.cmd();
+        cmd.args(["github", "localize", "--ticket", id, "--stdin"]);
+        if let Some(receipt) = receipt {
+            cmd.args(["--confirm", receipt]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"title":"new local title","body":body})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let body = "new local body";
+    let receipt = || {
+        success(rewrite(None, body))["receipt"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let old = receipt();
+    assert!(!rewrite(Some(&old), "different body").status.success());
+    rig.ok(&["update", id, "--body", "concurrent note"]);
+    assert!(!rewrite(Some(&old), body).status.success());
+    assert!(rig.ok(&["show", id])["body"]
+        .as_str()
         .unwrap()
-        .write_all(br#"{"title":"new local title","body":"new local body"}"#)
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+        .contains("concurrent note"));
+    let out = rewrite(Some(&receipt()), body);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("new local body"));
     assert_eq!(success(out)["nodeId"], id);
     assert_eq!(rig.ok(&["github", "state"])["bindings"], json!([]));
@@ -346,7 +428,6 @@ fn rejects_invalid_routes_without_gh_and_suspends_when_identity_or_access_change
         ".",
         "--parent",
         "EPIC-0001",
-        "--confirm",
     ]);
     assert_eq!(version(), 4);
     assert!(rig.requests().is_empty());
@@ -386,7 +467,7 @@ fn rejects_invalid_routes_without_gh_and_suspends_when_identity_or_access_change
     assert!(err.contains("GITHUB_AUTH_REQUIRED"));
     assert!(!err.contains("do-not-leak-secret"));
     let before = rig.requests();
-    rig.ok(&["github", "disable", "acme/app", "--confirm"]);
+    rig.reviewed(&["github", "disable", "acme/app"]);
     rig.fail(&confirmation);
     rig.fail(&["github", "preview", "acme/app#42"]);
     assert_eq!(rig.requests(), before);
@@ -426,6 +507,36 @@ fn labeled(rig: &Rig, ready: bool) {
         json!([pr])
     };
     fs::write(root.join("list.json"), rows.to_string()).unwrap();
+}
+
+#[test]
+fn invalid_new_reference_does_not_suspend_other_inbox_candidates() {
+    let rig = Rig::new();
+    rig.configure();
+    labeled(&rig, true);
+    let snapshot = rig.ok(&["github", "inbox", "acme/app"])["inbox"].clone();
+    let root = rig.ctx.dir.path();
+    let mut pr: Value =
+        serde_json::from_slice(&fs::read(root.join("issue.json")).unwrap()).unwrap();
+    pr["pull_request"] = json!({});
+    pr["number"] = 43.into();
+    pr["html_url"] = "https://github.com/acme/app/pull/43".into();
+    fs::write(root.join("pr.json"), pr.to_string()).unwrap();
+    for (reference, reason) in [
+        ("acme/app#43", "GITHUB_PULL_REQUEST"),
+        ("acme/app#99", "GITHUB_NOT_FOUND"),
+    ] {
+        assert!(rig.fail(&["github", "preview", reference]).contains(reason));
+        assert_eq!(rig.ok(&["github", "state"])["inboxes"][0], snapshot);
+    }
+    // An unexpected response for a known Issue still invalidates the source.
+    pr["number"] = 42.into();
+    fs::write(root.join("issue.json"), pr.to_string()).unwrap();
+    rig.fail(&["github", "preview", "acme/app#42"]);
+    assert_eq!(
+        rig.ok(&["github", "state"])["inboxes"][0]["available"],
+        false
+    );
 }
 
 #[test]
@@ -477,6 +588,10 @@ echo "raw-credential-must-not-persist" >&2
 case "$mode" in
   crash) exit 7 ;;
   wait) touch "$HOME/ready"; sleep 25 ;;
+  restart)
+    touch "$HOME/ready"
+    while test ! -f "$HOME/resume"; do sleep 0.1; done
+    mode=fixed ;;
   extra) printf '{"files":[{"path":"check.sh","content":"exit 0\\n"}]}'; exit 0 ;;
   oversized) /usr/bin/head -c 1500000 /dev/zero; exit 0 ;;
 esac
@@ -788,6 +903,46 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         rig.fail(&["github", "run", &id, "--confirm"]);
         assert_eq!(rig.starts(), 0);
         assert_eq!(rig.ok(&["github", "state"])["attempts"], json!([]));
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn active_shim_reconnects_after_daemon_crash_without_a_second_pi() {
+        struct Shutdown<'a>(&'a Rig);
+        impl Drop for Shutdown<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.cmd().arg("daemon-stop").output();
+            }
+        }
+        let mut rig = setup(true);
+        rig.mode("restart");
+        let id = rig.plan(false);
+        let original = rig.start(&id);
+        let root = rig.ctx.dir.path();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !root.join("ready").is_file() {
+            assert!(Instant::now() < end, "worker did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let old_pid = rig._proc.pid();
+        rig._proc.kill();
+        let _cleanup = Shutdown(&rig);
+        // Let the detached shim find and open the original home by itself.
+        let end = Instant::now() + Duration::from_secs(20);
+        while !Descriptor::read(&rig.ctx.runtime_dir).is_some_and(|d| d.pid != old_pid) {
+            assert!(Instant::now() < end, "shim did not reopen daemon");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let replay = rig.start(&id);
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["attempt"]["execId"], original["attempt"]["execId"]);
+        // Require a heartbeat with the replacement daemon before reporting.
+        std::thread::sleep(Duration::from_millis(1000));
+        rig.until(&id, "running");
+        fs::write(root.join("resume"), []).unwrap();
+        let info = rig.until(&id, "verified");
+        assert_eq!(info["attempt"]["evidence"]["exitCode"], 0);
+        assert_eq!(rig.starts(), 1);
         rig.assert_untouched();
     }
 

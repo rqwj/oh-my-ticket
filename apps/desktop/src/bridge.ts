@@ -581,3 +581,8 @@ export async function desktopSettingsGet(): Promise<DesktopSettingsView> {
 export async function desktopSettingsSet(patch: Partial<DesktopSettings>): Promise<DesktopSettingsView> {
   return invoke<DesktopSettingsView>('desktop_settings_set', { patch })
 }
+
+/** Dedicated native operator. Never forward raw GitHub RPC methods through omt_call. */
+export function githubOperator(params: Record<string, unknown>): Promise<unknown> {
+  return invoke('github_operator', { params })
+}

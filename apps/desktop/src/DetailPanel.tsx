@@ -20,6 +20,7 @@ interface Props {
   onChanged: () => void
   /** U6 (R-B)：运行按钮改开执行弹窗（node/execute 由派发链步骤 ② 承接） */
   onDispatch: (title: string) => void
+  onGitHub?: () => void
 }
 
 interface NodeSummaryWire {
@@ -32,6 +33,7 @@ interface NodeSummaryWire {
 }
 
 interface NodeDetailWire {
+  executionRestricted?: boolean
   node?: (OmtNode & { nodeId?: string; createdAt?: string; updatedAt?: string; path?: string }) | undefined
   parent?: NodeSummaryWire
   children?: NodeSummaryWire[]
@@ -69,7 +71,7 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function DetailPanel({ home, nodeId, onUpdated, onSelect, onChanged, onDispatch }: Props) {
+export function DetailPanel({ home, nodeId, onUpdated, onSelect, onChanged, onDispatch, onGitHub }: Props) {
   const [wire, setWire] = useState<NodeDetailWire | null>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -194,8 +196,14 @@ export function DetailPanel({ home, nodeId, onUpdated, onSelect, onChanged, onDi
       )}
 
       <div className="detail-actions">
-        <button className="chip primary" onClick={() => onDispatch(detail.title)}>Execute</button>
-        <button className="chip" onClick={() => void addToRun()}>Add to run</button>
+        {wire.executionRestricted ? (
+          <button className="chip primary" onClick={onGitHub}>GitHub 派工</button>
+        ) : (
+          <>
+            <button className="chip primary" onClick={() => onDispatch(detail.title)}>Execute</button>
+            <button className="chip" onClick={() => void addToRun()}>Add to run</button>
+          </>
+        )}
         {confirmArchive ? (
           <span className="confirm-group">
             确认归档？

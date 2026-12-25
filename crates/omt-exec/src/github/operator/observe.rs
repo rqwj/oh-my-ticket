@@ -75,7 +75,17 @@ impl Session {
         number: u64,
     ) -> Result<IssuePreview> {
         backoff(state, project)?;
-        let issue = remote::issue(repo, number).map_err(|err| self.unavailable(project, err))?;
+        let issue = remote::issue(repo, number).map_err(|err| {
+            // A rejected new reference says nothing about the availability
+            // of an existing inbox. A missing known source still fails closed.
+            if matches!(err, RemoteError::PullRequest | RemoteError::IssueNotFound)
+                && !known_number(state, &repo.repository_id, number)
+            {
+                remote_error(err)
+            } else {
+                self.unavailable(project, err)
+            }
+        })?;
         if !project.matches(&issue.source) {
             return Err(self.unavailable(project, RemoteError::IdentityChanged));
         }
@@ -101,6 +111,21 @@ impl Session {
         out["issues"] = Value::Array(titles);
         Ok(out)
     }
+}
+
+fn known_number(state: &Value, repository: &str, number: u64) -> bool {
+    let matches = |s: &Value| s["repositoryId"] == repository && s["number"] == number;
+    state["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|b| b["detached"] == false && matches(&b["source"]))
+        || state["inboxes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|b| b["sources"].as_array().into_iter().flatten())
+            .any(matches)
 }
 
 fn read_snapshot(

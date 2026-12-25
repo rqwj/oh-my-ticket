@@ -12,9 +12,10 @@ interface Props {
   runs: RunSummary[]
   fetchRun: (runId: string) => Promise<RunDetail>
   onChanged: () => void
+  onGitHub?: () => void
 }
 
-export function RunsPanel({ home, runs, fetchRun, onChanged }: Props) {
+export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) {
   const [detail, setDetail] = useState<RunDetail | null>(null)
   const [banner, setBanner] = useState<string | null>(null)
   const [confirming, setConfirming] = useState<string | null>(null)
@@ -101,7 +102,9 @@ export function RunsPanel({ home, runs, fetchRun, onChanged }: Props) {
       {detail && (
         <div className="run-detail">
           <div className="run-actions">
-            {['pause', 'resume', 'cancel'].map(action =>
+            {detail.executionRestricted ? (
+              <button className="chip" onClick={onGitHub}>查看 GitHub 派工记录</button>
+            ) : ['pause', 'resume', 'cancel'].map(action =>
               confirming === action ? (
                 <span key={action} className="confirm-group">
                   确认 {action}？
@@ -124,7 +127,7 @@ export function RunsPanel({ home, runs, fetchRun, onChanged }: Props) {
                 <tr key={item.nodeId} className={item.stalled ? 'stalled-row' : ''}>
                   <td><span className="node-id">{item.nodeId}</span>{item.title ? ` ${item.title}` : ''}</td>
                   <td>
-                    {item.state === 'awaiting_confirmation' ? (
+                    {!detail.executionRestricted && item.state === 'awaiting_confirmation' ? (
                       // U14 信任门：agent 绕过 run/report 的完成主张，需人工
                       // 裁决——确认（report done）或打回（ticket 重开→interrupted）
                       <span className="trust-gate-cell">

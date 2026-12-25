@@ -2307,6 +2307,7 @@ export function useTreeStore() {
     dismissRailNotice,
     refreshHomes,
     refreshNodes,
+    refreshRuns,
     // ── U5：agents / transcript 切片 ─────────────────────────────────────
     refreshAgents,
     selectAgent,

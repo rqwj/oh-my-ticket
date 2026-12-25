@@ -86,15 +86,14 @@ pub(super) fn parse(globals: &GlobalArgs, argv: &[String]) -> CliResult<Value> {
         if request.get(key).is_some() {
             return Err(usage_err("github: 参数重复"));
         }
-        request[key] =
-            if key == "confirm" && !matches!(action.as_str(), "create" | "attach" | "accept") {
-                Value::Bool(true)
-            } else {
-                json!(args
-                    .next()
-                    .filter(|value| !value.starts_with("--"))
-                    .ok_or_else(|| usage_err("github: 缺少参数值"))?)
-            };
+        request[key] = if key == "confirm" && matches!(action.as_str(), "run" | "stop") {
+            Value::Bool(true)
+        } else {
+            json!(args
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| usage_err("github: 缺少参数值"))?)
+        };
     }
     if action == "plan" {
         if !stdin {

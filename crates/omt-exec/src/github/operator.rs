@@ -55,7 +55,7 @@ pub fn validate_request(args: &Value) -> Result<&str> {
             return Err(invalid("GitHub 操作参数无效"));
         }
         if key == "confirm" {
-            if matches!(action, "create" | "accept" | "attach") {
+            if !matches!(action, "run" | "stop") {
                 let value = required(args, key)?;
                 if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(invalid("需要预览返回的 receipt"));
@@ -108,6 +108,24 @@ pub fn validate_request(args: &Value) -> Result<&str> {
         required(args, "previewId")?;
     }
     Ok(action)
+}
+
+// A receipt binds a confirmation to a fresh reading of the reviewed values.
+// It is not a credential. Daemon-side revision and identity checks still apply.
+fn receipt(params: &Value, target: &Value) -> Result<String> {
+    let frozen = serde_json::to_vec(&(params, target)).map_err(|_| conflict("无法计算预览版本"))?;
+    Ok(format!("{:x}", Sha256::digest(frozen)))
+}
+
+fn reviewed(args: &Value, mut preview: Value, receipt: String) -> Result<Option<Value>> {
+    if let Some(submitted) = args.get("confirm") {
+        if submitted != &receipt {
+            return Err(conflict("项目、工单或内容已变化，请重新核对"));
+        }
+        return Ok(None);
+    }
+    preview["receipt"] = json!(receipt);
+    Ok(Some(preview))
 }
 
 pub(super) struct Session {
@@ -179,10 +197,14 @@ impl Session {
 
     fn configure(&mut self, args: &Value, state: &Value, enabled: bool) -> Result<Value> {
         let name = required(args, "repository")?;
-        let (repo, parent, dir) = if enabled {
+        let (repo, parent, dir, target) = if enabled {
             let parent = required(args, "parentId")?;
-            self.target(parent, true)?;
-            let path = PathBuf::from(required(args, "codeDir")?)
+            let target = self.target(parent, true)?;
+            let requested = PathBuf::from(required(args, "codeDir")?);
+            if !requested.is_absolute() {
+                return Err(invalid("请选择代码目录的绝对路径"));
+            }
+            let path = requested
                 .canonicalize()
                 .map_err(|_| invalid("请选择已有代码目录"))?;
             if !path.is_dir() {
@@ -195,6 +217,7 @@ impl Session {
                 remote::repository(name).map_err(remote_error)?,
                 parent.to_owned(),
                 dir.to_owned(),
+                target,
             )
         } else {
             // Turning the integration off must not require a working credential.
@@ -202,7 +225,7 @@ impl Session {
                 .into_iter()
                 .find(|p| p.repository.full_name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| invalid("未配置这个项目"))?;
-            (old.repository, old.parent_id, old.code_dir)
+            (old.repository, old.parent_id, old.code_dir, Value::Null)
         };
         let old = projects(state)?
             .into_iter()
@@ -211,9 +234,10 @@ impl Session {
         if let Some(p) = old {
             params["expectedRevision"] = json!(p.revision);
         }
-        if args["confirm"] != true {
-            return Ok(json!({"action":args["action"],"project":params,
-                "warning":if enabled {"仅从 GitHub.com 读取。确认后工作区将升级到 v5，旧版本无法打开。"}else{"停用后保留历史记录，工作区仍使用 v5。"}}));
+        let preview = json!({"action":args["action"],"project":params,
+                "warning":if enabled {"仅从 GitHub.com 读取。确认后工作区将升级到 v5，旧版本无法打开。"}else{"停用后保留历史记录，工作区仍使用 v5。"}});
+        if let Some(reply) = reviewed(args, preview, receipt(&params, &target)?)? {
+            return Ok(reply);
         }
         self.rpc("github/configure", params)
     }
@@ -233,11 +257,10 @@ impl Session {
             params["title"] = json!(required(args, "title")?);
             params["body"] = json!(required(args, "body")?);
         }
-        if args["confirm"] != true {
-            return Ok(
-                json!({"homeId":self.home_id,"action":args["action"],"nodeId":id,"binding":binding,
-                "warning":if localize{"将覆盖本地标题和正文，并解除派工限制。"}else{"解绑保留工单和笔记。转为普通工单需另行确认改写。"}}),
-            );
+        let preview = json!({"homeId":self.home_id,"action":args["action"],"nodeId":id,"binding":binding,
+                "warning":if localize{"将覆盖本地标题和正文，并解除派工限制。"}else{"解绑保留工单和笔记。转为普通工单需另行确认改写。"}});
+        if let Some(reply) = reviewed(args, preview, receipt(&params, binding)?)? {
+            return Ok(reply);
         }
         self.rpc("github/link", params)
     }
@@ -403,9 +426,7 @@ impl Session {
         params["action"] = json!(action);
         // A receipt is only a comparison against a fresh preview. Never trust
         // a renderer-supplied source, remote payload or target revision.
-        let frozen =
-            serde_json::to_vec(&(&params, &target)).map_err(|_| conflict("无法计算预览版本"))?;
-        let receipt = format!("{:x}", Sha256::digest(frozen));
+        let receipt = receipt(&params, &target)?;
         if args["action"] == "preview" {
             return Ok(
                 json!({"homeId":self.home_id,"action":action,"project":project,

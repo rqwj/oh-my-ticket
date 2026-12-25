@@ -68,6 +68,10 @@ DSH 插件启用后，完整 OMT 操作规范默认写入系统提示，不必�
 - **祖先激活**：ticket 开工（置 in_progress 或 claim 成功）自动点亮仍为 open 的
   祖先链；done/blocked/skipped 祖先永不重开，归档祖先静默跳过
 
+### 通过 GitHub Issue 建票与派工（开发分支）
+
+在 CLI、Tauri 或 NSH 中预览 Issue、创建或关联 Ticket。可以在已关联票或 `omt:ready` 收件箱中拟定任务，本机确认后由 Pi 生成补丁，独立脚本检查通过后由本人复核。此功能尚未包含在 v0.7.0 中。启用项目会升级工单库格式，试用前请阅读[隔离配置和回退说明](docs/runtime/github.md)。
+
 ### 桌面端 Codex 主控
 
 在桌面端启用 Codex 后，可从工作区打开交互主控终端。主控能用 OMT 工具派发子 agent、读取执行输出并停止自己派发的任务。会话恢复会沿用同一 agent 的子任务归属。真实 Codex/Pi 的派发、恢复、停止和权限限额已通过 [U19 验收](docs/plans/2026-11-19-u19-work-progress.md)。Codex worker 和接管尚未开放；本轮不包含真实 Claude 验收。配置和故障处理见[运行手册](docs/runtime/operations.md#codex-主控验收)。

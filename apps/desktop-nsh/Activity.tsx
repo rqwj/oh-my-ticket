@@ -61,6 +61,9 @@ export function Runs(props: { s: Store }) {
               <Text style={mono}>{current().runId + '  /  ' + current().status}</Text>
               <Text style={title}>{current().title || current().runId}</Text>
               <View style={wrap}>
+                {s.run()?.executionRestricted && (
+                  <Button label="查看 GitHub 派工记录" on={() => s.act(() => s.navigate('GitHub', 'history'))} />
+                )}
                 {(s.run()?.allowedControls ?? []).map((key) => (
                   <Button
                     label={controls[key]}

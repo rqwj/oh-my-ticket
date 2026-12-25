@@ -44,6 +44,9 @@ pub enum RemoteError {
     Authentication,
     Forbidden,
     NotFound,
+    /// The project identity was just checked. Only the numbered resource
+    /// is missing, so a typo need not invalidate an unrelated assignment.
+    IssueNotFound,
     RateLimited {
         retry_after_seconds: Option<u64>,
         reset_at: Option<u64>,
@@ -63,7 +66,7 @@ impl RemoteError {
             Self::InvalidResponse => "GITHUB_INVALID_RESPONSE",
             Self::Authentication => "GITHUB_AUTH_REQUIRED",
             Self::Forbidden => "GITHUB_FORBIDDEN",
-            Self::NotFound => "GITHUB_NOT_FOUND",
+            Self::NotFound | Self::IssueNotFound => "GITHUB_NOT_FOUND",
             Self::RateLimited { .. } => "GITHUB_RATE_LIMITED",
             Self::IdentityChanged => "GITHUB_IDENTITY_CHANGED",
             Self::PullRequest => "GITHUB_PULL_REQUEST",
@@ -85,7 +88,7 @@ impl fmt::Display for RemoteError {
                 ..
             } => write!(f, " (reset at Unix time {unix})"),
             Self::RateLimited { .. } => f.write_str(" (retry after at least 60s)"),
-            Self::NotFound => f.write_str(" (unavailable or not visible)"),
+            Self::NotFound | Self::IssueNotFound => f.write_str(" (unavailable or not visible)"),
             _ => Ok(()),
         }
     }
@@ -161,7 +164,13 @@ impl<F: FnMut(&str) -> Result<Response, RemoteError>> Client<F> {
             return Err(RemoteError::InvalidInput);
         }
         let repo = self.current(repo)?;
-        let res = (self.0)(&format!("repos/{}/issues/{number}", repo.full_name))?;
+        let res =
+            (self.0)(&format!("repos/{}/issues/{number}", repo.full_name)).map_err(
+                |e| match e {
+                    RemoteError::NotFound => RemoteError::IssueNotFound,
+                    e => e,
+                },
+            )?;
         let row: ApiIssue = res.json()?;
         if row.number != number {
             return Err(RemoteError::IdentityChanged);

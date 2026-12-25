@@ -4,6 +4,7 @@
 |------|------|
 | [architecture.md](architecture.md) | 进程拓扑、crate 分层、关键不变式、各 surface 角色 |
 | [config.md](config.md) | 配置解析契约（优先级/多端同 dir/descriptor 不变式/KTD7 覆盖序） |
+| [github.md](github.md) | GitHub.com 只读导入、关联、收件箱、本机确认派工与补丁验收 |
 | [protocol.md](protocol.md) | 握手与 features、home/declare、bag 键作用域、homes 新鲜度、事件流、MCP 面 |
 | [distribution.md](distribution.md) | 版本/tag 契约、归档布局、install.sh/brew/npm 渠道、签名与供应链、RELEASE CHECKLIST |
 | [compatibility.md](compatibility.md) | 三套版本号关系（KTD1）、版本漂移行为、平台支持声明、corpus 处置 |

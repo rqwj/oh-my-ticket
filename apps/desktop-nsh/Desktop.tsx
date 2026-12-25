@@ -7,14 +7,16 @@ import { Agents, Launch, Runs } from './Activity'
 import { Icon, type IconName } from './Icon'
 import { Settings } from './Settings'
 import { Tickets } from './Tickets'
+import { GitHub } from './GitHub'
 import { createStore, homeName, type Page, type Store } from './store'
 import { Button, caption, Empty, Field, ink, muted, row, rule, title } from './ui'
 
-const pages: Page[] = ['工单', '运行批次', 'Agents', '设置']
+const pages: Page[] = ['工单', '运行批次', 'Agents', 'GitHub', '设置']
 const icons: Record<Page, IconName> = {
   工单: 'tickets',
   运行批次: 'runs',
   Agents: 'agents',
+  GitHub: 'branch',
   设置: 'settings',
 }
 
@@ -31,7 +33,7 @@ function Sidebar(props: { s: Store }) {
       {pages.map((page, i) => (
         <View
           role="button"
-          testID={'nav-' + i}
+          testID={page === 'GitHub' ? 'nav-github' : page === '设置' ? 'nav-3' : 'nav-' + i}
           onPress={() => s.act(() => s.navigate(page))}
           style={{
             ...row,
@@ -167,11 +169,11 @@ export function Desktop(p: { call: Call }) {
             <Text style={{ ...caption, color: theme().accent }}>临时演示 · Pi 为模拟工具</Text>
           )}
           {s.busy() && <Text style={{ ...caption, color: theme().accent }}>处理中…</Text>}
-          <Button
+          {s.page() !== 'GitHub' && <Button
             label="刷新"
             disabled={s.busy() || !!s.editor() || !!s.terminal()}
             on={() => s.act(s.home() ? s.refresh : () => s.connect())}
-          />
+          />}
           {s.page() === '工单' && (
             <Button
               label="＋ 新建"
@@ -250,6 +252,8 @@ export function Desktop(p: { call: Call }) {
           <Runs s={s} />
         ) : s.page() === 'Agents' ? (
           <Agents s={s} />
+        ) : s.page() === 'GitHub' ? (
+          <GitHub s={s} call={p.call} />
         ) : s.settings() ? (
           <Settings s={s} />
         ) : (

@@ -57,17 +57,17 @@ ONLINE VERBS (connect to the serving daemon; enrollment is persisted at
 
 GITHUB (explicit --home PATH|ID, local operator only, reads via gh on github.com):
   github state
-  github configure OWNER/REPO --parent STORY_ID --code-dir DIR [--confirm]
+  github configure OWNER/REPO --parent STORY_ID --code-dir DIR [--confirm RECEIPT]
       Confirmation opts this home into schema v5. Older versions cannot open it.
-  github disable OWNER/REPO [--confirm]
+  github disable OWNER/REPO [--confirm RECEIPT]
   github preview OWNER/REPO#42 [--parent STORY_ID | --ticket TICKET_ID]
   github preview --ticket TICKET_ID
       A GitHub.com Issue URL also works. Check the action and receipt, then use:
   github create OWNER/REPO#42 [--parent STORY_ID] --confirm RECEIPT
   github attach OWNER/REPO#42 --ticket TICKET_ID --confirm RECEIPT
   github accept --ticket TICKET_ID --confirm RECEIPT
-  github unlink --ticket TICKET_ID [--confirm]
-  github localize --ticket TICKET_ID --stdin [--confirm]   (JSON title and body)
+  github unlink --ticket TICKET_ID [--confirm RECEIPT]
+  github localize --ticket TICKET_ID --stdin [--confirm RECEIPT]   (JSON title and body)
   github inbox OWNER/REPO            (manual read of open Issues labeled omt:ready)
   github plan OWNER/REPO#42 --stdin  (or: plan --ticket TICKET_ID --stdin)
       JSON: goal, paths, check, maxDurationSec and optional model. Pi, patch only.

@@ -21,7 +21,7 @@ import type {
 } from '../../packages/client-ts/src/generated/commands'
 import type { Call } from './bridge'
 
-export type Page = '工单' | '运行批次' | 'Agents' | '设置'
+export type Page = '工单' | '运行批次' | 'Agents' | 'GitHub' | '设置'
 interface Session {
   sample?: boolean
   homes: HomeInfo[]
@@ -142,6 +142,7 @@ export function createStore(call: Call) {
   const known = signal<ListKnownHomesResult['homes']>([])
   const home = signal<HomeInfo>()
   const page = signal<Page>('工单')
+  const githubEntry = signal<'links' | 'history'>()
   const busy = signal(false)
   const error = signal('')
   const note = signal('')
@@ -301,6 +302,7 @@ export function createStore(call: Call) {
       editor() ||
       launch() ||
       page() === '设置' ||
+      page() === 'GitHub' ||
       error()
     )
       return
@@ -321,11 +323,12 @@ export function createStore(call: Call) {
       await call('terminal/detach')
     }
   }
-  async function navigate(next: Page) {
+  async function navigate(next: Page, entry?: 'links' | 'history') {
     await detach()
     editor.set(undefined)
     launch.set(undefined)
     adding.set(false)
+    githubEntry.set(entry)
     page.set(next)
     await refresh()
   }
@@ -486,6 +489,7 @@ export function createStore(call: Call) {
     known,
     home,
     page,
+    githubEntry,
     busy,
     error,
     note,
