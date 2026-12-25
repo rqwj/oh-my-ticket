@@ -9,6 +9,8 @@
  * offset one home's counter (filler nodes) wherever a test needs to hold
  * bare ids from two homes at once.
  */
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { HomeRef, OmtService } from '../src/host/service.ts'
 import { registerOmtTools } from '../src/host/tools.ts'
@@ -54,6 +56,18 @@ const create = (args: any, exec?: any) => tools.get('omt_create')!.execute(args,
 async function rootIds(home: HomeRef): Promise<string[]> {
   return (await service.tree(home)).map(node => node.id)
 }
+
+it('creates a workspace home on first explicit opt-in and never falls through to global without a cwd', async () => {
+  const cwd = join(fixture.root, 'new-project')
+  mkdirSync(cwd)
+  const input = { type: 'epic', title: 'First project', scope: 'workspace' }
+  await expect(create(input, execAt())).rejects.toThrow(/workspace|工作区/i)
+  expect(existsSync(join(cwd, '.omt'))).toBe(false)
+  const epic = await create(input, execAt(cwd))
+  expect(epic.id).toBe('EPIC-0001')
+  expect(await rootIds(await service.homeFor(cwd))).toEqual([epic.id])
+  expect(await rootIds(globalHome)).toEqual([])
+})
 
 it('explicit scope=workspace creates the local home and lands there', async () => {
   const epic = await create({ type: 'epic', title: '本地项目', scope: 'workspace' }, execAt(workspaceCwd()))

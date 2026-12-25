@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { RecentRegistry } from '../src/host/recent.ts'
-import { registerOmtRpc } from '../src/host/rpc.ts'
+import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import type { OmtService } from '../src/host/service.ts'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
@@ -89,7 +89,7 @@ describe('RecentRegistry', () => {
 
 describe('/omt recent endpoint', () => {
   let fixture: RuntimeFixture
-  let handler: (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>
+  let handler: (endpoint: string, payload: unknown) => Promise<any>
   let registry: RecentRegistry
   let epic1: string
   let epic2: string
@@ -98,7 +98,7 @@ describe('/omt recent endpoint', () => {
     fixture = await createRuntimeFixture({ label: 'recent' })
     const service: OmtService = fixture.service
     registry = new RecentRegistry()
-    registerOmtRpc({ connection: { rpc: { handle: (_c: string, h: any) => { handler = h } } } } as never, service, registry)
+    handler = createOmtRpcHandler(service, { recent: registry })
     // Daemon allocates ids; capture them instead of hardcoding EPIC-000x.
     epic1 = (await service.createNode(fixture.globalHome, { type: 'epic', title: '用户体系' })).id
     epic2 = (await service.createNode(fixture.globalHome, { type: 'epic', title: '通知系统' })).id
@@ -112,14 +112,14 @@ describe('/omt recent endpoint', () => {
     registry.touch('s1', epic1)
     registry.touch('s1', 'EPIC-9999') // missing
     registry.touch('s1', epic2)
-    const result = await handler('recent', { sessionId: 's1' }, new AbortController().signal)
+    const result = await handler('recent', { sessionId: 's1' })
     expect(result.ok).toBe(true)
     expect(result.value.map((n: any) => n.id)).toEqual([epic2, epic1])
   })
 
   it('get/update handlers touch the registry', async () => {
-    await handler('get', { sessionId: 's1', id: epic1 }, new AbortController().signal)
-    await handler('update', { sessionId: 's1', id: epic2, status: 'done' }, new AbortController().signal)
+    await handler('get', { sessionId: 's1', id: epic1 })
+    await handler('update', { sessionId: 's1', id: epic2, status: 'done' })
     expect(registry.list('s1')).toEqual([epic2, epic1])
   })
 })

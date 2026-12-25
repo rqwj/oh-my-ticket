@@ -1,5 +1,5 @@
 /**
- * TurnTickets: the conversation.chat.turnTail chain entry — after a turn
+ * TurnTickets: the conversation.chat.turnTail list entry — after a turn
  * closes, list the session's related tickets (referenced via @, touched by
  * omt_* tools or UI actions). Clicking one opens it in the details panel.
  * Renders nothing when the session has no related tickets.

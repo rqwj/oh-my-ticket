@@ -4,7 +4,7 @@
  * OmtService (@omt/client-ts lifecycle: discover-or-spawn via OMT_DAEMON or
  * PATH, handshake kind:"dsh", capped-backoff reconnect, disposal), exposes it
  * as the optional-inject Cordis service `omt` (ctx.get('omt')), and registers
- * the omt_* tool family, the /omt RPC channel, SSE change push, and the three
+ * the omt_* tool family, the owner-only /api/omt routes, and the three
  * session hooks — every data op routed through the service.
  */
 import { homedir } from 'node:os'

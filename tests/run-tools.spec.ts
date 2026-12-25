@@ -8,7 +8,7 @@
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { registerOmtRpc } from '../src/host/rpc.ts'
+import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import { RunningRegistry } from '../src/host/running.ts'
 import type { OmtService } from '../src/host/service.ts'
 import { registerOmtTools } from '../src/host/tools.ts'
@@ -643,20 +643,10 @@ describe('TICKET-0061 passive observation', () => {
     const ids = await ticketFixture(2)
     const run = await startedRun(ids)
 
-    let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>) | undefined
-    const stubCtx = {
-      connection: {
-        rpc: {
-          handle(_channel: string, h: any) {
-            handler = h
-          },
-        },
-      },
-    }
-    registerOmtRpc(stubCtx as never, service, undefined, undefined, running)
+    const handler: (endpoint: string, payload: unknown) => Promise<any> =
+      createOmtRpcHandler(service, { running })
 
-    const signal = new AbortController().signal
-    const updated = await handler!('update', { id: ids[0], status: 'blocked', sessionId: 'sess-rpc' }, signal)
+    const updated = await handler('update', { id: ids[0], status: 'blocked', sessionId: 'sess-rpc' })
     expect(updated.ok).toBe(true)
     expect(updated.value.status).toBe('blocked')
 
@@ -664,7 +654,7 @@ describe('TICKET-0061 passive observation', () => {
     expect(detail.items[0].state).toBe('blocked')
 
     // The execute endpoint (执行 button) dispatches the pending item.
-    const executed = await handler!('execute', { id: ids[1], sessionId: 'sess-rpc' }, signal)
+    const executed = await handler('execute', { id: ids[1], sessionId: 'sess-rpc' })
     expect(executed.ok).toBe(true)
     const after = await tool('omt_run_show').execute({ id: run.id }, NO_EXEC)
     expect(after.items[1]).toMatchObject({ state: 'running', executor_session_id: 'sess-rpc' })

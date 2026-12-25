@@ -54,12 +54,14 @@ export type TreeState =
 
 export type DocState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading'; readonly id: string }
-  | { readonly status: 'ready'; readonly data: DocData }
-  | { readonly status: 'error'; readonly id: string; readonly message: string }
+  | { readonly status: 'loading'; readonly id: string; readonly sessionId?: string; readonly scope?: DocData['scope'] }
+  | { readonly status: 'ready'; readonly data: DocData; readonly sessionId?: string }
+  | { readonly status: 'error'; readonly id: string; readonly message: string; readonly sessionId?: string; readonly scope?: DocData['scope'] }
 
 /** The active ticket fact shown in the composer dock strip. */
 export interface ActiveInfo {
+  readonly sessionId?: string
+  readonly home?: string
   readonly id: string
   readonly title: string
   readonly status: OmtTreeNode['status']
@@ -155,6 +157,7 @@ export type PanelSection = 'tickets' | 'runs'
 
 /** Join-run picker state (TICKET-0067): several active runs → user picks. */
 export interface RunPickerState {
+  readonly sessionId?: string
   readonly nodeId: string
   /** Non-terminal runs only (interrupted excluded — resume first). */
   readonly options: readonly RunSummary[]

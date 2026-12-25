@@ -27,7 +27,7 @@ import type {
   TreeState,
 } from './store.ts'
 
-/** ctx.layout face (ui-layout service). */
+/** Earlier DSH Web profiles supplied a native details column. */
 export interface LayoutLike {
   openDetails(): void
   closeDetails(): void
@@ -83,17 +83,21 @@ export class OmtController {
   private detailsOff: (() => void) | undefined
   private shadowFactory: (() => () => void) | undefined
   private yieldListener: (() => void) | undefined
-  private events: EventSource | undefined
+  private disconnectEvents: (() => void) | undefined
   private refreshTimer: ReturnType<typeof setTimeout> | undefined
   private selectRevision = 0
-  private docSessionId: string | undefined
+  private documentRead?: { pending: boolean }
+  private sessionObserved = false
   private sessionRevision = 0
+  private treeRevision = 0
+  private runsRevision = 0
+  private runDetailRevision = 0
   /** Run-hint ids accumulated across one debounce window (latest-wins #4). */
   private refreshRunHints = new Set<string>()
 
   constructor(
     private readonly rpc: RpcCaller,
-    private readonly layout: LayoutLike,
+    private readonly layout?: LayoutLike,
   ) {}
 
   /** index.ts wires the dynamic details-panel shadow registration. */
@@ -111,11 +115,29 @@ export class OmtController {
   attachViewTab(factory: () => () => void): void {
     this.viewTabFactory = factory
     const sync = (): void => this.syncViewTab()
-    this.drawerOpen.subscribe(sync)
-    this.panelMode.subscribe(sync)
+    const stopDrawer = this.drawerOpen.subscribe(sync)
+    const stopMode = this.panelMode.subscribe(sync)
+    this.stopViewSync = () => { stopDrawer(); stopMode() }
     this.syncViewTab()
   }
 
+  dispose(): void {
+    this.sessionRevision++
+    this.treeRevision++
+    this.runsRevision++
+    this.runDetailRevision++
+    this.disconnectEvents?.()
+    this.stopViewSync?.()
+    this.stopViewSync = undefined
+    this.viewTabOff?.()
+    this.viewTabOff = undefined
+    this.viewTabFactory = undefined
+    this.shadowFactory = undefined
+    this.yieldDoc()
+    clearTimeout(this.noticeTimer)
+  }
+
+  private stopViewSync: (() => void) | undefined
   private viewTabOff: (() => void) | undefined
   private viewTabFactory: (() => () => void) | undefined
 
@@ -130,17 +152,27 @@ export class OmtController {
   }
 
   /**
-   * Subscribe to host change pushes (SSE /omt/events). Any mutation —
+   * Subscribe to host change pushes (SSE /api/omt/events). Any mutation —
    * model tool call or UI action — refreshes the tree, the related list,
    * the open doc, and the run views. Events caused by a run/item
    * transition carry a `run` hint (TICKET-0071, additive JSON): the open
    * run detail reloads only when the hint names it. Debounced: a burst of
    * creates lands one refresh.
    */
-  connectEvents = (): void => {
-    if (this.events !== undefined || typeof EventSource === 'undefined') return
-    this.events = new EventSource('/omt/events')
-    this.events.onmessage = (message: MessageEvent<string>) => {
+  connectEvents = (): (() => void) => {
+    if (this.disconnectEvents !== undefined || typeof EventSource === 'undefined') return () => {}
+    const events = new EventSource('api/omt/events')
+    let connected = false
+    events.onopen = () => {
+      // EventSource reconnects after an interrupted or backpressured stream.
+      // Frames have no resume id, so re-read the visible state once.
+      if (connected) {
+        const detail = this.runDetail.getSnapshot()
+        this.scheduleRefresh(detail.status === 'ready' ? { kind: 'run', id: detail.id } : undefined)
+      }
+      connected = true
+    }
+    events.onmessage = (message: MessageEvent<string>) => {
       let hint: OmtRunChangeHint | undefined
       try {
         const parsed = JSON.parse(message.data) as { run?: OmtRunChangeHint }
@@ -150,6 +182,18 @@ export class OmtController {
       }
       this.scheduleRefresh(hint)
     }
+    const disconnect = () => {
+      if (this.disconnectEvents !== disconnect) return
+      this.disconnectEvents = undefined
+      events.onopen = null
+      events.onmessage = null
+      events.close()
+      clearTimeout(this.refreshTimer)
+      this.refreshTimer = undefined
+      this.refreshRunHints.clear()
+    }
+    this.disconnectEvents = disconnect
+    return disconnect
   }
 
   private scheduleRefresh(runHint?: OmtRunChangeHint): void {
@@ -163,9 +207,7 @@ export class OmtController {
       this.refreshRunHints = new Set()
       const sessionId = this.currentSessionId
       void this.refreshTree(sessionId).catch(() => {})
-      if (sessionId !== undefined) void this.refreshRelated(sessionId).catch(() => {})
-      const active = this.active.getSnapshot()
-      if (active !== undefined && !this.bodyEditing) void this.select(active.id, sessionId, active.scope).catch(() => {})
+      void this.refreshDocument()
       // Run views (TICKET-0071): the list refreshes when the window saw a
       // hint or the Runs 区块 is on screen (showRuns fetches on entry, so a
       // tree-only bump with the tickets section staged skips the round
@@ -190,20 +232,40 @@ export class OmtController {
 
   /** Fetch any uncached summaries (reference bar display data). */
   ensureSummaries = async (sessionId: string, ids: readonly string[]): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const session = this.sessionRevision
     const missing = ids.filter(id => this.summaries.getSnapshot()[id] === undefined)
     for (const id of missing) {
-      const result = await this.rpc.call('/omt', 'get', { sessionId, id })
-      if (result.ok) {
+      const result = await this.rpc.call('/omt', 'get', { sessionId, id }).catch(() => undefined)
+      if (session !== this.sessionRevision) return
+      if (result?.ok) {
         const { node } = result.value as { node: NodeSummary }
         this.noteSummaries([{ id: node.id, type: node.type, title: node.title, status: node.status, archived: node.archived, priority: node.priority }])
       }
     }
   }
 
-  /** Session-scope components report the staged session through here. */
+  /** Shared tree and run stores belong to the shell's current session.
+   * Ticket and run numbers are local to each home. */
   noteSession = (sessionId: string | undefined): void => {
-    if (this.currentSessionId !== sessionId) this.sessionRevision += 1
+    this.sessionObserved = true
+    if (this.currentSessionId === sessionId) return
     this.currentSessionId = sessionId
+    this.sessionRevision++
+    this.treeRevision++
+    this.runsRevision++
+    this.tree.set({ status: 'idle' })
+    this.summaries.set({})
+    this.refreshRunHints.clear()
+    this.runs.set({ status: 'idle' })
+    this.closeRunDetail()
+    this.cancelRunPicker()
+    this.showTickets()
+    this.notice.set(undefined)
+  }
+
+  private isStaged(sessionId?: string): boolean {
+    return !this.sessionObserved || sessionId === this.currentSessionId
   }
 
   /** Merge summaries into a session's related list (dedup, front = recent). */
@@ -281,12 +343,16 @@ export class OmtController {
   toggleDrawer = (sessionId?: string): void => {
     const next = !this.drawerOpen.getSnapshot()
     this.drawerOpen.set(next)
-    if (next) void this.refreshTree(sessionId)
+    if (next) void this.refreshTree(sessionId ?? this.currentSessionId)
   }
 
   refreshTree = async (sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const revision = ++this.treeRevision
     this.tree.set({ status: 'loading' })
     const result = await this.rpc.call('/omt', 'tree', sessionId === undefined ? {} : { sessionId })
+      .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
+    if (revision !== this.treeRevision) return
     if (result.ok) {
       this.tree.set({ status: 'ready', forest: result.value as readonly OmtTreeNode[] })
     } else {
@@ -298,8 +364,10 @@ export class OmtController {
   reindex = async (sessionId?: string): Promise<void> => {
     await this.rpc.call('/omt', 'reindex', sessionId === undefined ? {} : { sessionId })
     await this.refreshTree(sessionId)
-    const active = this.active.getSnapshot()
-    if (active !== undefined) await this.select(active.id, sessionId)
+    const doc = this.doc.getSnapshot()
+    if (doc.status === 'ready' && !this.bodyEditing && doc.sessionId === sessionId) {
+      await this.select(doc.data.node.id, sessionId, doc.data.scope)
+    }
   }
 
   /**
@@ -317,38 +385,97 @@ export class OmtController {
     await this.rpc.call('/omt', 'filters-set', { sessionId, filters })
   }
 
+  private readDocument(id: string, sessionId?: string, scope?: DocData['scope']): Promise<RpcValue> {
+    return this.rpc.call('/omt', 'get', { sessionId, id, ...(scope !== undefined ? { scope } : {}) })
+      .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
+  }
 
-  /** Select a node: load its doc, pin it active, shadow the details panel. */
-  select = async (id: string, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
-    const revision = ++this.selectRevision
-    this.docSessionId = sessionId
-    this.doc.set({ status: 'loading', id })
-    const result = await this.rpc.call('/omt', 'get', { sessionId, id, ...(scope !== undefined ? { scope } : {}) })
-    if (revision !== this.selectRevision) return
-    if (!result.ok) {
-      this.doc.set({ status: 'error', id, message: errorMessage(result) })
+  private pin(data: DocData, sessionId?: string): void {
+    const { id, title, status, priority } = data.node
+    this.active.set({ id, title, status, priority, sessionId, scope: data.scope, home: data.home })
+  }
+
+  private showDocument(data: DocData, sessionId?: string): void {
+    this.doc.set({ status: 'ready', data, sessionId })
+    this.pin(data, sessionId)
+    if (sessionId !== undefined && data.scope !== 'global') {
+      const { id, type, title, status, archived, priority } = data.node
+      this.noteRelated(sessionId, [{ id, type, title, status, archived, priority }])
+    }
+  }
+
+  private finishRead(read: { pending: boolean }): void {
+    if (read !== this.documentRead) return
+    this.documentRead = undefined
+    if (read.pending) void this.refreshDocument()
+  }
+
+  // Refresh a visible document or a closed pin without taking over a slot.
+  // Keep the last good snapshot during network loss. Each burst while reading
+  // needs at most one trailing read, owned by that same selection.
+  private async refreshDocument(): Promise<void> {
+    if (this.documentRead) {
+      this.documentRead.pending = true
       return
     }
-    const data = result.value as DocData
-    this.doc.set({ status: 'ready', data })
-    this.active.set({ id: data.node.id, title: data.node.title, status: data.node.status, priority: data.node.priority, scope: data.scope })
-    if (sessionId !== undefined && data.scope !== 'global') {
-      this.noteRelated(sessionId, [{ id: data.node.id, type: data.node.type, title: data.node.title, status: data.node.status, archived: data.node.archived, priority: data.node.priority }])
+    const doc = this.doc.getSnapshot()
+    const pin = this.active.getSnapshot()
+    if (!pin || (doc.status !== 'idle' && doc.status !== 'ready') || this.bodyEditing) return
+    const read = { pending: false }
+    this.documentRead = read
+    try {
+      const result = await this.readDocument(pin.id, pin.sessionId, pin.scope)
+      if (!result.ok || this.documentRead !== read || this.bodyEditing
+        || this.doc.getSnapshot() !== doc || this.active.getSnapshot() !== pin) return
+      const data = result.value as DocData
+      if (data.node.id !== pin.id || data.scope !== pin.scope || data.home !== pin.home) return
+      if (doc.status === 'ready') this.showDocument(data, pin.sessionId)
+      else this.pin(data, pin.sessionId)
+    } finally {
+      this.finishRead(read)
     }
-    this.ensureDetailsShadow()
-    this.layout.openDetails()
+  }
+
+  /** Select a node: load its doc, pin it active, shadow the details panel. */
+  select = async (id: string, sessionId?: string, scope?: DocData['scope']): Promise<void> => {
+    ++this.selectRevision
+    const read = { pending: false }
+    this.documentRead = read
+    const doc = this.doc.getSnapshot()
+    if (doc.status !== 'ready' || doc.data.node.id !== id || doc.sessionId !== sessionId || doc.data.scope !== scope) {
+      this.doc.set({ status: 'loading', id, sessionId, scope })
+    }
+    if (!this.layout) this.ensureDetailsShadow()
+    try {
+      const result = await this.readDocument(id, sessionId, scope)
+      if (this.documentRead !== read) return
+      if (!result.ok) {
+        this.doc.set({ status: 'error', id, sessionId, scope, message: errorMessage(result) })
+        return
+      }
+      this.showDocument(result.value as DocData, sessionId)
+      this.ensureDetailsShadow()
+      this.layout?.openDetails()
+    } finally {
+      this.finishRead(read)
+    }
   }
 
   /** Forget a node everywhere (NOT_FOUND cleanup): active pin, related list, open doc. */
   forget = (id: string, sessionId?: string): void => {
-    if (this.active.getSnapshot()?.id === id) this.active.set(undefined)
+    const pin = this.active.getSnapshot()
+    if (pin?.id === id && (pin.sessionId === sessionId || (pin.sessionId === undefined && pin.scope === undefined))) {
+      this.active.set(undefined)
+    }
     if (sessionId !== undefined) {
       this.related.update(draft => {
         const list = draft[sessionId]
         if (list !== undefined) draft[sessionId] = list.filter(item => item.id !== id)
       })
     }
-    if (this.doc.getSnapshot().status !== 'idle') this.closeDoc()
+    const doc = this.doc.getSnapshot()
+    if (doc.status === 'idle' || (doc.sessionId !== undefined && doc.sessionId !== sessionId)) return
+    if ((doc.status === 'ready' ? doc.data.node.id : doc.id) === id) this.closeDoc()
   }
 
   clearActive = (): void => {
@@ -362,7 +489,7 @@ export class OmtController {
     this.doc.set({ status: 'idle' })
     // Closing the doc closes the details column too — the stock tool-details
     // panel must not linger in a column the user thinks they just closed.
-    this.layout.closeDetails()
+    this.layout?.closeDetails()
   }
 
   /**
@@ -372,11 +499,14 @@ export class OmtController {
    * open. The active strip / tree re-open the doc in one click.
    */
   private yieldDoc(): void {
+    this.selectRevision += 1
     this.releaseShadow()
     this.doc.set({ status: 'idle' })
   }
 
   private releaseShadow(): void {
+    this.documentRead = undefined
+    this.bodyEditing = false
     if (this.detailsOff !== undefined) {
       this.detailsOff()
       this.detailsOff = undefined
@@ -423,6 +553,7 @@ export class OmtController {
   }
 
   saveBody = async (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
+    const selection = this.selectRevision
     const result = await this.rpc.call('/omt', 'update', {
       sessionId,
       id,
@@ -431,7 +562,7 @@ export class OmtController {
       ...(scope !== undefined ? { scope } : {}),
     })
     if (!result.ok) throw new Error(result.error.message)
-    await this.afterMutation(id, sessionId, scope, true)
+    await this.afterMutation(id, sessionId, scope, selection)
   }
 
   createNode = async (
@@ -441,6 +572,7 @@ export class OmtController {
     const result = await this.rpc.call('/omt', 'create', { sessionId, ...input })
     if (!result.ok) throw new Error(result.error.message)
     const created = result.value as { id: string }
+    if (input.scope === 'workspace' && this.isStaged(sessionId)) this.summaries.set({})
     return created.id
   }
 
@@ -468,13 +600,14 @@ export class OmtController {
     }
   }
 
-  private async afterMutation(id: string, sessionId?: string, scope?: 'workspace' | 'global', bodySaved = false): Promise<void> {
+  private async afterMutation(id: string, sessionId?: string, scope?: 'workspace' | 'global', savedSelection?: number): Promise<void> {
     const base = this.doc.getSnapshot()
     const selection = this.selectRevision
     const session = this.sessionRevision
     await this.refreshTree(sessionId)
-    if (this.bodyEditing && !bodySaved) {
-      if (base.status !== 'ready' || base.data.node.id !== id || this.docSessionId !== sessionId
+    if (selection !== this.selectRevision || (savedSelection !== undefined && savedSelection !== selection)) return
+    if (this.bodyEditing && savedSelection === undefined) {
+      if (base.status !== 'ready' || base.data.node.id !== id || base.sessionId !== sessionId
         || (this.currentSessionId !== undefined && this.currentSessionId !== sessionId)
         || (scope !== undefined && base.data.scope !== scope)) return
       // Stay ready so DocPanel retains its draft. A new revision is safe only
@@ -487,12 +620,15 @@ export class OmtController {
       const data = result.value as DocData
       if (data.node.id !== id || data.scope !== base.data.scope || data.home !== base.data.home
         || data.body !== base.data.body) return
-      this.doc.set({ status: 'ready', data })
-      this.active.set({ id: data.node.id, title: data.node.title, status: data.node.status, priority: data.node.priority, scope: data.scope })
+      this.doc.set({ status: 'ready', data, sessionId })
+      this.pin(data, sessionId)
       return
     }
-    const active = this.active.getSnapshot()
-    if (active?.id === id && (scope === undefined || active.scope === scope)) await this.select(id, sessionId, scope)
+    const doc = this.doc.getSnapshot()
+    if (doc.status === 'ready' && doc.data.node.id === id && doc.sessionId === sessionId
+      && (scope === undefined || doc.data.scope === scope)) {
+      await this.select(id, sessionId, doc.data.scope)
+    }
   }
 
   // ── run flows (STORY-0013) ─────────────────────────────────────────────
@@ -509,6 +645,7 @@ export class OmtController {
 
   /** Switch the panel to the Runs 区块 and fetch the list. */
   showRuns = (sessionId?: string): void => {
+    if (!this.isStaged(sessionId)) return
     this.panelSection.set('runs')
     void this.refreshRuns(sessionId).catch(() => {})
   }
@@ -520,8 +657,12 @@ export class OmtController {
 
   /** Fetch the run list. A ready list stays on screen while refetching. */
   refreshRuns = async (sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const revision = ++this.runsRevision
     if (this.runs.getSnapshot().status !== 'ready') this.runs.set({ status: 'loading' })
     const result = await this.rpc.call('/omt', 'run-list', sessionId === undefined ? {} : { sessionId })
+      .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
+    if (revision !== this.runsRevision) return
     if (result.ok) {
       this.runs.set({ status: 'ready', runs: (result.value as { runs: readonly RunSummary[] }).runs })
     } else {
@@ -531,9 +672,13 @@ export class OmtController {
 
   /** Open a run detail (run-show); the previous detail stays while loading. */
   openRun = async (id: string, sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const revision = ++this.runDetailRevision
     const current = this.runDetail.getSnapshot()
     if (current.status !== 'ready' || current.id !== id) this.runDetail.set({ status: 'loading', id })
     const result = await this.rpc.call('/omt', 'run-show', { id, sessionId })
+      .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
+    if (revision !== this.runDetailRevision) return
     if (result.ok) {
       this.runDetail.set({ status: 'ready', id, data: result.value as RunDetailData })
     } else {
@@ -543,11 +688,13 @@ export class OmtController {
 
   /** Back from the run detail to the run list. */
   closeRunDetail = (): void => {
+    this.runDetailRevision++
     this.runDetail.set({ status: 'idle' })
   }
 
   /** Deep-link (doc panel run links, TICKET-0068): open the panel on the run. */
   showRunInPanel = async (id: string, sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
     this.drawerOpen.set(true)
     this.showRuns(sessionId)
     await this.openRun(id, sessionId)
@@ -591,7 +738,10 @@ export class OmtController {
 
   /** Run-level / row-level control (start/pause/resume/cancel/retry/remove). */
   runControl = async (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const session = this.sessionRevision
     const result = await this.rpc.call('/omt', 'run-control', { id, action, ...(nodeId !== undefined ? { nodeId } : {}), sessionId })
+    if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
       return
@@ -601,7 +751,10 @@ export class OmtController {
 
   /** 确认完成 / 打回 (TICKET-0070): the awaiting_confirmation decision. */
   runConfirm = async (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string): Promise<void> => {
+    if (!this.isStaged(sessionId)) return
+    const session = this.sessionRevision
     const result = await this.rpc.call('/omt', 'run-confirm', { id, nodeId, decision, sessionId })
+    if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
       return
@@ -609,7 +762,10 @@ export class OmtController {
     this.applyRunMutation(id, result.value as { run?: RunSummary; item?: RunItemView })
     // confirm → ticket done; reject → the 待确认 badge clears. Reload the
     // ticket doc when it is the one on stage.
-    if (this.active.getSnapshot()?.id === nodeId) await this.select(nodeId, sessionId)
+    const doc = this.doc.getSnapshot()
+    if (doc.status === 'ready' && doc.data.node.id === nodeId && doc.sessionId === sessionId && !this.bodyEditing) {
+      await this.select(nodeId, sessionId, doc.data.scope)
+    }
   }
 
   /** 加入 run reentry guard (#7): set before the first await, cleared in finally. */
@@ -638,7 +794,10 @@ export class OmtController {
   }
 
   private async joinRunInner(nodeId: string, sessionId?: string): Promise<void> {
+    if (!this.isStaged(sessionId)) return
+    const session = this.sessionRevision
     const result = await this.rpc.call('/omt', 'run-list', sessionId === undefined ? {} : { sessionId })
+    if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
       return
@@ -648,6 +807,7 @@ export class OmtController {
     const active = runs.filter(entry => entry.active)
     if (active.length === 0) {
       const created = await this.rpc.call('/omt', 'run-create', { nodeIds: [nodeId], sessionId })
+      if (session !== this.sessionRevision) return
       if (!created.ok) {
         this.setNotice({ kind: 'error', text: errorMessage(created) })
         return
@@ -671,14 +831,14 @@ export class OmtController {
       await this.runAddTo(active[0].id, nodeId, sessionId)
       return
     }
-    this.runPicker.set({ nodeId, options: active })
+    this.runPicker.set({ nodeId, sessionId, options: active })
   }
 
   /** Picker choice: join the selected run. */
   pickRun = async (runId: string, sessionId?: string): Promise<void> => {
     const picker = this.runPicker.getSnapshot()
+    if (!this.isStaged(sessionId) || picker === undefined || picker.sessionId !== sessionId) return
     this.runPicker.set(undefined)
-    if (picker === undefined) return
     await this.runAddTo(runId, picker.nodeId, sessionId)
   }
 
@@ -688,7 +848,10 @@ export class OmtController {
 
   /** run-add + result notice (加入数 / 跳过 done·archived / 重复数). */
   private async runAddTo(runId: string, nodeId: string, sessionId?: string): Promise<void> {
+    if (!this.isStaged(sessionId)) return
+    const session = this.sessionRevision
     const result = await this.rpc.call('/omt', 'run-add', { id: runId, nodeIds: [nodeId], sessionId })
+    if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
       return

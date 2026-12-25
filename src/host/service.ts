@@ -20,7 +20,7 @@
  *    in-memory because no nudge-record RPC exists yet (U7b open item).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { OmtClient, OmtProtocolError } from '@omt/client-ts'
 import type {
   ClaimContext,
@@ -385,6 +385,7 @@ export class OmtService {
   private readonly nudges = new Map<string, { count: number; at?: string }>()
   /** Lookup by homeId AND by absolute path (workspace routing). */
   private homeRegistry = new Map<string, HomeRef>()
+  private openingHome?: { path: string; result: Promise<HomeRef | undefined> }
   private globalHomeRef: HomeRef | undefined
   private actorNamespace: string | undefined
   private connecting: Promise<void> | undefined
@@ -460,6 +461,9 @@ export class OmtService {
    * concurrent callers share one attempt.
    */
   async ready(): Promise<void> {
+    // A declaration renews the shared credential. Do not start a second
+    // connection while it is replacing the transport.
+    if (this.openingHome) await this.openingHome.result.catch(() => {})
     if (this.closed) throw new Error('[omt] service already disposed')
     if (this.client.connected) return
     this.connecting ??= this.connect().finally(() => {
@@ -778,8 +782,26 @@ export class OmtService {
    * in the registry before ever declaring again.
    */
   private async declareWorkspaceHome(local: string): Promise<HomeRef | undefined> {
+    // Search, panel and filters can all discover the same directory at once.
+    // A second concurrent forceReconnect would interrupt the first request.
+    while (this.openingHome) {
+      if (this.openingHome.path === local) return this.openingHome.result
+      await this.openingHome.result.catch(() => {})
+    }
+    const known = this.homeRegistry.get(local)
+    if (known !== undefined) return known
     if (this.client.features['homeDeclare'] !== true) return undefined
-    const result = await this.client.declareHome(local)
+    const result = this.openWorkspaceHome(local)
+    this.openingHome = { path: local, result }
+    try {
+      return await result
+    } finally {
+      this.openingHome = undefined
+    }
+  }
+
+  private async openWorkspaceHome(local: string): Promise<HomeRef | undefined> {
+    const result = await this.client.declareHome(local).catch(error => { throw wrap(error) })
     if (result.requiresRehandshake) {
       await this.client.forceReconnect()
     }
@@ -805,39 +827,53 @@ export class OmtService {
     return this.globalHome()
   }
 
-  /** Explicit create target ('workspace' implies opting in even when absent on disk). */
-  async homeForScope(cwd: string | undefined, scope: 'workspace' | 'global'): Promise<HomeRef> {
+  /** Only an explicit root Epic creation opts a project into a local home.
+   * home/declare requires an existing directory. Never create the session's
+   * cwd, or silently substitute the global library for a workspace request. */
+  async homeForScope(
+    cwd: string | undefined,
+    scope: 'workspace' | 'global',
+    intent: 'existing' | 'create' = 'existing',
+  ): Promise<HomeRef> {
     await this.ready()
-    if (scope === 'workspace') {
-      if (cwd === undefined) return this.globalHome()
-      const local = join(cwd, '.omt')
-      const known = this.homeRegistry.get(local)
-      if (known !== undefined) return known
-      const declared = await this.declareWorkspaceHome(local)
-      if (declared !== undefined) return declared
-      throw new OmtError('INVALID_INPUT',
-        `工作区 home ${local} 尚未在 omt-daemon 注册，且 daemon 不支持 home/declare 动态收录（请升级 daemon）`,
-        { rule: 'home-not-opened', path: local })
+    if (scope === 'global') return this.globalHome()
+    if (!cwd || !isAbsolute(cwd)) {
+      throw new OmtError('INVALID_INPUT', 'Workspace scope requires an absolute session working directory')
     }
-    return this.globalHome()
+    const local = join(cwd, '.omt')
+    const known = this.homeRegistry.get(local)
+    if (!existsSync(local)) {
+      if (known || intent !== 'create') throw new OmtError('NOT_FOUND', 'Workspace has no OMT home')
+      if (this.client.features['homeDeclare'] !== true) {
+        throw new OmtError('INVALID_INPUT', 'The running daemon cannot open a new workspace home')
+      }
+      try {
+        mkdirSync(local, { mode: 0o700 })
+      } catch (error) {
+        // Another caller can win creation. The daemon validates the target.
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new OmtError('IO', 'Cannot create .omt in the session working directory')
+        }
+      }
+    }
+    const declared = await this.declareWorkspaceHome(local)
+    if (declared !== undefined) return declared
+    throw new OmtError('INVALID_INPUT', 'Workspace home could not be opened by this daemon', { rule: 'home-not-opened' })
   }
 
-  /** Candidate homes for ownership probes (workspace first, then global). */
-  private candidateHomes(cwd: string | undefined): HomeRef[] {
-    const homes: HomeRef[] = []
-    const workspace = this.workspaceHome(cwd)
-    if (workspace !== undefined) homes.push(workspace)
-    const global = this.globalHomeRef
-    if (global !== undefined && !homes.includes(global)) homes.push(global)
-    return homes
+  /** A direct reference may arrive before the tree discovers the project.
+   * Resolve the actual workspace before probing a same-number global item. */
+  private async candidateHomes(cwd: string | undefined): Promise<HomeRef[]> {
+    const primary = await this.homeFor(cwd)
+    const global = this.globalHome()
+    return primary.homeId === global.homeId ? [primary] : [primary, global]
   }
 
   /** Resolve the home CONTAINING a node id (pool.coreForNode heir). */
   async resolveNodeHome(nodeId: string, cwd: string | undefined): Promise<{ home: HomeRef; node?: OmtNode }> {
     this.assertNotClosed()
-    await this.ready()
     let fallbackProblem: unknown
-    for (const home of this.candidateHomes(cwd)) {
+    for (const home of await this.candidateHomes(cwd)) {
       try {
         const result = await this.rpc<{ node: NodeView }>('node/get', { homeId: home.homeId, nodeId })
         return { home, node: nodeOf(result.node) }
@@ -856,8 +892,7 @@ export class OmtService {
   /** Resolve the home CONTAINING a run id (run ids count per home). */
   async resolveRunHome(runId: string, cwd: string | undefined): Promise<HomeRef> {
     this.assertNotClosed()
-    await this.ready()
-    for (const home of this.candidateHomes(cwd)) {
+    for (const home of await this.candidateHomes(cwd)) {
       try {
         await this.rpc('run/get', { homeId: home.homeId, runId })
         return home

@@ -151,25 +151,20 @@ export function createTicketSource(
   onSerialized: ((sessionId: string | undefined, summary: NodeSummary) => void) | undefined,
   /** Bound translate (locale service) for the serialized block's labels. */
   t: Translate,
+  currentSession: () => string | undefined,
 ): InputTriggerSource {
   // Per-session id roll backing the synchronous lexicon hook (chip
   // decoration); refreshed on warm and after every candidates fetch.
   const lexiconCache = new Map<string, readonly string[]>()
-  // id → title, refreshed on every candidates fetch; onPick uses it so the
+  // Session → id → title, refreshed on each candidates fetch so the
   // chip's hover tooltip (title={label}) shows the full ticket name.
-  const titles = new Map<string, string>()
-  // The codec contract (serialize(ref, signal)) carries no session, so the
-  // source tracks the most recent session its menu-facing callbacks saw —
-  // a pick followed by a submit is always same-session in practice.
-  let lastSessionId: string | undefined
+  const titles = new Map<string, Map<string, string>>()
 
   const fetchCandidates = async (sessionId: string, query: string, signal: AbortSignal): Promise<readonly NodeSummary[]> => {
     const result = await rpc.call(CHANNEL, 'search', { sessionId, query, limit: 20 }, signal)
     if (!result.ok) return []
     return result.value as readonly NodeSummary[]
   }
-
-
 
   return {
     trigger: '@',
@@ -178,10 +173,9 @@ export function createTicketSource(
     order: 10,
 
     async candidates(session: ClientSessionContext, req: CandidateRequest): Promise<readonly InputTriggerCandidate[]> {
-      lastSessionId = session.sessionId
       const nodes = await fetchCandidates(session.sessionId, req.query, req.signal)
       lexiconCache.set(session.sessionId, nodes.map(node => node.id))
-      for (const node of nodes) titles.set(node.id, node.title)
+      titles.set(session.sessionId, new Map(nodes.map(node => [node.id, node.title])))
       // Archived nodes are never offered (TICKET-0004); of the rest,
       // active first (relevance order preserved), done last.
       const visible = nodes.filter(node => !node.archived)
@@ -195,7 +189,7 @@ export function createTicketSource(
 
     onPick(pick: InputTriggerPick): PickOutcome {
       const id = pick.candidate.name
-      const title = titles.get(id)
+      const title = titles.get(pick.session.sessionId)?.get(id)
       return {
         insert: {
           source: OMT_REF_SOURCE,
@@ -227,7 +221,14 @@ export function createTicketSource(
     codec: {
       clipboardText: (ref: string): string => `@${ref}`,
       async serialize(ref: string, signal: AbortSignal): Promise<string> {
-        const result = await rpc.call(CHANNEL, 'get', { sessionId: lastSessionId, id: ref }, signal)
+        // serialize receives no session. A restored draft can follow a menu
+        // search in another workspace, so never infer ownership from search.
+        const sessionId = currentSession()
+        if (!sessionId) throw new Error(t('serialize.sessionChanged', { ref }))
+        const result = await rpc.call(CHANNEL, 'get', { sessionId, id: ref }, signal)
+        if (signal.aborted || currentSession() !== sessionId) {
+          throw new Error(t('serialize.sessionChanged', { ref }))
+        }
         if (!result.ok) {
           // Serialization failure blocks the send (contract) — surface why.
           throw new Error(t('serialize.failed', { ref, message: result.error.message }))
@@ -235,7 +236,7 @@ export function createTicketSource(
         const { node, parent, children, body } = result.value as GetResult
         // The reference survived into a submitted message — it is related to
         // this session's upcoming turn.
-        onSerialized?.(lastSessionId, { id: node.id, type: node.type, title: node.title, status: node.status, archived: node.archived, priority: node.priority })
+        onSerialized?.(sessionId, { id: node.id, type: node.type, title: node.title, status: node.status, archived: node.archived, priority: node.priority })
         const lines = [
           `<omt-ticket id="${escapeXml(node.id)}" type="${escapeXml(node.type)}" status="${escapeXml(node.status)}" title="${escapeXml(node.title)}">`,
           parent !== undefined

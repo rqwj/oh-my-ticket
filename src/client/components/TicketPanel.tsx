@@ -204,7 +204,9 @@ function ReindexButton({ onReindex, t }: { onReindex: () => void; t: Translate }
 export function TicketPanel(props: TicketPanelProps) {
   const t = props.t
   const tree = props.useTree(snapshot => snapshot)
-  const active = props.useActive(snapshot => snapshot)
+  const pin = props.useActive(snapshot => snapshot)
+  const active = pin?.sessionId === props.sessionId && !(pin?.scope === 'global' && props.sessionId !== undefined)
+    ? pin : undefined
   const collapsed = props.useCollapsed(snapshot => snapshot)
   const section = props.runView.usePanelSection(snapshot => snapshot)
   // Viewing-only filter state (search keyword + archived + type/status chips).

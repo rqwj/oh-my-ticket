@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OmtProtocolError } from '../packages/client-ts/src/transport.ts'
 import type { OmtClient } from '../packages/client-ts/src/client.ts'
-import type { OmtService } from '../src/host/service.ts'
+import { OmtService } from '../src/host/service.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -51,6 +51,34 @@ describe('U6 declare consumer wiring', () => {
     expect(epic.id).toMatch(/^EPIC-/)
     const listed = await fixture.service.listNodes(home, {})
     expect(listed.some(n => n.id === epic.id)).toBe(true)
+  })
+
+  it('coalesces the initial panel, filter and search requests for a newly discovered home', async () => {
+    const cwd = join(fixture.root, 'first-session')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    const declare = vi.spyOn(clientOf(fixture.service), 'declareHome')
+    const refs = await Promise.all(Array.from({ length: 5 }, () => fixture.service.homeFor(cwd)))
+    expect(new Set(refs.map(ref => ref.homeId)).size).toBe(1)
+    expect(refs[0]?.kind).toBe('workspace')
+    expect(declare).toHaveBeenCalledTimes(1)
+  })
+
+  it('resolves a same-number node in a newly registered project before the tree has loaded', async () => {
+    const cwd = join(fixture.root, 'another-client')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    const other = new OmtService({ runtimeDir: fixture.runtimeDir, name: 'omit-tree', noSpawn: true })
+    try {
+      const global = await fixture.service.createNode(fixture.globalHome, { type: 'epic', title: 'Global' })
+      const project = await other.homeFor(cwd)
+      const local = await other.createNode(project, { type: 'epic', title: 'Local' })
+      expect(local.id).toBe(global.id)
+      expect(fixture.service.workspaceHome(cwd)).toBeUndefined()
+      const resolved = await fixture.service.resolveNodeHome(local.id, cwd)
+      expect(resolved.home.homeId).toBe(project.homeId)
+      expect(resolved.node?.title).toBe('Local')
+    } finally {
+      await other.close()
+    }
   })
 
   it('second resolution of the same cwd is a registry hit — no repeated declare', async () => {

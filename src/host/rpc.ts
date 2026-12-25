@@ -1,8 +1,6 @@
 /**
- * OMT RPC channel: exposes read endpoints to the browser half through the
- * generic Connection RPC transport (`POST /omt/<endpoint>`). External
- * plugins cannot rely on Typert's monorepo-built strict descriptors, so
- * payloads are validated here with zod on both ends.
+ * OMT Web RPC. The DSH client calls POST /api/omt with a logical endpoint
+ * and a payload. Keep endpoint validation and session checks in one handler.
  *
  * U7a: every data op routes through the OmtService (omt-daemon RPC); the
  * wire shapes below are the adapter's OWN contract with the browser and are
@@ -28,7 +26,7 @@
  */
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-connection'
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionRpcResult as RpcResult } from '@deepseek-ai/dsh-client-connection'
 import type { AgentsLike } from './agents-like.ts'
 import { pluginUserMessage } from './messages.ts'
@@ -62,7 +60,7 @@ export interface PromptRpcHost {
 
 /** Structural agent face: sessionId → agent → session header (+ wake for run start). */
 interface SessionAgent {
-  session: { header: { cwd: string; parentSession?: string; origin?: 'subagent' } }
+  session: { header: { cwd?: string; parentSession?: string; origin?: 'subagent' } }
   followup?(message: unknown): void
 }
 
@@ -271,9 +269,46 @@ function badRequest(message: string, issues: z.core.$ZodIssue[]): RpcResult<unkn
   return { ok: false, error: { code: 'bad-request', message, details: { issues } } }
 }
 
-/** Register the `/omt` RPC channel (loopback authority: local GUI only). */
+/**
+ * Use the owner-only Fetch route. On DSH 0.2.1-rc.2 rpc.handle tries to
+ * resolve webServer on Connection's service context, where it isn't injected.
+ * DSH still provides the request-size limit, authentication and RPC envelope.
+ */
 export function registerOmtRpc(ctx: Context, service: OmtService, recent?: RecentRegistry, changes?: ChangeHub, running?: RunningRegistry, prompt?: PromptRpcHost): void {
   const agents = (ctx as unknown as { agents?: AgentsLike<SessionAgent> }).agents
+  if (typeof agents?.get !== 'function') throw new Error('OMT Web requires the DSH agent registry')
+  const handle = createOmtRpcHandler(service, { agents, recent, changes, running, prompt })
+  ctx.connection.fetch.register({
+    path: '/api/omt',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const type = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      if (type !== 'application/json') return new Response(null, { status: 415 })
+      const decoded = clientRequestSchema.safeParse(await request.json().catch(() => undefined))
+      if (!decoded.success || decoded.data.method !== 'omt') return new Response(null, { status: 400 })
+      const { rpcId } = decoded.data
+      const call = webCall.safeParse(decoded.data.payload)
+      if (!call.success) return new Response(null, { status: 400 })
+      const { endpoint, payload } = call.data
+      const result = await handle(endpoint, payload).catch(() => failure('OMT request failed'))
+      return Response.json({ type: 'server-response', rpcId, result })
+    },
+  })
+}
+
+const webCall = z.object({ endpoint: z.string(), payload: z.unknown() }).strict()
+
+interface HandlerOptions {
+  agents?: Pick<AgentsLike<SessionAgent>, 'get'>
+  recent?: RecentRegistry
+  changes?: ChangeHub
+  running?: RunningRegistry
+  prompt?: PromptRpcHost
+}
+
+export function createOmtRpcHandler(service: OmtService, options: HandlerOptions = {}) {
+  const { agents, recent, changes, running, prompt } = options
   const sessionLabelOf = (sessionId: string): string => {
     const cwd = agents?.get(sessionId)?.session.header.cwd
     const base = cwd === undefined ? undefined : cwd.split('/').filter(Boolean).pop()
@@ -354,7 +389,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
     return ancestors
   }
 
-  ctx.connection.rpc.handle('/omt', async (endpoint, payload) => {
+  return async (endpoint: string, payload: unknown): Promise<RpcResult<unknown>> => {
     try {
       // Identity gate FIRST: every sessionId-bearing endpoint funnels the
       // same check, so a forged session id is rejected before any home or
@@ -441,6 +476,9 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
         case 'create': {
           const parsed = createPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid create payload', parsed.error.issues)
+          if (parsed.data.parentId === undefined && parsed.data.type !== 'epic') {
+            return badRequest('only an Epic can initialize a home', [])
+          }
           if (parsed.data.parentId === undefined && parsed.data.scope === undefined) {
             return badRequest('scope is required when creating a root Epic', [])
           }
@@ -453,7 +491,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           }
           const home = parsed.data.parentId !== undefined
             ? (await service.resolveNodeHome(parsed.data.parentId, cwd)).home
-            : await service.homeForScope(cwd, parsed.data.scope!)
+            : await service.homeForScope(cwd, parsed.data.scope!, 'create')
           const node = await service.createNode(home, {
             type: parsed.data.type,
             title: parsed.data.title,
@@ -677,7 +715,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
       if (error instanceof OmtError) return failure(`${error.code}: ${error.message}`)
       throw error
     }
-  })
+  }
 }
 
 /**

@@ -1,15 +1,15 @@
 /**
- * DocPanel: the OMT document view registered into the `details` slot with
- * priority shadowing while a ticket doc is active. Disposing the
- * registration (closeDoc) restores the stock tool-details panel.
+ * DocPanel displays the selected ticket in the Web overlay or, on older
+ * hosts, in the native details column. Closing it releases the slot.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { formatRelative } from '../relative-time.ts'
 import { priorityOptionLabel } from '../priority.ts'
 import { ITEM_STATE_KEY, STATUS_KEY, type Translate } from '../locales.ts'
 import type { DocRunLink, DocState, NodeSummary, OmtTreeNode } from '../store.ts'
-import type { Selector } from './Drawer.tsx'
+import type { DrawerProps, Selector } from './Drawer.tsx'
+import { mainSession } from '../main-session.ts'
 import { RunFlowExtras } from './RunPicker.tsx'
 import type { RunBindings } from './RunsView.tsx'
 import css from './DocPanel.module.css'
@@ -84,14 +84,15 @@ function RelationChip({ node, onSelect, t }: { node: NodeSummary; onSelect: (id:
 }
 
 /** Run link chip (TICKET-0068): one per non-terminal run holding this ticket. */
-function RunLinkChip({ link, onOpen, t }: { link: DocRunLink; onOpen: (id: string) => void; t: Translate }) {
+function RunLinkChip({ link, onOpen, t, disabled }: { link: DocRunLink; disabled: boolean; onOpen: (id: string) => void; t: Translate }) {
   const awaiting = link.itemState === 'awaiting_confirmation'
   return (
     <button
       type="button"
       className={`${css.chip} ${awaiting ? css.chipAwaiting : ''}`}
+      disabled={disabled}
       onClick={() => onOpen(link.id)}
-      title={awaiting ? t('doc.awaitingConfirmation') : link.id}
+      title={disabled ? t('doc.globalRunUnavailable') : awaiting ? t('doc.awaitingConfirmation') : link.id}
     >
       <span className={`omt-dot omt-itemstate-${link.itemState}`} />
       {link.title ?? link.id} {link.progress.done}/{link.progress.total}
@@ -100,9 +101,33 @@ function RunLinkChip({ link, onOpen, t }: { link: DocRunLink; onOpen: (id: strin
   )
 }
 
-export function DocPanel(props: DocPanelProps) {
-  const t = props.t
+// A root overlay has no framework-supplied session. Keep mutations tied to
+// the session that fetched this document, including same-id workspace pairs.
+export function DocOverlay(props: DocPanelProps & Pick<DrawerProps, 'useSessions'>) {
+  const current = props.useSessions(mainSession)
   const doc = props.useDoc(snapshot => snapshot)
+  if (doc.status === 'idle') return null
+  const sessionId = doc.sessionId
+  return (
+    <aside className={css.overlay} hidden={sessionId !== current}>
+      <DocPanel {...props} sessionId={sessionId} />
+    </aside>
+  )
+}
+
+export function DocPanel(props: DocPanelProps) {
+  const doc = props.useDoc(snapshot => snapshot)
+  if (doc.status === 'idle') return null
+  const sessionId = doc.sessionId ?? props.sessionId
+  // Reuse drafts only for exactly the same document. IDs repeat across homes.
+  const identity = doc.status === 'ready'
+    ? JSON.stringify([sessionId, doc.data.home, doc.data.scope, doc.data.node.id])
+    : doc.status
+  return <DocumentContent key={identity} {...props} sessionId={sessionId} doc={doc} />
+}
+
+function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { status: 'idle' }> }) {
+  const { t, doc } = props
   const [draft, setDraft] = useState('')
   const [copied, setCopied] = useState<string | undefined>(undefined)
   const [editingTitle, setEditingTitle] = useState(false)
@@ -111,17 +136,15 @@ export function DocPanel(props: DocPanelProps) {
   const [bodySavePending, setBodySavePending] = useState(false)
   const [bodySaveError, setBodySaveError] = useState('')
   const bodySaveRequestRef = useRef(0)
-  const readyNodeKey = doc.status === 'ready' ? `${doc.data.scope ?? 'auto'}:${doc.data.node.id}` : undefined
-
-  useEffect(() => {
-    bodySaveRequestRef.current += 1
-    setEditingBody(false)
-    setBodyDraft('')
-    setBodySavePending(false)
-    setBodySaveError('')
-    props.setBodyEditing(false)
-    return () => props.setBodyEditing(false)
-  }, [readyNodeKey, props.setBodyEditing])
+  const editing = useRef(props.setBodyEditing)
+  editing.current = props.setBodyEditing
+  useLayoutEffect(() => {
+    editing.current(false)
+    return () => {
+      bodySaveRequestRef.current += 1
+      editing.current(false)
+    }
+  }, [])
 
   const copy = (key: string, text: string): void => {
     void navigator.clipboard?.writeText(text)
@@ -129,10 +152,10 @@ export function DocPanel(props: DocPanelProps) {
     setTimeout(() => setCopied(current => (current === key ? undefined : current)), 1200)
   }
 
-  if (doc.status === 'idle') return null
   if (doc.status === 'loading') {
     return (
       <div className={css.panel}>
+        <button type="button" className={css.closeButton} onClick={props.closeDoc} title={t('doc.close')}>×</button>
         <div className={css.skeletonTitle} />
         <div className={css.skeletonLine} style={{ width: '40%' }} />
         <div className={css.skeletonLine} />
@@ -156,7 +179,7 @@ export function DocPanel(props: DocPanelProps) {
           <div className={css.errorTitle}>{notFound ? t('doc.notFound') : t('doc.loadFailed')}</div>
           <div className={css.errorDetail}>{doc.message}</div>
           <div className={css.errorActions}>
-            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId)}>
+            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId, doc.scope)}>
               {t('doc.retry')}
             </button>
             {notFound && (
@@ -277,7 +300,7 @@ export function DocPanel(props: DocPanelProps) {
           <span className={css.relationLabel}>{t('doc.runs')}</span>
           <div className={css.chipRow}>
             {doc.data.runs.map(link => (
-              <RunLinkChip key={link.id} link={link} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
+              <RunLinkChip key={link.id} link={link} disabled={scopedRunUnsupported} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
             ))}
           </div>
         </div>

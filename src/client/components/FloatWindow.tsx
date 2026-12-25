@@ -7,6 +7,7 @@
  * float-geometry before it reaches the persisted stores.
  */
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { mainSession } from '../main-session.ts'
 import type { PanelMode } from '../controller.ts'
 import { clampFloatPos, clampFloatSize, type FloatPos, type FloatSize } from '../float-geometry.ts'
 import type { ActiveInfo, TreeState } from '../store.ts'
@@ -62,7 +63,7 @@ export function FloatWindow(props: FloatWindowProps) {
   const mode = props.usePanelMode(snapshot => snapshot)
   const storedPos = props.useFloatPos(snapshot => snapshot)
   const storedSize = props.useFloatSize(snapshot => snapshot)
-  const current = props.useSessions((snapshot: { current?: string }) => snapshot.current) as string | undefined
+  const current = props.useSessions(mainSession) as string | undefined
 
   // Geometry is re-clamped against the LIVE viewport on every render: a
   // persisted preference must never strand the window off a resized screen.

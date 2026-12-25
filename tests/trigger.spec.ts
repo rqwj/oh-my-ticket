@@ -51,7 +51,7 @@ const GET_OK: RpcResultLike = {
 
 it('candidates maps search results and caches the lexicon', async () => {
   const rpc = stubRpc({ search: SEARCH_OK })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
 
   const candidates = await source.candidates(SESSION, { query: '登录', position: 'inline', signal: new AbortController().signal })
   expect(rpc.calls[0]).toEqual({ endpoint: 'search', payload: { sessionId: 'session-test', query: '登录', limit: 20 } })
@@ -72,7 +72,7 @@ it('candidates exclude archived, sink done, and color status icons', async () =>
       ],
     } as RpcResultLike,
   })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   const candidates = await source.candidates(SESSION, { query: '事', position: 'inline', signal: new AbortController().signal })
   // Archived (T-3) is never offered; done (T-1) sinks to the end.
   expect(candidates.map(c => c.name)).toEqual(['T-2', 'T-4', 'T-1'])
@@ -81,13 +81,13 @@ it('candidates exclude archived, sink done, and color status icons', async () =>
 
 it('candidates degrades to an empty list on RPC failure', async () => {
   const rpc = stubRpc({ search: { ok: false, error: { message: 'boom' } } })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   const candidates = await source.candidates(SESSION, { query: 'x', position: 'inline', signal: new AbortController().signal })
   expect(candidates).toEqual([])
 })
 
 it('onPick returns a ReferenceInsert for the picked node', () => {
-  const source = createTicketSource(stubRpc({}), undefined, t)
+  const source = createTicketSource(stubRpc({}), undefined, t, () => SESSION.sessionId)
   const outcome = source.onPick({
     candidate: { name: 'TICKET-0001' },
     session: SESSION,
@@ -107,7 +107,7 @@ it('onPick returns a ReferenceInsert for the picked node', () => {
 
 it('onPick labels the chip with id + title once candidates warmed the map', async () => {
   const rpc = stubRpc({ search: SEARCH_OK })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   await source.candidates(SESSION, { query: '', position: 'inline', signal: new AbortController().signal })
 
   const outcome = source.onPick({
@@ -121,9 +121,40 @@ it('onPick labels the chip with id + title once candidates warmed the map', asyn
   expect(outcome).toMatchObject({ insert: { label: 'TICKET-0001 登录接口' } })
 })
 
+it('serializes in the staged session even when another session searched for the same ID last', async () => {
+  const rpc = stubRpc({
+    search: ({ sessionId }) => ({ ok: true, value: [{ id: 'TICKET-0001', type: 'ticket', title: sessionId, status: 'open' }] }),
+    get: GET_OK,
+  })
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
+  const request = { query: '', position: 'inline' as const, signal: new AbortController().signal }
+  const candidates = await source.candidates(SESSION, request)
+  await source.candidates({ sessionId: 'unrelated' }, request)
+  const picked = source.onPick({
+    candidate: candidates[0]!, session: SESSION, position: 'inline', via: 'menu',
+    span: { start: 0, end: 1, draftRev: 0 },
+  })
+  expect(picked).toMatchObject({ insert: { label: 'TICKET-0001 session-test' } })
+  await source.codec!.serialize('TICKET-0001', request.signal)
+  expect(rpc.calls.at(-1)?.payload.sessionId).toBe(SESSION.sessionId)
+})
+
+it('blocks serialization without a staged session or when the user switches during the read', async () => {
+  const rpc = stubRpc({ get: GET_OK })
+  let session: string | undefined
+  const source = createTicketSource(rpc, undefined, t, () => session)
+  const signal = new AbortController().signal
+  await expect(source.codec!.serialize('TICKET-0001', signal)).rejects.toThrow('原会话')
+  expect(rpc.calls).toEqual([])
+  session = 'A'
+  const pending = source.codec!.serialize('TICKET-0001', signal)
+  session = 'B'
+  await expect(pending).rejects.toThrow('原会话')
+})
+
 it('codec serializes a reference into model-readable ticket content', async () => {
   const rpc = stubRpc({ get: GET_OK })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   const text = await source.codec!.serialize('TICKET-0001', new AbortController().signal)
 
   expect(text).toContain('<omt-ticket id="TICKET-0001" type="ticket" status="in_progress" title="登录接口">')
@@ -137,14 +168,14 @@ it('codec serializes a reference into model-readable ticket content', async () =
 
 it('codec throws on RPC failure (blocks the send per contract)', async () => {
   const rpc = stubRpc({ get: { ok: false, error: { message: 'NOT_FOUND: unknown node' } } })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   await expect(source.codec!.serialize('TICKET-9999', new AbortController().signal))
     .rejects.toThrow(/无法序列化 ticket 引用/)
 })
 
 it('warm populates the lexicon without blocking', async () => {
   const rpc = stubRpc({ search: SEARCH_OK })
-  const source = createTicketSource(rpc, undefined, t)
+  const source = createTicketSource(rpc, undefined, t, () => SESSION.sessionId)
   expect(source.lexicon?.(SESSION)).toBeUndefined()
   source.warm?.(SESSION)
   await new Promise(resolve => setTimeout(resolve, 0))
