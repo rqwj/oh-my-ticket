@@ -69,6 +69,55 @@ describe('GitHub workspace', () => {
     expect(((await screen.findByLabelText('Issue 引用')) as HTMLInputElement).value).toEqual('')
   })
 
+  it('discards a plan returned after a workspace change only in its originating home', async () => {
+    const calls: Record<string, unknown>[] = []
+    let finish!: (v: unknown) => void
+    const pending = new Promise((resolve) => {
+      finish = resolve
+    })
+    const call = async (p: Record<string, unknown>) => {
+      calls.push(p)
+      switch (p.action) {
+        case 'state':
+          return {
+            ...state,
+            homeId: p.homeId,
+            inboxes: [{ repositoryId: repository.repositoryId, available: true, sources: [source] }],
+          }
+        case 'preview':
+          return { issue }
+        case 'plan':
+          return pending
+        case 'discard':
+          return { discarded: true }
+        default:
+          throw new Error('unexpected call')
+      }
+    }
+    const { rerender } = desk(call)
+    await screen.findByLabelText('Issue 引用')
+    fireEvent.click(screen.getByText('收件箱'))
+    fireEvent.click(await screen.findByText('拟定任务'))
+    fireEvent.click(await screen.findByText('预览派工'))
+    expect(calls.at(-1)?.action).toBe('plan')
+    rerender(
+      <GitHubPanel
+        home={{ ...home, homeId: 'h_two' }}
+        call={call}
+        openTicket={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    )
+    await screen.findByLabelText('Issue 引用')
+    const preview = { homeId: home.homeId, previewId: 'a'.repeat(24) }
+    finish({ preview, issue, project, warning: 'Check scope' })
+    await waitFor(() =>
+      expect(calls.filter((c) => c.action === 'discard')).toEqual([{ action: 'discard', ...preview }]),
+    )
+    expect(screen.queryByText(issue.title)).toBeNull()
+    expect(screen.queryByText('确认并运行')).toBeNull()
+  })
+
   it('hides generic confirmation and control on dedicated runs', async () => {
     const open = vi.fn()
     const run = { id: 'RUN-001', status: 'running' }

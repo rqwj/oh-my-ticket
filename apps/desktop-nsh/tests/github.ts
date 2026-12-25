@@ -24,6 +24,7 @@ export function github(p: Record<string, unknown>) {
     codeDir: '/sample',
   }
   const attempt = () => ({
+    homeId: p.homeId,
     attemptId: previewId,
     preview: approved,
     createdAtMs: Date.now(),
@@ -41,7 +42,7 @@ export function github(p: Record<string, unknown>) {
         projects: [project],
         inboxes: [],
         attempts: launches ? [attempt()] : [],
-        bindings: linked ? [{ nodeId, source, leaf: true, detached: false, missing: false }] : [],
+        bindings: linked ? [{ nodeId, source, leaf: true, canPlan: true, detached: false, missing: false }] : [],
       }
     case 'preview':
       return {
@@ -65,6 +66,7 @@ export function github(p: Record<string, unknown>) {
       if ((p.spec as { goal?: string }).goal !== 'Fix counter' || launches)
         throw new Error('expected a local goal')
       approved = {
+        homeId: p.homeId,
         source,
         spec: p.spec,
         previewId,

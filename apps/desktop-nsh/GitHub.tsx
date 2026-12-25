@@ -56,7 +56,9 @@ export function GitHub(p: { s: Store; call: Call }) {
     selectedId: s.detail()?.node.nodeId,
     openAt: s.githubEntry(),
     call: async (params) => {
-      if (s.home()?.homeId !== home.homeId) throw new Error('工作区已切换，请重新预览')
+      // Cleanup may need the original home after the user has switched away.
+      if (params.homeId !== home.homeId || (params.action !== 'discard' && s.home()?.homeId !== home.homeId))
+        throw new Error('工作区已切换，请重新预览')
       return p.call('github/operator', params)
     },
     // Returning to the ticket list reloads the selected workspace.

@@ -19,19 +19,25 @@ pub fn validate_base(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && hex(value)
 }
 
-/// Only ordinary repository files. Paths are compared literally to tree
-/// entries; no filesystem normalization, glob expansion or symlink following.
+/// Proposal targets and the check script use a restricted literal syntax.
 pub fn ordinary_path(path: &str) -> bool {
-    if path.is_empty() || path.len() > 240 {
-        return false;
-    }
-    let path = path.to_ascii_lowercase();
+    path.len() <= 240
+        && path.split('/').all(|component| {
+            !component.starts_with('-')
+                && component
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        })
+        && validator_path(path)
+}
+
+/// The validator reads pinned Git entries by their literal names, including
+/// spaces and Unicode. Keep private paths out of both the tree and proposals.
+pub fn validator_path(path: &str) -> bool {
+    let path = path.to_lowercase();
     if path.split('/').any(|component| {
         component.is_empty()
-            || component.starts_with(['.', '-'])
-            || !component
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || component.starts_with('.')
             || component.starts_with("credentials.")
             || component.starts_with("secrets.")
             || matches!(

@@ -73,6 +73,9 @@ impl ClientKind {
 pub struct Credential {
     pub principal_id: String,
     pub actor_namespace: String,
+    /// The requested delegation survives even when the bounded namespace
+    /// grant falls back to the principal. Only the registry sets this bit.
+    delegated: bool,
     pub kind: ClientKind,
     pub homes: Vec<String>,
     pub operations: Vec<String>,
@@ -85,6 +88,7 @@ impl Credential {
     /// exec namespace cannot administer a project or approve an issue.
     pub fn local_operator(&self) -> bool {
         matches!(self.kind, ClientKind::Cli | ClientKind::Desktop)
+            && !self.delegated
             && self.principal_id == self.actor_namespace
     }
 
@@ -128,18 +132,44 @@ impl Registry {
         open_home_ids: &[String],
         clock: &Arc<dyn MillisClock>,
     ) -> Result<(String, Credential), omt_storage::Problem> {
+        self.issue_with_session(peer, kind, requested, None, open_home_ids, clock)
+    }
+
+    pub(crate) fn issue_with_session(
+        &self,
+        peer: PeerId,
+        kind: ClientKind,
+        requested: &Value,
+        session_id: Option<&Value>,
+        open_home_ids: &[String],
+        clock: &Arc<dyn MillisClock>,
+    ) -> Result<(String, Credential), omt_storage::Problem> {
         let base = format!("{}:{}", kind.as_str(), peer.pid);
-        // Actor namespace grant: base or base/nested only (never foreign).
-        let mut actor_namespace = base.clone();
-        if let Some(requested_ns) = requested.get("actorNamespace").and_then(|v| v.as_str()) {
-            let nested = format!("{base}/");
-            if (requested_ns == base || requested_ns.starts_with(&nested))
-                && !requested_ns.is_empty()
-                && requested_ns.len() <= 64
-            {
-                actor_namespace = requested_ns.to_string();
-            }
-        }
+        let requested_actor = requested.get("actorNamespace");
+        // A top-level CLI may explicitly request its own base. Any other
+        // actor or a session (even malformed) must never elevate on fallback.
+        let delegated = session_id.is_some()
+            || requested_actor.is_some_and(|actor| actor.as_str() != Some(base.as_str()));
+
+        // A valid session takes precedence over the requested actor. Its
+        // suffix and the complete grant have independent 64-byte limits.
+        let nested = format!("{base}/");
+        let session_namespace = session_id
+            .and_then(Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            })
+            .map(|id| format!("{nested}{id}"));
+        let actor_namespace = session_namespace
+            .as_deref()
+            .or_else(|| requested_actor.and_then(Value::as_str))
+            .filter(|ns| ns.len() <= 64 && ns.starts_with(&nested))
+            .unwrap_or(&base)
+            .to_owned();
 
         // Home scope: explicit list ∩ currently-open homes; omitted/empty →
         // all open homes (recorded explicitly on the credential).
@@ -178,8 +208,9 @@ impl Registry {
 
         let token = entropy::token_hex();
         let credential = Credential {
-            principal_id: base.clone(),
+            principal_id: base,
             actor_namespace,
+            delegated,
             kind,
             homes,
             operations,
@@ -357,6 +388,34 @@ mod tests {
             .unwrap();
         assert_eq!(credential.actor_namespace, "mcp:4242/exec:e1");
         assert_eq!(credential.principal_id, "mcp:4242");
+    }
+
+    #[test]
+    fn fallback_cannot_share_operator_authority_with_a_sibling_token() {
+        let registry = Registry::new();
+        let peer = PeerId {
+            pid: 4242,
+            uid: None,
+        };
+        let clock = clock();
+        let (operator, _) = registry
+            .issue(peer, ClientKind::Cli, &Value::Null, &[], &clock)
+            .unwrap();
+        let (session, _) = registry
+            .issue_with_session(
+                peer,
+                ClientKind::Cli,
+                &Value::Null,
+                Some(&json!("s".repeat(64))),
+                &[],
+                &clock,
+            )
+            .unwrap();
+        let operator = registry.validate(&operator, &clock).unwrap();
+        let session = registry.validate(&session, &clock).unwrap();
+        assert_eq!(session.actor_namespace, operator.actor_namespace);
+        assert!(operator.local_operator());
+        assert!(!session.local_operator());
     }
 
     /// A foreign top-level namespace (not equal to base, not nested under

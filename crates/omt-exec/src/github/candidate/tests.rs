@@ -158,6 +158,18 @@ fn reject_symlink_components_and_gitlinks_even_with_an_ordinary_target() {
 fn worker_receives_only_approved_inputs_patch_replays_and_workspaces_drop() {
     let (dir, spec) = setup("# pristine-check\nexit 0\n");
     let repo = dir.path();
+    let private_paths = [
+        ".omt/local.txt",
+        "测试 数据/.hidden/case.txt",
+        "测试 数据/credentials.json",
+        "测试 数据/private key.PEM",
+    ];
+    for name in private_paths {
+        let path = repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "private-value").unwrap();
+    }
+    save(repo);
     let base = baseline(repo, &spec).unwrap();
     let mut workspace = Workspace::prepare(repo, &spec, &base).unwrap();
     let worker = workspace.worker_dir().to_owned();
@@ -199,7 +211,10 @@ fn worker_receives_only_approved_inputs_patch_replays_and_workspaces_drop() {
         .unwrap()
         .to_owned();
     assert!(!candidate.starts_with(repo) && !candidate.starts_with(&worker));
-    for name in [".env", ".omt", ".git", "credentials.json"] {
+    for name in [".env", ".omt", ".git", "credentials.json"]
+        .into_iter()
+        .chain(private_paths)
+    {
         assert!(!candidate.join(name).exists());
     }
     let replay = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -299,6 +314,46 @@ exit 0
     assert_eq!(result.code(), Some(0));
     assert!(!repo.join("outside").exists());
     assert_eq!(baseline(repo, &spec).unwrap(), base);
+}
+
+#[test]
+fn validator_enumerates_read_only_fixtures_with_spaces_and_unicode() {
+    let script = r#"
+actual=$(cat src/counter.js) || exit 1
+for fixture in tests/cases/*.txt; do
+    expected=$(cat "$fixture") || exit 1
+    [ "$actual" = "$expected" ] || exit 42
+done
+"#;
+    for name in ["edge case.txt", "边界.txt"] {
+        let (dir, spec) = setup(script);
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("tests/cases")).unwrap();
+        fs::write(repo.join("tests/cases/basic.txt"), "return 2").unwrap();
+        let fixture = format!("tests/cases/{name}");
+        fs::write(repo.join(&fixture), "return 3").unwrap();
+        save(repo);
+
+        let mut invalid = spec.clone();
+        invalid.paths = vec![fixture.clone()];
+        assert!(baseline(repo, &invalid).is_err());
+        let base = baseline(repo, &spec).unwrap();
+        let mut work = Workspace::prepare(repo, &spec, &base).unwrap();
+        let prompt = String::from_utf8(work.prompt().unwrap()).unwrap();
+        assert!(!prompt.contains("return 3"));
+        let proposal = serde_json::json!({"files":[{"path":fixture,"content":"return 2"}]});
+        assert!(work.apply(&serde_json::to_vec(&proposal).unwrap()).is_err());
+        work.apply(OK).unwrap();
+        let result = work
+            .validator()
+            .unwrap()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(42), "{fixture}");
+    }
 }
 
 #[test]

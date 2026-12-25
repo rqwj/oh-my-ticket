@@ -870,6 +870,10 @@ export interface GitHubBinding {
   archived?: boolean;
   leaf?: boolean;
   active?: boolean;
+  /**
+   * Local eligibility of this linked ticket. Planning and confirmation recheck the ticket, project and live Issue.
+   */
+  canPlan: boolean;
   [k: string]: unknown;
 }
 /**

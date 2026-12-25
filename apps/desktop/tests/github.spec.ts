@@ -82,10 +82,262 @@ function fixture(custom: Record<string, unknown> = {}) {
     if (!btn) throw new Error('Missing button ' + name + ' on ' + page.title)
     await btn.run()
   }
-  return { desk, close, press, calls, onChanged }
+  return { desk, close, press, calls, onChanged, results }
 }
 
+function deferred() {
+  let resolve!: (value: unknown) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise((yes, no) => {
+    resolve = yes
+    reject = no
+  })
+  return { promise, resolve, reject }
+}
+
+async function draftTask({ desk, press }: ReturnType<typeof fixture>) {
+  await vi.waitFor(() => expect(desk.read().busy).toBe(false))
+  desk.select('inbox')
+  await press('读取收件箱')
+  await press('拟定任务')
+  desk.set('goal', spec.goal)
+  desk.set('paths', spec.paths[0])
+  desk.set('check', spec.check)
+}
+
+const running = { ...attempt, state: 'running' }
+const other = {
+  ...running,
+  attemptId: 'b'.repeat(24),
+  runId: 'RUN-0002',
+  preview: { ...running.preview, previewId: 'b'.repeat(24), spec: { ...spec, goal: 'Another goal' } },
+}
+
+describe('GitHub desk navigation', () => {
+  it('keeps Stop available during polling and ignores the reply once confirmation opens', async () => {
+    const poll = deferred()
+    const { desk, press, close, results, calls } = fixture({
+      state: { ...state, attempts: [running] },
+      status: { attempt: running },
+    })
+    await vi.waitFor(() => expect(desk.read().busy).toBe(false))
+    vi.useFakeTimers()
+    try {
+      desk.select('history')
+      await press('查看派工')
+      results.status = poll.promise
+      await vi.advanceTimersByTimeAsync(2200)
+      expect(calls.filter((c) => c.action === 'status')).toHaveLength(2)
+      expect(desk.read().busy).toBe(false)
+      await press('停止派工')
+      expect(desk.read().title).toBe('停止本次派工？')
+      poll.resolve({ attempt })
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(desk.read().title).toBe('停止本次派工？')
+      expect(calls.map((c) => c.action)).toEqual(['state', 'status', 'status'])
+      results.status = { attempt: { ...running, state: 'stopped' } }
+      await press('确认停止')
+      expect(desk.read().title).toBe('已停止')
+      expect(calls.filter((c) => c.action === 'stop')).toEqual([
+        { action: 'stop', previewId: running.attemptId, homeId: home.homeId, confirm: true },
+      ])
+    } finally {
+      close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes visible history when a confirmed launch finishes after navigation', async () => {
+    const launch = deferred()
+    const f = fixture({ run: launch.promise })
+    await draftTask(f)
+    await f.press('预览派工')
+    const pending = f.press('确认并运行')
+    f.desk.select('history')
+    expect(f.desk.read().rows[0].title).toContain('还没有')
+    f.results.state = { ...state, attempts: [running] }
+    launch.resolve({ created: true, attempt: running })
+    await pending
+    expect(f.desk.read().title).toBe('最近派工')
+    expect(f.desk.read().rows[0].info).toContain(running.runId)
+    expect(f.onChanged).toHaveBeenCalledOnce()
+    expect(f.calls.filter((c) => c.action === 'run')).toHaveLength(1)
+    expect(f.calls.some((c) => c.action === 'discard' || c.action === 'status')).toBe(false)
+    f.close()
+  })
+
+  it.each([
+    { reply: 'acknowledged', delayed: 'run' },
+    { reply: 'lost', delayed: 'run' },
+    { reply: 'acknowledged', delayed: 'state' },
+    { reply: 'lost', delayed: 'state' },
+  ])('preserves a newer stop dialog after an $reply run with delayed $delayed', async ({ reply, delayed }) => {
+    const launch = deferred()
+    const refresh = deferred()
+    const f = fixture({
+      run: launch.promise,
+      state: { ...state, attempts: [other] },
+      status: { attempt: other },
+    })
+    await draftTask(f)
+    await f.press('预览派工')
+    const pending = f.press('确认并运行')
+    const settle = () => {
+      if (reply === 'lost') launch.reject(new Error('lost reply'))
+      else launch.resolve({ created: true, attempt: running })
+    }
+    f.results.state = refresh.promise
+    if (delayed === 'state') {
+      settle()
+      await vi.waitFor(() => expect(f.calls.at(-1)?.action).toBe('state'))
+    }
+    f.desk.select('history')
+    await f.press('查看派工')
+    await f.press('停止派工')
+    f.results.status = { attempt: running }
+    if (delayed === 'run') settle()
+    refresh.resolve({ ...state, attempts: [running, other] })
+    await pending
+    await f.desk.reload()
+    expect(f.desk.read().title).toBe('停止本次派工？')
+    expect(f.desk.read().rows[0].info).toContain(other.runId)
+    expect(f.onChanged).toHaveBeenCalledOnce()
+    expect(f.calls.filter((c) => c.action === 'status').map((c) => c.previewId)).toEqual([other.attemptId])
+    expect(f.calls.filter((c) => c.action === 'run')).toHaveLength(1)
+    f.close()
+  })
+
+  it('recovers a lost acknowledgement by reading the original preview once', async () => {
+    const f = fixture({ run: new Error('lost reply'), status: { attempt: running } })
+    await draftTask(f)
+    await f.press('预览派工')
+    f.results.state = { ...state, attempts: [running] }
+    await f.press('确认并运行')
+    expect(f.desk.read().title).toBe('Pi 执行中')
+    expect(f.calls.filter((c) => c.action === 'status').map((c) => c.previewId)).toEqual([preview.previewId])
+    expect(f.calls.filter((c) => c.action === 'run')).toHaveLength(1)
+    f.close()
+  })
+
+  it('identifies a competing confirmation in history before exposing the other attempt', async () => {
+    const f = fixture({ run: { created: false, attempt: other }, status: { attempt: other } })
+    await draftTask(f)
+    await f.press('预览派工')
+    f.results.state = { ...state, attempts: [other] }
+    await f.press('确认并运行')
+    expect(f.desk.read().title).toBe('最近派工')
+    expect(f.desk.read().message).toContain('本次任务未启动')
+    expect(f.desk.read().message).toContain(other.attemptId)
+    expect(JSON.stringify(f.desk.read())).not.toContain('停止派工')
+    expect(f.calls.some((c) => c.action === 'status' || c.action === 'stop')).toBe(false)
+    await f.press('查看已有派工')
+    expect(f.calls.at(-1)).toMatchObject({ action: 'status', previewId: other.attemptId })
+    expect(f.desk.read().rows[1].text).toBe(other.preview.spec.goal)
+    f.close()
+  })
+
+  it('opens a same-ID replay without another launch', async () => {
+    const f = fixture({ run: { created: false, attempt: running } })
+    await draftTask(f)
+    await f.press('预览派工')
+    await f.press('确认并运行')
+    expect(f.desk.read().title).toBe('Pi 执行中')
+    expect(f.desk.read().message).toBe('')
+    expect(f.calls.filter((c) => c.action === 'run')).toHaveLength(1)
+    f.close()
+  })
+
+  it('never recovers a confirmation into another home after disconnect', async () => {
+    const launch = deferred()
+    const f = fixture({ run: launch.promise })
+    await draftTask(f)
+    await f.press('预览派工')
+    const pending = f.press('确认并运行')
+    f.close()
+    launch.resolve({ created: true, attempt: running })
+    await pending
+    expect(f.calls.at(-1)?.action).toBe('run')
+    expect(f.onChanged).not.toHaveBeenCalled()
+  })
+
+  it.each(['navigate', 'disconnect'])('discards a visible preview on %s, even during reload', async (exit) => {
+    const f = fixture()
+    await draftTask(f)
+    await f.press('预览派工')
+    const read = deferred()
+    f.results.state = read.promise
+    const reloading = f.desk.reload()
+    if (exit === 'navigate') f.desk.select('history')
+    f.close()
+    read.resolve(state)
+    await reloading
+    expect(f.calls.filter((c) => c.action === 'discard')).toEqual([
+      { action: 'discard', homeId: home.homeId, previewId: preview.previewId },
+    ])
+  })
+
+  it('discards a late plan after navigation without replacing the current list', async () => {
+    const reply = deferred()
+    const f = fixture({ plan: reply.promise })
+    await draftTask(f)
+    const pending = f.press('预览派工')
+    f.desk.select('history')
+    reply.resolve({ preview: { ...preview, spec }, issue, project, warning: 'Check scope' })
+    await pending
+    expect(f.calls.at(-1)).toEqual({ action: 'discard', homeId: home.homeId, previewId: preview.previewId })
+    expect(f.desk.read().title).toBe('最近派工')
+    expect(f.desk.read().error).toBe('')
+    f.close()
+  })
+
+  it('drops titles for replaced and removed revisions until an explicit remote refresh', async () => {
+    const f = fixture()
+    await vi.waitFor(() => expect(f.desk.read().busy).toBe(false))
+    f.desk.select('inbox')
+    await f.press('读取收件箱')
+    const box = { repositoryId: source.repositoryId, sources: [source], available: true }
+    f.results.state = { ...state, inboxes: [box] }
+    await f.desk.reload()
+    expect(f.desk.read().rows[1].info).toBe(issue.title)
+    const revised = { ...source, contentHash: 'e'.repeat(64) }
+    const currentBox = { ...box, sources: [revised] }
+    f.results.state = { ...state, inboxes: [currentBox] }
+    await f.desk.reload()
+    expect(f.desk.read().rows[1].info).toBeUndefined()
+    expect(f.calls.filter((c) => c.action === 'inbox')).toHaveLength(1)
+    f.results.inbox = { inbox: currentBox, issues: [{ source: revised, title: 'New title' }] }
+    await f.press('读取收件箱')
+    expect(f.desk.read().rows[1].info).toBe('New title')
+    f.results.state = state
+    await f.desk.reload()
+    f.results.state = { ...state, inboxes: [currentBox] }
+    await f.desk.reload()
+    expect(f.desk.read().rows[1].info).toBeUndefined()
+    f.close()
+  })
+})
+
 describe('desktop GitHub consent', () => {
+  it('offers planning only for bindings locally eligible according to the daemon', async () => {
+    const binding = { source, leaf: true, archived: false, active: false, detached: false, missing: false }
+    const f = fixture({
+      state: {
+        ...state,
+        bindings: [
+          { ...binding, nodeId: 'TICKET-0001', canPlan: false },
+          { ...binding, nodeId: 'TICKET-0002', canPlan: true },
+        ],
+      },
+    })
+    await vi.waitFor(() => expect(f.desk.read().busy).toBe(false))
+    f.desk.select('links')
+    const buttons = f.desk.read().rows.map((r) => r.actions?.map((a) => a.label))
+    expect(buttons[0]).toContain('核对来源')
+    expect(buttons[0]).not.toContain('拟定任务')
+    expect(buttons[1]).toContain('拟定任务')
+    f.close()
+  })
+
   it('does no remote work until asked and keeps raw remote content out of the request', async () => {
     const { desk, calls, close, press } = fixture()
     await vi.waitFor(() => expect(desk.read().busy).toBe(false))
@@ -182,6 +434,7 @@ describe('desktop GitHub consent', () => {
       nodeId: 'TICKET-0001',
       source: { ...source, ready: false },
       leaf: true,
+      canPlan: true,
       detached: false,
       missing: false,
     }

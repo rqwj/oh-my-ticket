@@ -426,6 +426,35 @@ impl Client {
 }
 
 #[test]
+fn binding_projects_local_plan_eligibility_for_linked_tickets() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, project) = setup(&ctx);
+    let source = issue();
+    let node = c.call("github/link", create(&project, &source))["nodeId"].clone();
+    for status in ["open", "done", "skipped", "open"] {
+        c.call(
+            "node/update",
+            json!({"nodeId":node,"changes":{"status":status}}),
+        );
+        let state = c.call("github/state", json!({"source":source}));
+        for binding in [&state["bindings"][0], &state["match"]] {
+            assert_eq!(binding["leaf"], true);
+            assert_eq!(binding["active"], false);
+            assert_eq!(binding["canPlan"], status == "open", "{status}");
+        }
+        if status != "open" {
+            c.refused("github/plan", preview_req(&project, &source, Some(&node)));
+        }
+    }
+    let preview = c.plan(&project, &source, Some(&node));
+    c.approve(&preview);
+    let state = c.call("github/state", json!({"source":source}));
+    assert_eq!(state["match"]["active"], true);
+    assert_eq!(state["match"]["canPlan"], false);
+    c.refused("github/plan", preview_req(&project, &source, Some(&node)));
+}
+
+#[test]
 fn complete_inbox_only_no_auto_dispatch_and_revocations_are_per_entry() {
     let ctx = TestCtx::spawn();
     let (_proc, _, mut c, _, p) = setup(&ctx);

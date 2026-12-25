@@ -229,33 +229,67 @@ fn busy(conn: &rusqlite::Connection, node_id: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn binding_view(ctx: &Ctx, b: &links::Binding) -> Result<Value> {
+// Keep the state projection and the live checks at plan/confirm in sync.
+// Reuse the node and child lookup already needed for the binding view.
+fn plan_parent(ctx: &Ctx, node: &NodeRow, leaf: bool) -> Result<String> {
+    if node.node_type != NodeType::Ticket
+        || node.archived
+        || matches!(node.status, NodeStatus::Done | NodeStatus::Skipped)
+        || !leaf
+    {
+        return Err(conflict("只能派发未归档、未完成且没有子项的 Ticket"));
+    }
+    let parent = store::parent_of(ctx.storage.conn(), &node.id)?
+        .ok_or_else(|| conflict("请先为工单选择父项"))?;
+    destination(ctx, &parent.id)?;
+    Ok(parent.id)
+}
+
+fn binding_view(
+    ctx: &Ctx,
+    b: &links::Binding,
+    projects: &BTreeMap<String, Project>,
+) -> Result<Value> {
     let conn = ctx.storage.conn();
     let verified = links::verify(ctx.storage, b).is_ok();
-    let mut row = json!({"homeId":ctx.home_id()?,"nodeId":b.node_id,"detached":b.detached,"missing":!verified});
+    let mut row = json!({"homeId":ctx.home_id()?,"nodeId":b.node_id,"detached":b.detached,
+        "missing":!verified,"canPlan":false});
     if let Some(source) = &b.source {
         row["source"] = json!(source);
     }
     if let Some(n) = store::get_node(conn, &b.node_id)? {
         row["revision"] = json!(store::current_revision(conn, &n.id)?);
         row["archived"] = json!(n.archived);
-        row["leaf"] = json!(store::children_of(conn, &n.id)?.is_empty());
-        row["active"] = json!(busy(conn, &n.id)?);
+        let leaf = store::children_of(conn, &n.id)?.is_empty();
+        let active = busy(conn, &n.id)?;
+        let project = b
+            .source
+            .as_ref()
+            .and_then(|s| projects.get(&s.repository_id));
+        let can_plan = verified
+            && !b.detached
+            && !active
+            && project.is_some_and(|p| p.enabled)
+            && plan_parent(ctx, &n, leaf).is_ok();
+        row["leaf"] = json!(leaf);
+        row["active"] = json!(active);
+        row["canPlan"] = json!(can_plan);
     }
     Ok(row)
 }
 
 pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let conn = ctx.storage.conn();
+    let projects = projects(ctx)?;
     let list = links::list(conn)?
         .iter()
-        .map(|b| binding_view(ctx, b))
+        .map(|b| binding_view(ctx, b, &projects))
         .collect::<Result<Vec<_>>>()?;
-    let mut result = json!({"homeId":ctx.home_id()?,"projects":projects(ctx)?.into_values().collect::<Vec<_>>(),"bindings":list});
+    let mut result = json!({"homeId":ctx.home_id()?,"projects":projects.values().collect::<Vec<_>>(),"bindings":list});
     if params.get("source").is_some() {
         let source = parse_source(params)?;
         if let Some(b) = links::find(conn, &source)? {
-            result["match"] = binding_view(ctx, &b)?;
+            result["match"] = binding_view(ctx, &b, &projects)?;
         }
     }
     work::add_state(ctx, params, &mut result)?;

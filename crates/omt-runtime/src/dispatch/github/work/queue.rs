@@ -39,16 +39,8 @@ pub(super) fn ensure_leaf(
         .ok_or_else(|| conflict("请先确认 Issue 与此票的关联"))?;
     links::verify(ctx.storage, &binding)?;
     let node = require_node(conn, node_id)?;
-    if node.node_type != NodeType::Ticket
-        || node.archived
-        || matches!(node.status, NodeStatus::Done | NodeStatus::Skipped)
-        || !store::children_of(conn, node_id)?.is_empty()
-    {
-        return Err(conflict("只能派发未归档、未完成且没有子项的 Ticket"));
-    }
-    let parent = store::parent_of(conn, node_id)?.ok_or_else(|| conflict("请先为工单选择父项"))?;
-    destination(ctx, &parent.id)?;
-    Ok((node, parent.id))
+    let parent_id = plan_parent(ctx, &node, store::children_of(conn, node_id)?.is_empty())?;
+    Ok((node, parent_id))
 }
 
 fn target(

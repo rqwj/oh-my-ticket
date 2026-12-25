@@ -593,9 +593,10 @@
         "revision": {"$ref": "common.schema.json#/$defs/Revision"},
         "archived": {"type": "boolean"},
         "leaf": {"type": "boolean"},
-        "active": {"type": "boolean"}
+        "active": {"type": "boolean"},
+        "canPlan": {"type": "boolean", "description": "Local eligibility of this linked ticket. Planning and confirmation recheck the ticket, project and live Issue."}
       },
-      "required": ["homeId", "nodeId", "detached", "missing"]
+      "required": ["homeId", "nodeId", "detached", "missing", "canPlan"]
     },
     "GitHubStateParams": {
       "type": "object",
