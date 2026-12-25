@@ -663,7 +663,8 @@ mod f181_tests {
             });
             std::fs::write(home.join(LOCK_FILE_NAME), marker.to_string()).unwrap();
         }
-        let clock: Arc<dyn crate::clock::MillisClock> = Arc::new(crate::clock::SystemClock);
+        let clock: Arc<dyn crate::clock::MillisClock> =
+            Arc::new(crate::clock::FixedClock::at_ms(1_798_761_600_000));
         let barrier = Arc::new(std::sync::Barrier::new(ways));
         let home = home.to_path_buf();
         let handles: Vec<_> = (0..ways)
@@ -678,13 +679,13 @@ mod f181_tests {
                 })
             })
             .collect();
-        let mut holders = 0usize;
+        // The start barrier does not guarantee every thread has tried to open
+        // the marker by the time the first join returns. Keep every lease
+        // alive until the last contender finishes, including on slow runners.
+        let mut holders = Vec::new();
         for handle in handles {
             match handle.join().unwrap() {
-                Ok(handle) => {
-                    holders += 1;
-                    handle.release().unwrap();
-                }
+                Ok(handle) => holders.push(handle),
                 Err(problem) => {
                     // 被拒是合法的败者结局，但只能是 HOME_LOCKED/DAEMON_OWNS
                     assert!(
@@ -696,9 +697,16 @@ mod f181_tests {
             }
         }
         assert_eq!(
-            holders, 1,
+            holders.len(),
+            1,
             "每轮必须恰好一个持有者（ways={ways}, residual={residual}）"
         );
+        let winner = holders.pop().unwrap();
+        assert!(inode_is_flocked_public(&home).unwrap());
+        let marker: LockBody =
+            serde_json::from_slice(&std::fs::read(home.join(LOCK_FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(marker.token, winner.token());
+        winner.release().unwrap();
         // 轮结束后锁文件应被释放方移除（token 校验的 unlink）
         assert!(
             !home.join(LOCK_FILE_NAME).exists(),
