@@ -983,9 +983,21 @@ fn parse_omp_models(output: &str) -> Vec<ModelEntry> {
 /// 取前两列组成 `provider/model` id（pi `--model` 支持 provider/id 形式）。
 fn parse_pi_models(output: &str) -> Vec<ModelEntry> {
     let mut models = Vec::new();
+    // Pi also exits successfully when it prints login instructions instead
+    // of a model table. Never turn that prose into a selectable model ID.
+    let mut columns = 0;
     for line in output.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 || cols[0] == "provider" {
+        if cols.starts_with(&["provider", "model"]) {
+            columns = cols.len();
+            continue;
+        }
+        if columns == 0 || cols.len() != columns {
+            continue;
+        }
+        // The compact table has two columns. In the full table the next
+        // field is the context size (e.g. 128K, 1.0M).
+        if columns > 2 && !cols[2].starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
         let (provider, model) = (cols[0], cols[1]);
@@ -2052,6 +2064,27 @@ done
                 "P"
             ],
         );
+    }
+
+    #[test]
+    fn pi_model_list_requires_table_rows_not_login_guidance() {
+        let empty =
+            "No models available. Use /login to log into a provider via OAuth or API key.\n";
+        assert!(parse_models_output("pi", empty).is_empty());
+        let output = concat!(
+            "Checking configuration\n",
+            "provider model context\n",
+            "acme small 16K\n",
+            "No models available.\n",
+            "Login required\n",
+        );
+        let models = parse_models_output("pi", output);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "acme/small");
+        let compact = parse_models_output("pi", "provider model\nlocal preview\n");
+        assert_eq!(compact[0].id, "local/preview");
+        let recorded = include_str!("../../../fixtures/harness/pi/1.3.0/models.txt");
+        assert_eq!(parse_models_output("pi", recorded).len(), 59);
     }
 
     /// F-PI：pi --list-models 表格解析（表头跳过，provider/model 组 id）。
