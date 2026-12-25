@@ -724,7 +724,13 @@ fn route_method(
 
     // recent-* are global-home scoped without a homeId.
     let target_home = match request.params.get("homeId").and_then(|v| v.as_str()) {
-        Some(home_id) => homes.by_home_id(home_id),
+        Some(home_id) => match homes.by_home_id(home_id) {
+            Ok(target) => target,
+            Err(problem) => {
+                respond(line_tx, error_response_for_problem(&request.id, problem));
+                return;
+            }
+        },
         None => homes.global().or_else(|| homes.list().first().cloned()),
     };
     let Some(home) = target_home else {

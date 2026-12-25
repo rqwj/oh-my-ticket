@@ -589,6 +589,7 @@
         "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"},
         "source": {"$ref": "#/$defs/GitHubIssueSource"},
         "detached": {"type": "boolean"},
+        "fileSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the exact Markdown bytes of a verified detached ticket."},
         "missing": {"type": "boolean"},
         "revision": {"$ref": "common.schema.json#/$defs/Revision"},
         "archived": {"type": "boolean"},
@@ -644,7 +645,7 @@
     },
     "GitHubLinkParams": {
       "type": "object",
-      "description": "Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts a replacement title and body.",
+      "description": "Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.",
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "projectRevision": {"type": "string", "minLength": 1},
@@ -653,6 +654,7 @@
         "parentId": {"$ref": "common.schema.json#/$defs/NodeId"},
         "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"},
         "expectedRevision": {"$ref": "common.schema.json#/$defs/Revision"},
+        "expectedFileSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "title": {"type": "string", "minLength": 1},
         "body": {"type": "string", "minLength": 1}
       },

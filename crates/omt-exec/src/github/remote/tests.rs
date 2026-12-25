@@ -332,6 +332,23 @@ fn http_status_and_cli_failures_never_leak_diagnostics() {
 }
 
 #[test]
+fn rate_limit_deadlines_use_delay_then_reset_then_a_minute() {
+    let deadline = |retry_after_seconds, reset_at| {
+        RemoteError::RateLimited {
+            retry_after_seconds,
+            reset_at,
+        }
+        .retry_at_ms(10_500)
+    };
+    assert_eq!(deadline(Some(5), Some(45)), Some(15_500));
+    assert_eq!(deadline(None, Some(45)), Some(45_000));
+    assert_eq!(deadline(None, Some(10)), Some(70_500));
+    assert_eq!(deadline(None, None), Some(70_500));
+    assert_eq!(deadline(Some(u64::MAX), None), Some(i64::MAX));
+    assert_eq!(RemoteError::Forbidden.retry_at_ms(10_500), None);
+}
+
+#[test]
 fn command_is_fixed_read_only_noninteractive_and_uncached() {
     let cmd = gh_command("gh".as_ref(), ISSUE);
     assert_eq!(cmd.get_program(), "gh");

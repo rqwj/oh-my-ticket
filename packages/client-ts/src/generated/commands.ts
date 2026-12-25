@@ -862,6 +862,10 @@ export interface GitHubBinding {
   nodeId: string;
   source?: GitHubIssueSource;
   detached: boolean;
+  /**
+   * SHA-256 of the exact Markdown bytes of a verified detached ticket.
+   */
+  fileSha256?: string;
   missing: boolean;
   /**
    * Optimistic-concurrency revision counter of a node or run.
@@ -1060,11 +1064,11 @@ export interface GitHubConfigureResult {
   [k: string]: unknown;
 }
 /**
- * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts a replacement title and body.
+ * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
  */
 
 /**
- * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts a replacement title and body.
+ * Method github/link. Existing tickets require nodeId and expectedRevision. Only localize accepts and requires a replacement title, body and expectedFileSha256 from the reviewed binding.
  */
 export interface GitHubLinkParams {
   /**
@@ -1086,6 +1090,7 @@ export interface GitHubLinkParams {
    * Optimistic-concurrency revision counter of a node or run.
    */
   expectedRevision?: number;
+  expectedFileSha256?: string;
   title?: string;
   body?: string;
   [k: string]: unknown;

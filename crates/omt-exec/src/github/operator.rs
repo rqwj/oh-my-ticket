@@ -128,6 +128,112 @@ fn reviewed(args: &Value, mut preview: Value, receipt: String) -> Result<Option<
     Ok(Some(preview))
 }
 
+// Daemon messages and extensible details can include file paths, credentials
+// or request data. Only pass through bounded protocol identifiers, enum
+// values and counters that the operator UI and CLI can safely report.
+fn daemon_problem(method: &str, mut problem: Problem) -> Problem {
+    let mut details = problem.details.take().unwrap_or_default();
+    if let Some(fields) = details.as_object_mut() {
+        fields.retain(|key, value| match key.as_str() {
+            "transport" | "requiresRehandshake" | "retryable" => value.is_boolean(),
+            "expectedRevision" | "currentRevision" | "limit" | "observed" | "maxLength"
+            | "retryAfterMs" | "retryAtMs" => value.is_u64(),
+            "phase" => matches!(value.as_str(), Some("read" | "write")),
+            "kind" => matches!(
+                value.as_str(),
+                Some("method" | "node" | "home" | "run" | "run-item")
+            ),
+            "method" => value == method,
+            "id" | "nodeId" | "runId" | "homeId" => value.as_str().is_some_and(|id| {
+                id.len() <= 32
+                    && (id == method
+                        || id_matches_pattern(id)
+                        || id.strip_prefix("RUN-").is_some_and(|s| {
+                            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                        })
+                        || id.strip_prefix("h_").is_some_and(|s| {
+                            s.len() >= 6
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        }))
+            }),
+            "field" => matches!(
+                value.as_str(),
+                Some(
+                    "homeId"
+                        | "id"
+                        | "nodeId"
+                        | "parentId"
+                        | "projectRevision"
+                        | "expectedRevision"
+                        | "expectedFileSha256"
+                        | "action"
+                        | "title"
+                        | "body"
+                        | "source"
+                        | "sources"
+                        | "mode"
+                        | "repository"
+                        | "repositoryId"
+                        | "codeDir"
+                        | "enabled"
+                        | "previewId"
+                        | "attemptId"
+                        | "base"
+                        | "policyHash"
+                        | "spec"
+                        | "entry"
+                        | "claimHash"
+                        | "candidateHash"
+                        | "evidence"
+                )
+            ),
+            "rule" | "reason" => matches!(
+                value.as_str(),
+                Some(
+                    "github"
+                        | "github-binding"
+                        | "revision-mismatch"
+                        | "ambiguous-home-id"
+                        | "local-operator-required"
+                        | "operation-not-granted"
+                        | "home-not-scoped"
+                        | "missing-credential"
+                        | "expired-credential"
+                        | "unknown-credential"
+                        | "home-queue-depth"
+                        | "concurrent-connections"
+                        | "open-homes"
+                        | "idempotency-table"
+                )
+            ),
+            _ => false,
+        });
+    }
+    problem.message = match problem.code {
+        "NOT_FOUND" if details["kind"] == "method" => {
+            "当前 daemon 不支持 GitHub 联动，请先升级并重启"
+        }
+        "NOT_FOUND" if details["kind"] == "node" => "找不到指定工单",
+        "NOT_FOUND" => "找不到指定工作区或记录",
+        "IO" if details["transport"] == true && details["phase"] == "read" => {
+            "未收到 daemon 回执，操作可能已生效，请先核对状态"
+        }
+        "IO" => "无法完成工单工作区的读写，请检查 daemon 和本地文件",
+        "CONFLICT" if details["rule"] == "ambiguous-home-id" => {
+            return omt_domain::error::ambiguous_home_id()
+        }
+        "CONFLICT" => "工单或项目状态有冲突，请核对后重新预览",
+        "INVALID_INPUT" => "请核对 GitHub 操作参数",
+        "FORBIDDEN" | "UNAUTHORIZED" => "当前会话无权执行此操作",
+        "RATE_LIMITED" | "QUOTA_EXCEEDED" => "daemon 已达到资源限制，请稍后重试",
+        _ => "daemon 未能完成 GitHub 操作",
+    }
+    .into();
+    problem.details = details.is_object().then_some(details);
+    problem
+}
+
 pub(super) struct Session {
     pub(super) home_id: String,
     path: PathBuf,
@@ -140,7 +246,8 @@ impl Session {
     fn open(ctx: &local::Ctx, args: &Value) -> Result<Self> {
         let user_home = std::env::var_os("HOME").map(PathBuf::from);
         let (home_id, path, kind) =
-            local::resolve_home(ctx, LaunchOrigin::Cli, args, user_home.as_deref(), None)?;
+            local::resolve_home(ctx, LaunchOrigin::Cli, args, user_home.as_deref(), None)
+                .map_err(|p| daemon_problem("home/declare", p))?;
         if args.get("homeId").is_some() && args["homeId"] != home_id {
             return Err(conflict("工作区 ID 已变化"));
         }
@@ -156,7 +263,12 @@ impl Session {
             &path,
             Some(&home_id),
         )
-        .map_err(|e| Problem::new("IO", e))?;
+        .map_err(|_| Problem::new("IO", "无法连接到所选工作区的 daemon"))?;
+        // Older daemons route by the first matching ID. Check the final
+        // handshake after any home/declare, before sending even a read.
+        if !link.unique_home_id(&home_id) {
+            return Err(omt_domain::error::ambiguous_home_id());
+        }
         Ok(Self {
             home_id,
             path,
@@ -167,13 +279,9 @@ impl Session {
     }
     pub(super) fn rpc(&mut self, method: &str, mut params: Value) -> Result<Value> {
         params["homeId"] = json!(self.home_id);
-        self.link.call(method, params).map_err(|e| {
-            if e.contains("unknown method") {
-                conflict("当前 daemon 不支持 GitHub 联动，请先升级并重启")
-            } else {
-                conflict(&e)
-            }
-        })
+        self.link
+            .call_problem(method, params)
+            .map_err(|p| daemon_problem(method, p))
     }
 
     fn target(&mut self, id: &str, parent: bool) -> Result<Value> {
@@ -254,6 +362,11 @@ impl Session {
         let mut params = json!({"action":args["action"],"projectRevision":project.revision,
             "source":source,"nodeId":id,"expectedRevision":binding["revision"]});
         if localize {
+            let digest = binding["fileSha256"]
+                .as_str()
+                .filter(|v| omt_domain::github::dispatch::digest(v))
+                .ok_or_else(|| conflict("缺少本地工单文件摘要，请升级并重启 daemon 后重新预览"))?;
+            params["expectedFileSha256"] = json!(digest);
             params["title"] = json!(required(args, "title")?);
             params["body"] = json!(required(args, "body")?);
         }
@@ -472,5 +585,46 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
         "configure" | "disable" => session.configure(&args, &state, action == "configure"),
         "unlink" | "localize" => session.offline(&args, &state),
         _ => session.link(&args, &state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_upgrade_hint_uses_the_problem_kind_and_never_echoes_free_text() {
+        let method = "github/link";
+        let error = |code, details| {
+            daemon_problem(
+                method,
+                Problem {
+                    code,
+                    message: "unknown method: /private/body secret".into(),
+                    details: Some(details),
+                },
+            )
+        };
+        let missing = error("NOT_FOUND", json!({"kind":"method","id":method}));
+        assert_eq!(missing.code, "NOT_FOUND");
+        assert!(missing.message.contains("升级"));
+        assert_eq!(missing.details, Some(json!({"kind":"method","id":method})));
+        let invalid = error(
+            "INVALID_INPUT",
+            json!({
+                "field":"body", "path":"/private/path", "body":"secret", "source":{"title":"secret"},
+                "proof":"ab".repeat(32), "id":"secret", "reason":"secret", "phase":"secret",
+                "transport":{"token":"secret"}, "limit":"secret", "value":"secret"
+            }),
+        );
+        assert_eq!(invalid.code, "INVALID_INPUT");
+        assert!(!invalid.message.contains("升级"));
+        assert!(!invalid.message.contains("secret"));
+        assert_eq!(invalid.details, Some(json!({"field":"body"})));
+        let write = error("IO", json!({"transport":true,"phase":"write"}));
+        assert_eq!(
+            write.details,
+            Some(json!({"transport":true,"phase":"write"}))
+        );
     }
 }

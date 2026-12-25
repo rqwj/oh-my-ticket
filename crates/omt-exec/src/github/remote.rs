@@ -57,6 +57,25 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
+    /// Convert GitHub's delay or Unix reset time to the inbox deadline.
+    pub(super) fn retry_at_ms(self, now: i64) -> Option<i64> {
+        let Self::RateLimited {
+            retry_after_seconds,
+            reset_at,
+        } = self
+        else {
+            return None;
+        };
+        let millis = |s: u64| i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(1000);
+        Some(
+            retry_after_seconds
+                .map(|s| now.saturating_add(millis(s)))
+                .or_else(|| reset_at.map(millis))
+                .filter(|at| *at > now)
+                .unwrap_or_else(|| now.saturating_add(60_000)),
+        )
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput => "GITHUB_INVALID_INPUT",

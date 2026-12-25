@@ -251,9 +251,13 @@ fn binding_view(
     projects: &BTreeMap<String, Project>,
 ) -> Result<Value> {
     let conn = ctx.storage.conn();
-    let verified = links::verify(ctx.storage, b).is_ok();
+    let file = links::verified_file(ctx.storage, b).ok();
+    let verified = file.is_some();
     let mut row = json!({"homeId":ctx.home_id()?,"nodeId":b.node_id,"detached":b.detached,
         "missing":!verified,"canPlan":false});
+    if let Some(text) = file.filter(|_| b.detached) {
+        row["fileSha256"] = json!(omt_storage::files::sha256_hex(&text));
+    }
     if let Some(source) = &b.source {
         row["source"] = json!(source);
     }
@@ -397,7 +401,14 @@ fn change_ticket(
         json!({"nodeId":id}),
     )?;
     if action == "localize" {
-        links::release_detached(ctx.storage, &mut plan, &node)?;
+        let expected_file = require_str(params, "expectedFileSha256")?;
+        if !omt_domain::github::dispatch::digest(expected_file) {
+            return Err(invalid_input(
+                "expectedFileSha256",
+                "invalid ticket file digest",
+            ));
+        }
+        links::release_detached(ctx.storage, &mut plan, &node, expected_file)?;
         if let Some(p) = &parent {
             append_children_block_rewrite(ctx.storage, &mut plan.files, p)?;
         }
@@ -416,7 +427,11 @@ pub(super) fn link(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         require_str(params, "projectRevision")?,
         matches!(action, "unlink" | "localize"),
     )?;
-    if action != "localize" && (params.get("title").is_some() || params.get("body").is_some()) {
+    if action != "localize"
+        && ["title", "body", "expectedFileSha256"]
+            .iter()
+            .any(|key| params.get(key).is_some())
+    {
         return Err(invalid_input(
             "action",
             "only a confirmed local rewrite may supply content",

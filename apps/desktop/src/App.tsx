@@ -439,6 +439,7 @@ export function App() {
               )}
               {ticketTab === 'runs' && state.activeHome && (
                 <RunsPanel
+                  key={state.activeHome.homeId}
                   onGitHub={() => openGitHub('history')}
                   home={state.activeHome}
                   runs={state.runs}

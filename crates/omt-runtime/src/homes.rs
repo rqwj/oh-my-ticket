@@ -328,8 +328,19 @@ impl Homes {
         self.inner.lock().expect("homes").clone()
     }
 
-    pub fn by_home_id(&self, home_id: &str) -> Option<std::sync::Arc<OpenedHome>> {
-        self.list().into_iter().find(|home| home.home_id == home_id)
+    /// Select and check uniqueness in one snapshot. A restored copy can
+    /// share an ID with the original even after a client has enrolled.
+    pub fn by_home_id(
+        &self,
+        home_id: &str,
+    ) -> Result<Option<Arc<OpenedHome>>, omt_storage::Problem> {
+        let entries = self.inner.lock().expect("homes");
+        let mut matching = entries.iter().filter(|home| home.home_id == home_id);
+        let target = matching.next();
+        if matching.next().is_some() {
+            return Err(error::ambiguous_home_id());
+        }
+        Ok(target.cloned())
     }
 
     pub fn global(&self) -> Option<std::sync::Arc<OpenedHome>> {
@@ -719,10 +730,11 @@ impl Homes {
                 // Drain complete: release the kernel lock + marker, then
                 // evict our own registry entry (both exit paths converge).
                 let _ = storage.release_lock();
-                drop(hub_actor); // subscribers die with the hub clone
                 if let Ok(mut entries) = entries.lock() {
-                    entries.retain(|home| home.home_id != home_id_actor);
+                    // Each actor owns a distinct hub, even across restores.
+                    entries.retain(|home| !Arc::ptr_eq(&home.hub, &hub_actor));
                 }
+                drop(hub_actor);
                 if live.fetch_sub(1, Ordering::SeqCst) == 1 {
                     // Last actor leaving: wake the accept loop so the
                     // process finishes its clean shutdown.

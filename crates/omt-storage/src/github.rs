@@ -318,6 +318,12 @@ pub fn protected_run(conn: &Connection, run_id: &str) -> Result<bool> {
 }
 
 pub fn verify(storage: &Storage, binding: &Binding) -> Result<()> {
+    verified_file(storage, binding).map(drop)
+}
+
+/// Return the exact bytes checked against the marker. A preview must not
+/// hash a second read that could belong to a different edit.
+pub fn verified_file(storage: &Storage, binding: &Binding) -> Result<String> {
     if for_node(storage.conn(), &binding.node_id)?.as_ref() != Some(binding) {
         return Err(conflict("GitHub binding changed; reload first"));
     }
@@ -332,7 +338,7 @@ pub fn verify(storage: &Storage, binding: &Binding) -> Result<()> {
             "GitHub marker and local index disagree; review before continuing",
         ));
     }
-    Ok(())
+    Ok(file)
 }
 
 impl Binding {
@@ -425,10 +431,19 @@ pub fn release_detached(
     storage: &Storage,
     plan: &mut PreparedMutation,
     node: &NodeRow,
+    expected_file_sha256: &str,
 ) -> Result<()> {
     let binding = for_node(storage.conn(), &node.id)?
         .filter(|b| b.detached && b.source.is_some())
         .ok_or_else(|| conflict("release requires a verified detached source"))?;
+    // Pin review to the preimage used by plan_update. prepare() still
+    // compares this preimage to disk immediately before journaling.
+    if !plan.files.iter().any(|op| {
+        matches!(op, FileOp::Write { path, before_sha: Some(hash), .. }
+            if *path == node.path && hash == expected_file_sha256)
+    }) {
+        return Err(conflict("ticket file changed since preview"));
+    }
     plan_change(storage, plan, node, Some(&binding), None)
 }
 

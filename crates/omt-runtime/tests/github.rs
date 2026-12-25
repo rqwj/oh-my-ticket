@@ -155,6 +155,124 @@ fn explicit_home_and_local_operator_required_even_for_metadata() {
 }
 
 #[test]
+fn restored_copy_with_same_home_id_cannot_redirect_state_or_localize() {
+    use omt_storage::{backup, clock::FixedClock};
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, project) = setup(&ctx);
+    let node = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let original = c.detail(&node);
+    let path = original["node"]["path"].as_str().unwrap();
+    c.call(
+        "github/link",
+        json!({"action":"unlink","projectRevision":project["revision"],
+        "source":issue(),"nodeId":node,"expectedRevision":original["node"]["revision"]}),
+    );
+    let reviewed = c.call("github/state", json!({"source":issue()}));
+    let binding = &reviewed["match"];
+    let bundle = ctx.dir.path().join("bundle");
+    let copy = ctx.dir.path().join("restored");
+    backup::backup_home(&ctx.home, &bundle, &FixedClock::at_ms(0)).unwrap();
+    backup::restore_home(&bundle, &copy).unwrap();
+    let before = std::fs::read(ctx.home.join(path)).unwrap();
+    let declared = c
+        .socket
+        .call(
+            "home/declare",
+            authed(json!({"path":copy,"expectedHomeId":c.home}), &c.credential),
+        )
+        .unwrap();
+    assert_eq!(declared["homeId"], c.home);
+
+    // The original connection enrolled before the restore. Each RPC must
+    // choose the actor and check uniqueness against one live snapshot.
+    let state = c.request("github/state", json!({}));
+    let rewrite = c.request(
+        "github/link",
+        json!({"action":"localize",
+        "projectRevision":project["revision"],"source":issue(),"nodeId":node,
+        "expectedRevision":binding["revision"],"expectedFileSha256":binding["fileSha256"],
+        "title":"local only","body":"new instructions"}),
+    );
+    for result in [state, rewrite] {
+        assert!(
+            matches!(result, Err(RpcError::Problem { ref code, ref details })
+            if code == "CONFLICT" && details["rule"] == "ambiguous-home-id"),
+            "{result:?}"
+        );
+    }
+    // Both the path-based CLI and ID-based desktop must also refuse a
+    // duplicate handshake, even when connecting to an older daemon.
+    let operator = omt_exec::local::Ctx {
+        runtime_dir: ctx.runtime_dir.clone(),
+        omt_bin: env!("CARGO_BIN_EXE_omt").into(),
+        daemon_bin: None,
+    };
+    for args in [
+        json!({"action":"state","home":copy}),
+        json!({"action":"state","homeId":c.home}),
+    ] {
+        let err = omt_exec::github::operator::call(&operator, args).unwrap_err();
+        assert_eq!(err.code, "CONFLICT");
+        assert_eq!(err.details.unwrap()["rule"], "ambiguous-home-id");
+    }
+    assert_eq!(std::fs::read(ctx.home.join(path)).unwrap(), before);
+    assert_eq!(std::fs::read(copy.join(path)).unwrap(), before);
+
+    let other = c
+        .socket
+        .call(
+            "home/declare",
+            authed(json!({"path":ctx.global_home}), &c.credential),
+        )
+        .unwrap();
+    assert_ne!(other["homeId"], c.home);
+    let state = omt_exec::github::operator::call(
+        &operator,
+        json!({"action":"state","homeId":other["homeId"]}),
+    )
+    .unwrap();
+    assert_eq!(state["homeId"], other["homeId"]);
+    assert_eq!(state["bindings"], json!([]));
+}
+
+#[test]
+fn closing_a_restored_copy_only_evicts_its_own_actor() {
+    use omt_runtime::homes::{HomeKind, Homes};
+    use omt_storage::{backup, clock::FixedClock};
+    use std::sync::Arc;
+    let ctx = TestCtx::spawn();
+    let homes = Homes::new();
+    let open = |path| {
+        homes
+            .open(
+                path,
+                HomeKind::Workspace,
+                None,
+                Arc::new(FixedClock::at_ms(0)),
+                &Default::default(),
+            )
+            .unwrap()
+    };
+    let original = open(ctx.home.clone());
+    let bundle = ctx.dir.path().join("bundle");
+    let copy = ctx.dir.path().join("restored");
+    backup::backup_home(&ctx.home, &bundle, &FixedClock::at_ms(0)).unwrap();
+    backup::restore_home(&bundle, &copy).unwrap();
+    let restored = open(copy);
+    assert_eq!(restored.home_id, original.home_id);
+    assert!(restored.request_shutdown());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while homes.live_actor_count() > 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let remaining = homes.list();
+    homes.shutdown_all();
+    assert_eq!(remaining.len(), 1);
+    assert!(Arc::ptr_eq(&original, &remaining[0]));
+}
+
+#[test]
 fn first_import_is_atomic_and_duplicate_client_reuses_ticket_without_a_run() {
     let ctx = TestCtx::spawn();
     let (_proc, ep, mut c, parent, project) = setup(&ctx);
@@ -256,6 +374,32 @@ fn attach_refresh_detach_relink_preserves_notes_and_protects_children() {
     c.refused("github/link", args.clone());
     args["title"] = "local only".into();
     args["body"] = "revised instructions".into();
+    for invalid in [None, Some(json!("invalid"))] {
+        if let Some(digest) = invalid {
+            args["expectedFileSha256"] = digest;
+        }
+        assert!(matches!(c.request("github/link", args.clone()),
+            Err(RpcError::Problem { code, details }) if code == "INVALID_INPUT" && details["field"] == "expectedFileSha256"));
+    }
+    let detail = c.detail(&node);
+    let path = ctx.home.join(detail["node"]["path"].as_str().unwrap());
+    let original = std::fs::read_to_string(&path).unwrap();
+    let binding = &c.call("github/state", json!({"source":source}))["match"];
+    assert_eq!(
+        binding["fileSha256"],
+        omt_storage::files::sha256_hex(&original)
+    );
+    args["expectedFileSha256"] = binding["fileSha256"].clone();
+    // The operator may have already rechecked its receipt before this edit.
+    let edited = format!("{original}\neditor note\n");
+    std::fs::write(&path, &edited).unwrap();
+    assert!(matches!(c.request("github/link", args.clone()),
+        Err(RpcError::Problem { code, .. }) if code == "CONFLICT"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    let fresh = c.call("github/state", json!({"source":source}));
+    assert_eq!(fresh["match"]["detached"], true);
+    assert_eq!(fresh["match"]["revision"], args["expectedRevision"]);
+    args["expectedFileSha256"] = fresh["match"]["fileSha256"].clone();
     c.call("github/link", args);
     assert_ne!(c.detail(&node)["executionRestricted"], true);
     c.call("run/create", json!({"nodeIds":[node]}));

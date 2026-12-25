@@ -11,25 +11,6 @@ pub(super) fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
-fn retry_at(error: RemoteError) -> Option<i64> {
-    if let RemoteError::RateLimited {
-        retry_after_seconds,
-        reset_at,
-    } = error
-    {
-        let now = now_ms();
-        let millis = |s: u64| i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(1000);
-        Some(
-            retry_after_seconds
-                .map(|s| now.saturating_add(millis(s)))
-                .or_else(|| reset_at.map(millis))
-                .filter(|at| *at > now)
-                .unwrap_or(now + 60_000),
-        )
-    } else {
-        None
-    }
-}
 fn backoff(state: &Value, project: &Project) -> Result<()> {
     let inbox = state["inboxes"]
         .as_array()
@@ -63,7 +44,7 @@ impl Session {
         self.rpc("github/sync", params)
     }
     fn unavailable(&mut self, project: &Project, error: RemoteError) -> Problem {
-        let _ = self.observe(project, "unavailable", &[], retry_at(error));
+        let _ = self.observe(project, "unavailable", &[], error.retry_at_ms(now_ms()));
         remote_error(error)
     }
 

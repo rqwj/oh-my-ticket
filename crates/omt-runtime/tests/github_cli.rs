@@ -163,6 +163,95 @@ fn success(out: Output) -> Value {
 }
 
 #[test]
+fn github_missing_ticket_returns_the_daemon_problem() {
+    let rig = Rig::new();
+    rig.configure();
+    let err = rig.fail(&[
+        "github",
+        "preview",
+        "acme/app#42",
+        "--ticket",
+        "TICKET-9999",
+    ]);
+    let problem: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(problem["code"], "NOT_FOUND");
+    assert_eq!(
+        problem["details"],
+        json!({"kind":"node","id":"TICKET-9999"})
+    );
+    assert!(!err.contains("private-instructions"));
+}
+
+#[test]
+fn github_lost_confirmation_reply_keeps_the_transport_phase() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let rig = Rig::new();
+    rig.configure();
+    let preview = rig.ok(&["github", "preview", "acme/app#42"]);
+    let descriptor = omt_client::descriptor_path(&rig.ctx.runtime_dir);
+    let backend = omt_client::read_descriptor(&rig.ctx.runtime_dir).unwrap();
+    let socket = rig.ctx.dir.path().join("drop.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::write(
+        &descriptor,
+        serde_json::to_vec(&omt_client::Descriptor {
+            endpoint: socket.to_str().unwrap().into(),
+            ..backend.clone()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Forward discovery, enrollment and reads. Drop only the response to a
+    // successful live write, leaving the real daemon available for inspection.
+    let proxy = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut client = BufReader::new(stream.unwrap());
+            let mut request = String::new();
+            if client.read_line(&mut request).unwrap() == 0 {
+                continue; // Endpoint liveness probe.
+            }
+            let mut daemon = BufReader::new(UnixStream::connect(&backend.endpoint).unwrap());
+            for stream in [client.get_ref(), daemon.get_ref()] {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+            }
+            loop {
+                daemon.get_mut().write_all(request.as_bytes()).unwrap();
+                let mut response = String::new();
+                assert!(daemon.read_line(&mut response).unwrap() > 0);
+                let rpc: Value = serde_json::from_str(&request).unwrap();
+                if rpc["method"] == "github/link" {
+                    let result: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(result["result"]["nodeId"], "TICKET-0001");
+                    fs::write(&descriptor, serde_json::to_vec(&backend).unwrap()).unwrap();
+                    return;
+                }
+                client.get_mut().write_all(response.as_bytes()).unwrap();
+                request.clear();
+                if client.read_line(&mut request).unwrap() == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    let receipt = preview["receipt"].as_str().unwrap();
+    let err = rig.fail(&["github", "create", "acme/app#42", "--confirm", receipt]);
+    let problem: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(problem["code"], "IO");
+    assert_eq!(problem["details"], json!({"transport":true,"phase":"read"}));
+    assert!(!err.contains(receipt));
+    proxy.join().unwrap();
+    assert_eq!(
+        rig.ok(&["github", "state"])["bindings"][0]["nodeId"],
+        "TICKET-0001"
+    );
+}
+
+#[test]
 fn preview_uses_live_read_only_source_and_guards_confirmation() {
     let rig = Rig::new();
     rig.configure();
@@ -399,6 +488,17 @@ fn attach_refresh_relink_and_local_rewrite_are_explicit() {
         .as_str()
         .unwrap()
         .contains("concurrent note"));
+    // A direct editor save changes no SQLite revision and keeps the marker.
+    let reviewed = receipt();
+    let path = rig.ctx.home.join(after["node"]["path"].as_str().unwrap());
+    let edited = format!("{}\neditor note\n", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &edited).unwrap();
+    assert!(!rewrite(Some(&reviewed), body).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(
+        rig.ok(&["github", "state"])["bindings"][0]["detached"],
+        true
+    );
     let out = rewrite(Some(&receipt()), body);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("new local body"));
     assert_eq!(success(out)["nodeId"], id);
@@ -587,6 +687,7 @@ mode=$(cat "$HOME/mode")
 echo "raw-credential-must-not-persist" >&2
 case "$mode" in
   crash) exit 7 ;;
+  rate-limited) touch "$HOME/rate-limited"; mode=fixed ;;
   wait) touch "$HOME/ready"; sleep 25 ;;
   restart)
     touch "$HOME/ready"
@@ -762,6 +863,30 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
                     "expected {desired}, got {info}"
                 );
                 std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        fn wait_for_worker(&self, id: &str) {
+            // The ledger records the claim before Pi has read its input.
+            // Share the startup window with until(), but diagnose an early
+            // exit separately from a delayed ready signal.
+            let started = Instant::now();
+            let ready = self.ctx.dir.path().join("ready");
+            while !ready.is_file() {
+                let info = self.ok(&["github", "status", id]);
+                let attempt = &info["attempt"];
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(20)
+                        && matches!(attempt["state"].as_str(), Some("running" | "queued")),
+                    "worker not ready after {elapsed:?}, starts={}, state={}, reason={}",
+                    self.starts(),
+                    attempt["state"],
+                    attempt["reason"]
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                eprintln!("slow fixture worker startup: {:?}", started.elapsed());
             }
         }
         fn mode(&self, mode: &str) {
@@ -1008,11 +1133,7 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         let id = rig.plan(false);
         let original = rig.start(&id);
         let root = rig.ctx.dir.path();
-        let end = Instant::now() + Duration::from_secs(20);
-        while !root.join("ready").is_file() {
-            assert!(Instant::now() < end, "worker did not start");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        rig.wait_for_worker(&id);
         let old_pid = rig._proc.pid();
         rig._proc.kill();
         let _cleanup = Shutdown(&rig);
@@ -1036,6 +1157,33 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
     }
 
     #[test]
+    fn shim_rate_limit_blocks_manual_reads_without_another_gh_request() {
+        let rig = setup(true);
+        // The worker triggers a 429 on the shim's report read, after claim.
+        rig.mode("rate-limited");
+        let id = rig.plan(false);
+        rig.start(&id);
+        let info = rig.until(&id, "stopped");
+        assert_eq!(info["attempt"]["reason"], "sourceUnavailable");
+        let requests = rig.requests();
+        for args in [
+            ["github", "inbox", "acme/app"],
+            ["github", "preview", "acme/app#42"],
+        ] {
+            assert!(rig.fail(&args).contains("GITHUB_RATE_LIMITED"));
+            assert_eq!(rig.requests(), requests);
+        }
+        let state = rig.ok(&["github", "state"]);
+        let inbox = &state["inboxes"][0];
+        assert_eq!(inbox["available"], false);
+        let retry = inbox["retryAtMs"].as_i64().unwrap();
+        let start = info["attempt"]["createdAtMs"].as_i64().unwrap();
+        let end = info["attempt"]["updatedAtMs"].as_i64().unwrap();
+        assert!((start + 5_000..=end + 5_000).contains(&retry));
+        rig.assert_untouched();
+    }
+
+    #[test]
     fn stopping_or_refreshing_a_revocation_prevents_late_evidence() {
         for user_stop in [false, true] {
             let rig = setup(true);
@@ -1043,11 +1191,7 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
             let id = rig.plan(false);
             let started = rig.start(&id);
             rig.until(&id, "running");
-            let end = Instant::now() + Duration::from_secs(10);
-            while !rig.ctx.dir.path().join("ready").is_file() {
-                assert!(Instant::now() < end, "worker not started");
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            rig.wait_for_worker(&id);
             if user_stop {
                 let exec_id = started["attempt"]["execId"].as_str().unwrap();
                 let reply = rig.mcp_stop(exec_id);

@@ -1551,6 +1551,7 @@ export function useTreeStore() {
   const refreshRuns = useCallback(async (home: HomeInfo) => {
     try {
       const result = await omtCall<{ runs?: Array<RunSummary & { runId?: string }> }>('run/list', { homeId: home.homeId })
+      if (activeHomeRef.current?.homeId !== home.homeId) return
       // 线上 RunView 用 runId 键——与 nodeId 同一类边界归一化。
       const runs = (result.runs ?? []).map(wire => ({ ...wire, id: wire.runId ?? wire.id }))
       setState(s => ({ ...s, runs }))

@@ -245,7 +245,12 @@ fn link_refresh_detach_relink_and_confirmed_local_rewrite() {
     github::attach(&s, &mut p, &n, &issue, false).unwrap();
     s.execute(&p).unwrap();
     expect_problem(
-        github::release_detached(&s, &mut update(&s, "release", &n, None), &n),
+        github::release_detached(
+            &s,
+            &mut update(&s, "release", &n, None),
+            &n,
+            &s.files().hash_current(&n.path).unwrap().unwrap(),
+        ),
         "CONFLICT",
     );
     s.execute(&update(&s, "edit", &n, Some("local notes edited".into())))
@@ -269,8 +274,20 @@ fn link_refresh_detach_relink_and_confirmed_local_rewrite() {
             .contains("local notes edited"));
         assert!(github::protected(s.conn(), &n.id).unwrap());
     }
+    let reviewed = s.files().hash_current(&n.path).unwrap().unwrap();
     let mut p = update(&s, "local", &n, Some("approved local replacement".into()));
-    github::release_detached(&s, &mut p, &n).unwrap();
+    // The release checks the planned preimage independently of the
+    // currently matching file and marker on disk.
+    let mut stale = p.clone();
+    let omt_storage::FileOp::Write { before_sha, .. } = &mut stale.files[0] else {
+        panic!("expected ticket write");
+    };
+    *before_sha = Some("ab".repeat(32));
+    expect_problem(
+        github::release_detached(&s, &mut stale, &n, &reviewed),
+        "CONFLICT",
+    );
+    github::release_detached(&s, &mut p, &n, &reviewed).unwrap();
     s.execute(&p).unwrap();
     assert!(github::find(s.conn(), &issue).unwrap().is_none());
     assert!(!github::protected(s.conn(), &n.id).unwrap());

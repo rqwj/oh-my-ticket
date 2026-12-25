@@ -111,27 +111,26 @@ impl Guard<'_> {
         let result = remote::issue(&repo, source.number);
         let mut obs =
             json!({"repositoryId":source.repository_id,"projectRevision":p.project_revision});
-        match result {
+        let reason = match result {
             Ok(issue) if p.source_matches(&issue.source) => {
                 self.interrupt(a)?;
-                Ok(json!(issue.source))
+                return Ok(json!(issue.source));
             }
-            other => {
-                let reason = match other {
-                    Ok(issue) if issue.source.private == source.private => {
-                        obs["mode"] = json!("observe");
-                        obs["sources"] = json!([issue.source]);
-                        "sourceChanged"
-                    }
-                    _ => {
-                        obs["mode"] = json!("unavailable");
-                        "sourceUnavailable"
-                    }
-                };
-                let _ = self.call("github/sync", obs);
-                Err(reason)
+            Ok(issue) if issue.source.private == source.private => {
+                obs["mode"] = json!("observe");
+                obs["sources"] = json!([issue.source]);
+                "sourceChanged"
             }
-        }
+            unavailable => {
+                obs["mode"] = json!("unavailable");
+                if let Some(at) = unavailable.err().and_then(|err| err.retry_at_ms(now_ms())) {
+                    obs["retryAtMs"] = json!(at);
+                }
+                "sourceUnavailable"
+            }
+        };
+        let _ = self.call("github/sync", obs);
+        Err(reason)
     }
 
     fn submit(
@@ -327,11 +326,15 @@ fn wait(
     })
 }
 
-fn remaining(a: &Attempt) -> Duration {
-    let now = SystemTime::now()
+fn now_ms() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as i64;
+        .as_millis() as i64
+}
+
+fn remaining(a: &Attempt) -> Duration {
+    let now = now_ms();
     if now < a.created_at_ms {
         return Duration::ZERO;
     }
