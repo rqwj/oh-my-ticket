@@ -8,6 +8,7 @@ pub mod daemon_link;
 pub mod desktop_settings;
 pub mod executor;
 pub mod follow;
+pub mod github;
 pub mod grants;
 pub mod launch;
 pub mod layout;
