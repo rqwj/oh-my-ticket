@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { GitHubPanel } from '../src/GitHubPanel'
 import { RunsPanel } from '../src/RunsPanel'
+import { omtCall } from '../src/bridge'
 
 vi.mock('../src/bridge', () => ({ githubOperator: vi.fn(), omtCall: vi.fn() }))
 afterEach(cleanup)
@@ -116,6 +117,33 @@ describe('GitHub workspace', () => {
     )
     expect(screen.queryByText(issue.title)).toBeNull()
     expect(screen.queryByText('确认并运行')).toBeNull()
+  })
+
+  it('allows only cancellation when an ordinary Run acquires a reservation', async () => {
+    const run = { id: 'RUN-002', status: 'pending' }
+    const changed = vi.fn()
+    render(
+      <RunsPanel
+        home={home}
+        runs={[run]}
+        onChanged={changed}
+        fetchRun={async () => ({
+          run,
+          executionRestricted: true,
+          canCancel: true,
+          items: [{ nodeId: 'TICKET-0001', state: 'awaiting_confirmation', attempts: 1 }],
+        })}
+      />,
+    )
+    fireEvent.click(screen.getByText(run.id))
+    await screen.findByText('查看 GitHub 派工记录')
+    expect(screen.queryByText('确认')).toBeNull()
+    expect(screen.queryByText('pause')).toBeNull()
+    expect(screen.queryByText('resume')).toBeNull()
+    fireEvent.click(screen.getByText('cancel'))
+    fireEvent.click(screen.getByText('是'))
+    await waitFor(() => expect(changed).toHaveBeenCalledOnce())
+    expect(omtCall).toHaveBeenCalledWith('run/control', { homeId: home.homeId, runId: run.id, action: 'cancel' })
   })
 
   it('hides generic confirmation and control on dedicated runs', async () => {

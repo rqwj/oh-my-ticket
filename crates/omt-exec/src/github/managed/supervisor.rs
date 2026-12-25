@@ -48,7 +48,10 @@ impl Guard<'_> {
         })
     }
     fn lookup(&mut self) -> Outcome<Attempt> {
-        let state = self.call("github/state", json!({"previewId":self.id}))?;
+        let state = self.call(
+            "github/state",
+            json!({"previewId":self.id,"lookupOnly":true}),
+        )?;
         let a: Attempt = serde_json::from_value(state["attempt"].clone()).map_err(|_| LOST)?;
         if !matches_attempt(&a, &self.spec.home_id)
             || a.attempt_id != self.id
@@ -173,13 +176,16 @@ impl Guard<'_> {
             .filter(|r| workspace_matches(&home, r))
             .ok_or("workspaceUnavailable")?;
         let mut workspace =
-            Workspace::prepare(repo, &p.spec, &p.base).map_err(|_| "baselineChanged")?;
+            Workspace::for_attempt(self.rt, repo, &a).map_err(|_| "baselineChanged")?;
         let prompt = workspace.prompt().map_err(|_| "workspaceUnavailable")?;
         let launch = rules(self.rt, repo, &p.spec).map_err(|_| "policyChanged")?;
         if launch.hash != p.policy_hash {
             return Err("policyChanged");
         }
         let mut worker = Command::new(&launch.program);
+        workspace
+            .protect_worker(&mut worker)
+            .map_err(|_| "workspaceUnavailable")?;
         worker
             .args(FLAGS)
             .env_clear()
@@ -203,7 +209,7 @@ impl Guard<'_> {
         }
         self.check(&a)?;
         let bytes = workspace.apply(&output).map_err(|_| "proposalRejected")?;
-        let path = patch_path(self.rt, &a).ok_or("workspaceUnavailable")?;
+        let path = patch_path(self.rt, &a, true).ok_or("workspaceUnavailable")?;
         let patch = std::str::from_utf8(&bytes).map_err(|_| "proposalRejected")?;
         omt_harness::atomic_json::write_atomic(&path, patch).map_err(|_| "workspaceUnavailable")?;
         let candidate_hash = hash(&bytes);

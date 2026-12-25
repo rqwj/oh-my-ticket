@@ -344,8 +344,13 @@ pub fn reconcile_on_startup(runtime_dir: &Path) -> usize {
         let Ok((agents, _)) = agents::list_agents(runtime_dir, &home_id) else {
             continue;
         };
-        for agent in agents.iter().filter(|a| is_active(a)) {
-            if reconcile_agent(runtime_dir, &home_id, agent) {
+        for agent in &agents {
+            // An orphan may outlive the first reconciliation. Retry on
+            // subsequent startups even after its agent is terminal.
+            for exec in &agent.execs {
+                crate::github::candidate::reconcile(runtime_dir, &home_id, &agent.id, exec);
+            }
+            if is_active(agent) && reconcile_agent(runtime_dir, &home_id, agent) {
                 changed += 1;
             }
         }
@@ -439,6 +444,68 @@ mod tests {
             e.started_at = "1000000000000".into();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn reconcile_retries_private_github_work_after_orphan_exit() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let exec = "exec-gh-0123456789abcdef01234567";
+        let agent = reg(rt, exec);
+        let dir = layout::agent_dir(rt, "h_t", &agent).unwrap();
+        let work = dir.join(".github-work");
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let mut shim = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let id = crate::executor::process_start_identity(shim.id()).unwrap();
+        let marker = dir.join(format!("{exec}-{}.lock", shim.id()));
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o400)
+            .open(&marker)
+            .unwrap();
+        fs::write(work.join("private"), "candidate").unwrap();
+        fs::write(dir.join("candidate.patch"), "patch").unwrap();
+        update_exec(rt, "h_t", &agent, exec, |e| {
+            e.shim_pid = Some(shim.id());
+            e.shim_start_id = Some(id);
+            e.pid = Some(std::process::id());
+            e.process_start_id =
+                Some(crate::executor::process_start_identity(std::process::id()).unwrap());
+        })
+        .unwrap();
+        shim.kill().unwrap();
+        shim.wait().unwrap();
+        assert_eq!(reconcile_on_startup(rt), 1);
+        assert!(work.join("private").exists(), "the child is still alive");
+        update_exec(rt, "h_t", &agent, exec, |e| {
+            e.pid = Some(shim.id());
+            e.process_start_id = e.shim_start_id.clone();
+        })
+        .unwrap();
+        let held = fs::File::open(&marker).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(work.exists(), "a new child may not be registered yet");
+        drop(held);
+        let elsewhere = dir.join("elsewhere");
+        fs::rename(&work, &elsewhere).unwrap();
+        symlink(&elsewhere, &work).unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(work.is_symlink() && elsewhere.join("private").exists());
+        fs::remove_file(&work).unwrap();
+        fs::rename(&elsewhere, &work).unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(
+            !work.exists(),
+            "retry cleanup even after agent reached Failed"
+        );
+        assert_eq!(fs::read(dir.join("candidate.patch")).unwrap(), b"patch");
     }
 
     /// F-EXEC-17：shim 已死、无 exit 行的 exec 被就地落成 Failed（SHIM_LOST），

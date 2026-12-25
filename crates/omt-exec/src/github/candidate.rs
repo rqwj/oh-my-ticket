@@ -2,6 +2,9 @@
 //! explicitly approved input bytes. Only the independent validator sees a
 //! materialized tree, assembled from pinned Git objects after the worker exits.
 mod git;
+mod scratch;
+pub(crate) use scratch::reconcile;
+use scratch::Scratch;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,11 +38,8 @@ pub fn baseline(repo: &Path, spec: &TicketSpec) -> Result<String, String> {
 struct PrivateDir(PathBuf);
 
 impl PrivateDir {
-    fn new() -> Result<Self, String> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| PRIVATE)?;
-        let id = u128::from_le_bytes(bytes);
-        let dir = PathBuf::from(format!("/private/tmp/omt-candidate-{id:032x}"));
+    fn new(root: &Path, name: &str) -> Result<Self, String> {
+        let dir = root.join(name);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -86,24 +86,41 @@ pub struct Workspace {
     spec: TicketSpec,
     source: git::Snapshot,
     candidate: Option<PrivateDir>,
+    scratch: Scratch,
 }
 
 impl Workspace {
-    pub fn prepare(repo: &Path, spec: &TicketSpec, base: &str) -> Result<Self, String> {
+    pub(super) fn for_attempt(
+        rt: &Path,
+        repo: &Path,
+        a: &omt_domain::github::dispatch::Attempt,
+    ) -> Result<Self, String> {
+        let scratch = Scratch::create(rt, &a.home_id, &a.agent_id, &a.exec_id, repo)?;
+        Self::prepare(repo, &a.preview.spec, &a.preview.base, scratch)
+    }
+
+    fn prepare(
+        repo: &Path,
+        spec: &TicketSpec,
+        base: &str,
+        scratch: Scratch,
+    ) -> Result<Self, String> {
         let source = git::snapshot(repo, spec)?;
         if source.base != base {
             return Err("基线已变化，请重新确认".into());
         }
-        let worker = PrivateDir::new()?;
-        if worker.0.starts_with(repo) {
-            return Err(PRIVATE.into());
-        }
+        let worker = PrivateDir::new(&scratch.root, "worker")?;
         Ok(Self {
             worker,
             spec: spec.clone(),
             source,
             candidate: None,
+            scratch,
         })
+    }
+
+    pub(super) fn protect_worker(&self, command: &mut Command) -> Result<(), String> {
+        self.scratch.protect(command)
     }
 
     pub fn worker_dir(&self) -> &Path {
@@ -167,8 +184,8 @@ impl Workspace {
             return Err(INVALID.into());
         }
         let changes = self.replacements(output)?;
-        let diffs = PrivateDir::new()?;
-        let candidate = PrivateDir::new()?;
+        let diffs = PrivateDir::new(&self.scratch.root, "diffs")?;
+        let candidate = PrivateDir::new(&self.scratch.root, "candidate")?;
         let root = candidate.0.join("root");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -193,7 +210,7 @@ impl Workspace {
             };
             write(&root, path, bytes, file.executable)?;
         }
-        let patch = git::patch(&diffs.0)?;
+        let patch = git::patch(&diffs.0, &self.scratch)?;
         if patch.is_empty() {
             return Err(INVALID.into());
         }
@@ -218,6 +235,7 @@ impl Workspace {
             .arg("-D")
             .arg(format!("SCRATCH={}", scratch.display()))
             .args(["-p", PROFILE, "/bin/sh", &self.spec.check]);
+        self.scratch.protect(&mut command)?;
         Ok(command)
     }
 }

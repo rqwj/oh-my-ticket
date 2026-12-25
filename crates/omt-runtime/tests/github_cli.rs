@@ -716,6 +716,13 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         String::from_utf8(out.stdout).unwrap()
     }
     fn setup(ready: bool) -> Rig {
+        setup_with_check(
+            ready,
+            "#!/bin/sh\n# CHECK_SHOULD_STAY_LOCAL\ngrep -qx fixed src/counter.js\n",
+        )
+    }
+
+    fn setup_with_check(ready: bool, script: &str) -> Rig {
         let mut ctx = TestCtx::spawn();
         let root = ctx.dir.path();
         let repo = root.join("sample");
@@ -724,11 +731,7 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::write(repo.join("src/counter.js"), "old-value\n").unwrap();
         fs::write(repo.join(".gitignore"), ".omt/\n").unwrap();
-        fs::write(
-            repo.join("check.sh"),
-            "#!/bin/sh\n# CHECK_SHOULD_STAY_LOCAL\ngrep -qx fixed src/counter.js\n",
-        )
-        .unwrap();
+        fs::write(repo.join("check.sh"), script).unwrap();
         git(&repo, &["init", "-q"]);
         git(&repo, &["add", "."]);
         git(
@@ -783,6 +786,9 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
             } else {
                 vec!["acme/app#42"]
             };
+            self.spec_for(&args, goal)
+        }
+        fn spec_for(&self, args: &[&str], goal: &str) -> Output {
             let mut child = self
                 .cmd()
                 .args(["github", "plan"])
@@ -1004,6 +1010,158 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
             assert_eq!(changed["attempt"], result["attempt"]);
         }
         assert_eq!(rig.starts(), 1);
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn verified_patch_outlives_generic_agent_deletion_and_legacy_patches_still_resolve() {
+        use omt_exec::{agents, control, executor, layout};
+        let rig = setup(true);
+        let rt = &rig.ctx.runtime_dir;
+        let id = rig.plan(false);
+        rig.start(&id);
+        let result = rig.until(&id, "verified");
+        let patch = Path::new(result["patchPath"].as_str().unwrap());
+        let attempt = &result["attempt"];
+        let home = attempt["homeId"].as_str().unwrap();
+        let agent = attempt["agentId"].as_str().unwrap();
+        let dir = layout::agent_dir(rt, home, agent).unwrap();
+        let legacy = dir.join("candidate.patch");
+        executor::wait_for(
+            || {
+                let record = agents::get_agent(rt, home, agent).ok()??;
+                (!control::shim_maybe_alive(&record.execs[0])).then_some(())
+            },
+            Duration::from_secs(10),
+        )
+        .expect("shim did not exit");
+        assert!(!patch.starts_with(&dir));
+        assert_eq!(
+            fs::metadata(patch.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!dir.join(".github-work").exists());
+
+        fs::rename(patch, &legacy).unwrap();
+        assert_eq!(
+            rig.ok(&["github", "status", &id])["patchPath"],
+            json!(legacy.canonicalize().unwrap())
+        );
+        assert!(agents::delete_agent(rt, home, agent, true)
+            .unwrap_err()
+            .contains("candidate.patch"));
+        fs::rename(&legacy, patch).unwrap();
+        agents::delete_agent(rt, home, agent, false).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(rig.ok(&["github", "status", &id]), result);
+        git(
+            rig.ctx.home.parent().unwrap(),
+            &["apply", "--check", patch.to_str().unwrap()],
+        );
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn restart_reclaims_only_the_interrupted_validator_after_its_group_exits() {
+        use omt_exec::{control, executor, layout};
+        let rig = setup_with_check(
+            true,
+            r#"echo "$$" > "$TMPDIR/ready"
+exec /bin/sleep 30
+"#,
+        );
+        let root = rig.ctx.dir.path();
+        let rt = &rig.ctx.runtime_dir;
+        let original: Value =
+            serde_json::from_slice(&fs::read(root.join("issue.json")).unwrap()).unwrap();
+        let mut sibling = original.clone();
+        sibling["number"] = json!(43);
+        sibling["id"] = json!(201);
+        sibling["html_url"] = json!("https://github.com/acme/app/issues/43");
+        fs::write(root.join("pr.json"), sibling.to_string()).unwrap();
+        fs::write(
+            root.join("list.json"),
+            json!([original, sibling]).to_string(),
+        )
+        .unwrap();
+        rig.ok(&["github", "inbox", "acme/app"]);
+        let launch = |source| {
+            let preview = success(rig.spec_for(&[source], "approved-local-goal"));
+            let id = preview["preview"]["previewId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let started = rig.start(&id);
+            let exec = started["attempt"]["execId"].as_str().unwrap();
+            rig.until(&id, "reported");
+            let loc = control::find_exec(rt, exec).unwrap().unwrap();
+            let dir = layout::agent_dir(rt, &loc.home_id, &loc.agent.id).unwrap();
+            let work = dir.join(".github-work");
+            let ready = work.join("candidate/scratch/ready");
+            let loc = executor::wait_for(
+                || {
+                    let pid = fs::read_to_string(&ready).ok()?.trim().parse().ok()?;
+                    let loc = control::find_exec(rt, exec).ok()??;
+                    (loc.exec.pid == Some(pid)
+                        && control::identity_alive(Some(pid), loc.exec.process_start_id.as_deref()))
+                    .then_some(loc)
+                },
+                Duration::from_secs(10),
+            )
+            .expect("validator did not register its identity");
+            assert_eq!(
+                fs::metadata(&work).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert!(work.join("candidate/root/src/counter.js").is_file());
+            (id, loc, work)
+        };
+        let (id, lost, work) = launch("acme/app#42");
+        let (other, live, sibling) = launch("acme/app#43");
+        let patch = rt
+            .join("github-patches")
+            .join(&lost.home_id)
+            .join(&id)
+            .join("candidate.patch");
+        let bytes = fs::read(&patch).unwrap();
+        assert!(control::shim_alive(&lost.exec));
+        // SAFETY: only the verified shim launched in this disposable test runtime.
+        assert_eq!(
+            unsafe { libc::kill(lost.exec.shim_pid.unwrap() as i32, libc::SIGKILL) },
+            0
+        );
+        executor::wait_for(
+            || (!control::shim_maybe_alive(&lost.exec)).then_some(()),
+            Duration::from_secs(5),
+        )
+        .expect("shim did not exit");
+        assert_eq!(control::reconcile_on_startup(rt), 1);
+        assert!(work.join("candidate/scratch/ready").exists());
+        assert!(sibling.join("candidate/scratch/ready").exists());
+        executor::kill_orphan(rt, &lost.home_id, &lost.agent.id, &lost.exec.exec_id).unwrap();
+        executor::wait_for(
+            || {
+                control::reconcile_on_startup(rt);
+                (!work.exists()).then_some(())
+            },
+            Duration::from_secs(5),
+        )
+        .expect("scratch was not reclaimed after orphan exit");
+        assert_eq!(fs::read(&patch).unwrap(), bytes);
+        assert!(control::shim_alive(&live.exec));
+        assert!(sibling.join("candidate/root/src/counter.js").is_file());
+        assert_eq!(
+            rig.ok(&["github", "status", &other])["attempt"]["state"],
+            "reported"
+        );
+        rig.ok(&["github", "stop", &other, "--confirm"]);
+        rig.until(&other, "stopped");
+        assert!(!sibling.exists());
+        assert_eq!(rig.starts(), 2);
         rig.assert_untouched();
     }
 

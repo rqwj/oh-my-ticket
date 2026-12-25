@@ -105,16 +105,20 @@ impl TicketSpec {
         if !(60..=3600).contains(&self.max_duration_sec) {
             return Err("执行时限须在 60 至 3600 秒之间");
         }
-        if let Some(m) = &self.model {
-            if m.len() > 160
-                || m.is_empty()
-                || m.starts_with('-')
-                || !m
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))
-            {
-                return Err("无效的 Pi 模型 ID");
-            }
+        if self
+            .model
+            .as_deref()
+            .is_some_and(|m| !omt_sanitize::valid_model_id(m))
+        {
+            return Err("无效的 Pi 模型 ID");
+        }
+        if omt_sanitize::sanitize_text(&self.goal) != self.goal
+            || self
+                .model
+                .as_deref()
+                .is_some_and(|m| omt_sanitize::sanitize_text(m) != m)
+        {
+            return Err("请从派工范围移除敏感值");
         }
         if !ordinary_path(&self.check) || !self.check.ends_with(".sh") {
             return Err("验收脚本须为基线里的 .sh 相对路径");

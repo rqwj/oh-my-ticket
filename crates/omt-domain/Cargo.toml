@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure OMT domain model: hierarchy/status/run/lease-decision semantics ported from src/host/core.ts (plan U3); zero harness dependencies."
 
 [dependencies]
+omt-sanitize = { path = "../omt-sanitize" }
 omt-contracts = { path = "../omt-contracts" }
 serde = { workspace = true }
 serde_json = { workspace = true }

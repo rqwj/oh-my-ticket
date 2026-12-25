@@ -32,6 +32,23 @@ struct Record {
     node_hash: String,
 }
 
+impl Record {
+    // Older clients could bypass the operator's spec checks. Keep the original
+    // identity for history and stop, but never authorize a substituted task.
+    fn checked(mut self) -> Self {
+        let a = &mut self.attempt;
+        if a.preview.spec.validate().is_err() {
+            a.preview.spec.goal = "原派工内容已隐藏".into();
+            a.preview.spec.model = None;
+            if matches!(a.state, Phase::Queued | Phase::Running | Phase::Reported) {
+                a.state = Phase::Stopping;
+                a.reason = Some("authorizationChanged".into());
+            }
+        }
+        self
+    }
+}
+
 fn metadata<T: Serialize>(key: &str, data: &T) -> Result<DbChange> {
     Ok(DbChange::MetaSet {
         key: key.to_owned(),
@@ -43,14 +60,21 @@ fn pending(ctx: &Ctx) -> Result<Pending> {
     static GENERATION: OnceLock<String> = OnceLock::new();
     let now = ctx.now_ms();
     let generation = GENERATION.get_or_init(short_id);
-    let mut book = read_meta::<Pending>(ctx.storage.conn(), PREVIEWS)?
-        .filter(|b| b.generation == *generation)
-        .unwrap_or_else(|| Pending {
-            generation: generation.clone(),
-            ..Default::default()
-        });
+    let mut book = read_meta::<Pending>(ctx.storage.conn(), PREVIEWS)?.unwrap_or_default();
+    // A preview from an older daemon must not be served, confirmed, or copied
+    // back to metadata with an unsafe spec. Remove it on first access.
+    let count = book.items.len();
+    book.items.retain(|p| p.spec.validate().is_ok());
+    let unsafe_removed = book.items.len() != count;
+    if book.generation != *generation {
+        book.generation = generation.clone();
+        book.items.clear();
+    }
     book.items
         .retain(|p| p.expires_at_ms > now && p.expires_at_ms <= now + PREVIEW_TTL_MS);
+    if unsafe_removed {
+        store::set_meta(ctx.storage.conn(), PREVIEWS, &encode(&book)?)?;
+    }
     Ok(book)
 }
 
@@ -104,7 +128,7 @@ fn record(ctx: &Ctx, id: &str) -> Result<Option<Record>> {
             return Err(conflict("派工记录与工作区不匹配"));
         }
     }
-    Ok(r)
+    Ok(r.map(Record::checked))
 }
 
 fn required_record(ctx: &Ctx, id: &str) -> Result<Record> {
@@ -133,15 +157,20 @@ pub(super) fn add_state(ctx: &Ctx, params: &Value, result: &mut Value) -> Result
     for row in rows {
         let data = row.map_err(store_sql("github history read"))?;
         let item: Record = serde_json::from_str(&data).map_err(|_| conflict("无法读取派工历史"))?;
-        attempts.push(item.attempt);
+        attempts.push(item.checked().attempt);
     }
     result["attempts"] = json!(attempts);
     if let Some(id) = opt_str(params, "previewId") {
-        if let Some(r) = record(ctx, id)? {
-            result["attempt"] = json!(r.attempt);
-        } else if let Some(p) = pending(ctx)?.items.iter().find(|p| p.preview_id == id) {
-            result["preview"] = json!(p);
-        }
+        add_lookup(ctx, id, result)?;
+    }
+    Ok(())
+}
+
+pub(super) fn add_lookup(ctx: &Ctx, id: &str, result: &mut Value) -> Result<()> {
+    if let Some(r) = record(ctx, id)? {
+        result["attempt"] = json!(r.attempt);
+    } else if let Some(p) = pending(ctx)?.items.iter().find(|p| p.preview_id == id) {
+        result["preview"] = json!(p);
     }
     Ok(())
 }

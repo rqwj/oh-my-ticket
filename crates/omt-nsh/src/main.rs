@@ -374,7 +374,8 @@ fn run_detail(mut detail: Value) -> Reply {
     }
     let restricted = detail["executionRestricted"] == true;
     if restricted {
-        controls.clear();
+        controls
+            .retain(|action| *action == RunControlAction::Cancel && detail["canCancel"] == true);
     }
     detail["allowedControls"] = json!(controls);
     for item in detail["items"].as_array_mut().ok_or("缺少批次成员")? {
@@ -513,6 +514,14 @@ mod tests {
         assert_eq!(run["allowedControls"], json!([]));
         assert_eq!(run["items"][0]["canRetry"], false);
         assert_eq!(run["items"][1]["canReview"], false);
+        for status in ["pending", "running", "paused", "interrupted"] {
+            let restricted = run_detail(json!({"run":{"status":status},"executionRestricted":true,
+                "canCancel":true,"items":[{"state":"failed"},{"state":"awaiting_confirmation"}]}))
+            .unwrap();
+            assert_eq!(restricted["allowedControls"], json!(["cancel"]));
+            assert_eq!(restricted["items"][0]["canRetry"], false);
+            assert_eq!(restricted["items"][1]["canReview"], false);
+        }
     }
 
     #[test]

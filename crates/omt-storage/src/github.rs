@@ -43,7 +43,19 @@ pub(crate) fn known_schema(conn: &Connection) -> bool {
 /// Enable only on explicit local configuration (or applying a marker import).
 /// Ordinary homes, read-only discovery and reindex previews stay on v4.
 pub fn enable(conn: &Connection) -> Result<()> {
-    store::in_transaction(conn, enable_in_tx)
+    with_enabled(conn, |_| Ok(()))
+}
+
+/// Make the schema upgrade and the operation that requested it indivisible.
+/// A failed first configuration must leave the home readable by v4 clients.
+pub fn with_enabled<T>(
+    conn: &Connection,
+    update: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    store::in_transaction(conn, |tx| {
+        enable_in_tx(tx)?;
+        update(tx)
+    })
 }
 
 pub(crate) fn enable_in_tx(tx: &Connection) -> Result<()> {

@@ -175,13 +175,20 @@ pub(in crate::dispatch) fn confirm(ctx: &mut Ctx, params: &Value) -> Result<Valu
     let conn = ctx.storage.conn();
     let latest = latest_key(&preview.source);
     let previous: Option<String> = read_meta(conn, &latest)?;
-    // Another entry point already consumed this generation. Even after that
-    // Attempt ends a stale confirmation can only return the original result.
+    // Siblings race for the same predecessor. A later retry has a different
+    // predecessor and cannot be the result of this confirmation.
     if previous != preview.previous_attempt_id {
         if let Some(other) = previous {
-            return Ok(replay(required_record(ctx, &other)?));
+            let winner = required_record(ctx, &other)?;
+            let approved = &winner.attempt.preview;
+            if approved.previous_attempt_id == preview.previous_attempt_id
+                && approved.source.same_identity(&preview.source)
+            {
+                return Ok(replay(winner));
+            }
         }
-        return Err(conflict("派工历史已变化"));
+        store::set_meta(conn, PREVIEWS, &encode(&book)?)?;
+        return Err(conflict("派工历史已变化，预览已失效"));
     }
     let existing = match check_preview(ctx, &preview, params) {
         Ok(node) => node,

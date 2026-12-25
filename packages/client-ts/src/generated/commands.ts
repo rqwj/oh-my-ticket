@@ -144,7 +144,7 @@ export interface GetNodeParams {
  */
 export interface GetNodeResult {
   /**
-   * A GitHub binding requires local approval before execution.
+   * Ordinary execution is blocked by a GitHub reservation or unresolved parent.
    */
   executionRestricted?: boolean;
   node: NodeView;
@@ -477,9 +477,13 @@ export interface RunGetParams {
 
 export interface RunGetResult {
   /**
-   * A GitHub binding requires local approval before execution.
+   * Ordinary execution is blocked by a GitHub reservation or unresolved parent.
    */
   executionRestricted?: boolean;
+  /**
+   * When execution is restricted, only an ordinary active run may still be canceled with run/control.
+   */
+  canCancel?: boolean;
   run: RunView;
   items: RunItemView[];
   [k: string]: unknown;
@@ -894,6 +898,10 @@ export interface GitHubStateParams {
   homeId: string;
   source?: GitHubIssueSource;
   previewId?: string;
+  /**
+   * Resolve just previewId for status or stop. Projects and bindings are empty, and inboxes and history are omitted.
+   */
+  lookupOnly?: boolean;
   [k: string]: unknown;
 }
 

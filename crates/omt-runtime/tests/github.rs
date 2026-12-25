@@ -529,6 +529,118 @@ fn preview_req(project: &Value, source: &Value, node: Option<&Value>) -> Value {
     }
     r
 }
+
+const SYNTHETIC: &str = "omt-test-credential-314159";
+
+#[test]
+fn direct_plan_rejects_credentials_without_echoing_or_persisting_them() {
+    let ctx = TestCtx::spawn();
+    let (proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    for (field, text) in [
+        (
+            "goal",
+            format!("Fix counter\nAuthorization: Bearer {SYNTHETIC}"),
+        ),
+        ("model", format!("vendor/sk-{SYNTHETIC}")),
+    ] {
+        let mut args = preview_req(&p, &issue(), None);
+        args["spec"][field] = text.into();
+        args["homeId"] = c.home.clone();
+        // TestClient::call drops the error message. Check the full wire response.
+        let request = json!({"jsonrpc":"2.0","id":1001,"method":"github/plan",
+            "params":authed(args, &c.credential)});
+        c.socket.send_line(&request.to_string()).unwrap();
+        let mut raw = String::new();
+        c.socket.reader_line(&mut raw).unwrap();
+        assert!(!raw.contains(SYNTHETIC));
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["error"]["data"]["code"], "INVALID_INPUT");
+        assert_eq!(reply["error"]["data"]["details"]["field"], "spec");
+        let leaked: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE instr(value, ?1) > 0)",
+                [SYNTHETIC],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!leaked);
+        assert!(!proc.stderr_text().contains(SYNTHETIC));
+    }
+}
+
+#[test]
+fn legacy_preview_with_credentials_is_neither_exposed_nor_confirmed() {
+    use omt_storage::store;
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let old = c.plan(&p, &issue(), None);
+    let valid = c.plan(&p, &issue(), None);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    let mut pending: Value =
+        serde_json::from_str(&store::get_meta(&conn, "github.previews").unwrap().unwrap()).unwrap();
+    pending["items"][0]["spec"]["goal"] = format!("Authorization: Bearer {SYNTHETIC}").into();
+    store::set_meta(&conn, "github.previews", &pending.to_string()).unwrap();
+    let state = c.call("github/state", json!({"previewId":old["previewId"]}));
+    assert!(!state.to_string().contains(SYNTHETIC));
+    assert!(state["preview"].is_null());
+    // A direct confirmation must reject the same legacy data without a lookup.
+    store::set_meta(&conn, "github.previews", &pending.to_string()).unwrap();
+    c.refused("github/confirm", confirm(&old));
+    assert_eq!(c.call("github/state", json!({}))["attempts"], json!([]));
+    assert!(!store::get_meta(&conn, "github.previews")
+        .unwrap()
+        .unwrap()
+        .contains(SYNTHETIC));
+    c.approve(&valid);
+}
+
+#[test]
+fn legacy_attempt_with_credentials_is_redacted_but_can_still_be_stopped() {
+    use omt_storage::store;
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    for claimed in [false, true] {
+        let old = c.plan(&p, &issue(), None);
+        let a = c.approve(&old);
+        if claimed {
+            c.advance(step(&a, "claim"), "running");
+        }
+        let key = format!("github.attempt.{}", a["attemptId"].as_str().unwrap());
+        let mut record: Value =
+            serde_json::from_str(&store::get_meta(&conn, &key).unwrap().unwrap()).unwrap();
+        record["attempt"]["preview"]["spec"]["model"] = format!("vendor/sk-{SYNTHETIC}").into();
+        store::set_meta(&conn, &key, &record.to_string()).unwrap();
+        let state = c.call("github/state", json!({}));
+        assert_eq!(state["attempts"][0]["attemptId"], a["attemptId"]);
+        assert!(!state.to_string().contains(SYNTHETIC));
+        let lookup = c.lookup(&a);
+        assert_eq!(lookup["attemptId"], a["attemptId"]);
+        assert_eq!(lookup["state"], "stopping");
+        assert!(!lookup.to_string().contains(SYNTHETIC));
+        let replay = c.call("github/confirm", confirm(&old));
+        assert_eq!(replay["created"], false);
+        assert!(!replay.to_string().contains(SYNTHETIC));
+        let stopped = if claimed {
+            c.refused("github/attempt", report(&a));
+            c.advance(step(&a, "stop"), "stopping");
+            c.advance(step(&a, "stopped"), "stopped")
+        } else {
+            c.refused("github/attempt", step(&a, "claim"));
+            c.advance(step(&a, "stop"), "stopped")
+        };
+        assert!(!stopped.to_string().contains(SYNTHETIC));
+        assert!(!store::get_meta(&conn, &key)
+            .unwrap()
+            .unwrap()
+            .contains(SYNTHETIC));
+    }
+}
+
 fn sync(project: &Value, mode: &str, sources: &[Value]) -> Value {
     json!({"mode":mode,"repositoryId":project["repository"]["repositoryId"],"projectRevision":project["revision"],"sources":sources})
 }
@@ -722,10 +834,27 @@ fn approval_has_one_consumer_and_one_managed_item_across_clients() {
     assert_eq!(state["attempts"].as_array().unwrap().len(), 2);
     assert!(!state.to_string().contains(&proof()));
     assert!(!state.to_string().contains("claimHash"));
-    assert_eq!(
-        c.call("github/confirm", confirm(&alternate))["created"],
-        false
-    );
+    let duplicate = c.call("github/confirm", confirm(&alternate));
+    assert_eq!(duplicate["created"], false);
+    assert_eq!(duplicate["attempt"], done);
+
+    let mut retry = preview_req(&p, &issue(), Some(node));
+    retry["spec"]["goal"] = "Fix an unrelated retry".into();
+    let third = c.call("github/plan", retry)["preview"].clone();
+    assert_eq!(third["previousAttemptId"], a2["attemptId"]);
+    let a3 = c.approve(&third);
+    assert_ne!(a3["attemptId"], a2["attemptId"]);
+    // A confirmed ID still resolves to its own attempt. Its sibling cannot
+    // drift to the next generation or remain available for confirmation.
+    assert_eq!(c.call("github/confirm", confirm(&next))["attempt"], done);
+    assert!(matches!(
+        c.request("github/confirm", confirm(&alternate)),
+        Err(RpcError::Problem { code, .. }) if code == "CONFLICT"
+    ));
+    let stale = json!({"previewId":alternate["previewId"]});
+    assert!(c.call("github/state", stale.clone())["preview"].is_null());
+    assert_eq!(c.call("github/discard", stale)["discarded"], false);
+    assert_eq!(c.lookup(&a3), a3);
 }
 
 #[test]
@@ -736,6 +865,8 @@ fn dedicated_run_preserves_member_history_across_restart() {
     let plan = c.plan(&p, &issue(), None);
     let a = c.approve(&plan);
     let run = json!({"runId":a["runId"]});
+    assert_eq!(c.call("run/get", run.clone())["canCancel"], false);
+    c.refused("run/control", json!({"runId":a["runId"],"action":"cancel"}));
     let item = |c: &mut Client| c.call("run/get", run.clone())["items"][0].clone();
     assert!(item(&mut c)["startedAt"].is_null());
     let cursor = c.call("events/resume", json!({"cursor":0}))["cursor"].clone();
@@ -1099,4 +1230,389 @@ fn desktop_only_compensates_its_own_unclaimed_launch_with_the_matching_proof() {
     cli.advance(step(&a3, "claim"), "running");
     desk.refused("github/attempt", launch_failure(&a3));
     cli.advance(step(&a3, "failed"), "failed");
+}
+
+fn grant_reindex(ctx: &TestCtx, c: &Client) {
+    std::fs::write(
+        ctx.runtime_dir.join("admin-grants.json"),
+        json!({"principalIds":[c.credential["principalId"]]}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reindex_restores_tree_edges_and_protects_subtickets_after_markdown_only_import() {
+    let original = TestCtx::spawn();
+    let (_proc, _, mut c, story, project) = setup(&original);
+    let ticket = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let child = c.node("subticket", &ticket);
+    let local_ticket = c.node("ticket", &story);
+    let local_child = c.node("subticket", &local_ticket);
+    let child_path = original
+        .home
+        .join(c.detail(&child)["node"]["path"].as_str().unwrap());
+    let restored = TestCtx::spawn();
+    let (_proc, ep, mut c) = start(&restored);
+    grant_reindex(&restored, &c);
+    let source = omt_storage::files::DiskFiles::new(&original.home);
+    for path in source.list_markdown_under_tickets() {
+        let to = restored.home.join(&path);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(original.home.join(path), to).unwrap();
+    }
+    let restored_child = restored
+        .home
+        .join(child_path.strip_prefix(&original.home).unwrap());
+    let before = std::fs::read_to_string(&restored_child).unwrap();
+    // A declared parent and the enclosing ticket directory must agree.
+    let declared = before
+        .lines()
+        .find(|line| line.starts_with("parent:"))
+        .unwrap();
+    std::fs::write(
+        &restored_child,
+        before.replace(
+            declared,
+            &format!("parent: {}", local_ticket.as_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    c.refused("home/reindex", json!({}));
+    c.refused("node/get", json!({"nodeId":ticket}));
+    std::fs::write(&restored_child, before).unwrap();
+    assert_eq!(c.call("home/reindex", json!({}))["edges"], 5);
+    assert_eq!(c.detail(&ticket)["parent"]["nodeId"], story);
+    assert_eq!(c.detail(&child)["parent"]["nodeId"], ticket);
+    assert_eq!(c.detail(&child)["executionRestricted"], true);
+    c.refused("run/create", json!({"nodeIds":[child]}));
+    Client::new(&ep, "desktop").refused("node/execute", json!({"nodeId":child}));
+    assert_eq!(c.detail(&local_child)["parent"]["nodeId"], local_ticket);
+    c.call("run/create", json!({"nodeIds":[local_child]}));
+    assert_eq!(c.call("home/reindex", json!({}))["edges"], 5);
+}
+
+#[test]
+fn reindex_refuses_to_quarantine_bound_parent_while_a_subticket_survives() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, project) = setup(&ctx);
+    grant_reindex(&ctx, &c);
+    let ticket = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let child = c.node("subticket", &ticket);
+    let path = ctx
+        .home
+        .join(c.detail(&ticket)["node"]["path"].as_str().unwrap());
+    std::fs::remove_file(path).unwrap();
+    c.refused("home/reindex", json!({}));
+    let detail = c.detail(&child);
+    assert_eq!(detail["parent"]["nodeId"], ticket);
+    assert_eq!(detail["executionRestricted"], true);
+    c.refused("run/create", json!({"nodeIds":[child]}));
+    // A preexisting missing edge cannot hide the file below this ticket.
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    omt_storage::store::delete_edge(&conn, ticket.as_str().unwrap(), child.as_str().unwrap())
+        .unwrap();
+    c.refused("home/reindex", json!({}));
+    std::fs::remove_file(ctx.home.join(detail["node"]["path"].as_str().unwrap())).unwrap();
+    assert_eq!(c.call("home/reindex", json!({}))["skipped"], 2);
+}
+
+#[test]
+fn unresolved_subticket_blocks_membership_execution_and_claim_until_repaired() {
+    let ctx = TestCtx::spawn();
+    let (_proc, ep, mut c, story, _) = setup(&ctx);
+    let ticket = c.node("ticket", &story);
+    let child = c.node("subticket", &ticket);
+    let local = c.node("ticket", &story);
+    let run = c.call("run/create", json!({"nodeIds":[child]}))["run"]["runId"].clone();
+    c.call("run/control", json!({"runId":run,"action":"start"}));
+    // Simulate a home restored by an older reindex without its edges.
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    omt_storage::store::delete_edge(&conn, ticket.as_str().unwrap(), child.as_str().unwrap())
+        .unwrap();
+    assert_eq!(c.detail(&child)["executionRestricted"], true);
+    c.refused("run/create", json!({"nodeIds":[child]}));
+    Client::new(&ep, "desktop").refused("node/execute", json!({"nodeId":child}));
+    c.refused("run/claim", json!({"runId":run}));
+    c.call("run/control", json!({"runId":run,"action":"cancel"}));
+    c.call("node/move", json!({"nodeId":child,"newParentId":local}));
+    c.call("run/create", json!({"nodeIds":[child]}));
+}
+
+#[test]
+fn recovered_marker_permits_only_cancellation_of_an_ordinary_run_after_restart() {
+    let ctx = TestCtx::spawn();
+    let (proc, _, mut c, story, project) = setup(&ctx);
+    grant_reindex(&ctx, &c);
+    let ticket = c.node("ticket", &story);
+    let other = c.node("ticket", &story);
+    let run = c.call("run/create", json!({"nodeIds":[ticket,other]}))["run"]["runId"].clone();
+    let path = ctx
+        .home
+        .join(c.detail(&ticket)["node"]["path"].as_str().unwrap());
+    let original = std::fs::read_to_string(&path).unwrap();
+    let marker = format!(
+        "---\ngithubIssue: v1:linked:{}:{}\n",
+        omt_storage::files::sha256_hex("github.com/issue/882"),
+        omt_storage::files::sha256_hex("github.com/repository/9007199254740993/42")
+    );
+    std::fs::write(path, original.replacen("---\n", &marker, 1)).unwrap();
+    c.call("home/reindex", json!({}));
+    shutdown(proc, c);
+
+    let (_proc, ep, mut c) = start(&ctx);
+    let mut desktop = Client::new(&ep, "desktop");
+    let view = desktop.call("run/get", json!({"runId":run}));
+    assert_eq!(view["executionRestricted"], true);
+    assert_eq!(view["canCancel"], true);
+    c.refused("run/control", json!({"runId":run,"action":"start"}));
+    c.refused(
+        "run/control",
+        json!({"runId":run,"action":"remove","nodeId":ticket}),
+    );
+    c.refused("run/claim", json!({"runId":run}));
+    let attach = json!({"action":"attach","nodeId":ticket,"source":issue(),
+        "projectRevision":project["revision"],"expectedRevision":c.detail(&ticket)["node"]["revision"]});
+    c.refused("github/link", attach.clone());
+    let view = desktop.call("run/control", json!({"runId":run,"action":"cancel"}));
+    assert_eq!(view["run"]["status"], "canceled");
+    assert_eq!(view["canCancel"], false);
+    c.call("github/link", attach);
+    c.refused("run/create", json!({"nodeIds":[ticket]}));
+    c.call("run/create", json!({"nodeIds":[other]}));
+}
+
+#[test]
+fn first_project_failure_rolls_back_schema_ledger_and_metadata() {
+    use omt_storage::store;
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c) = start(&ctx);
+    let epic = c.node("epic", &Value::Null);
+    let story = c.node("story", &epic);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_project BEFORE INSERT ON meta WHEN NEW.key='github.projects'
+         BEGIN SELECT RAISE(ABORT,'reject project'); END;",
+    )
+    .unwrap();
+    let args = json!({"repository":{"repositoryId":"23","fullName":"acme/app","private":false},
+        "parentId":story,"codeDir":ctx.dir.path().canonicalize().unwrap(),"enabled":true});
+    assert!(matches!(c.request("github/configure", args.clone()),
+        Err(RpcError::Problem { code, .. }) if code=="IO"));
+    assert_eq!(store::get_user_version(&conn).unwrap(), 4);
+    assert_eq!(
+        store::get_meta(&conn, "schema_version").unwrap().as_deref(),
+        Some("4")
+    );
+    for key in ["github.projects", "github.previews"] {
+        assert_eq!(store::get_meta(&conn, key).unwrap(), None);
+    }
+    for query in [
+        "SELECT COUNT(*) FROM migrations_ledger WHERE version=51",
+        "SELECT COUNT(*) FROM sqlite_master WHERE name GLOB 'github_*'",
+    ] {
+        assert_eq!(
+            conn.query_row(query, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    conn.execute_batch("DROP TRIGGER reject_project").unwrap();
+    c.call("github/configure", args);
+    assert_eq!(store::get_user_version(&conn).unwrap(), 5);
+    assert!(store::get_meta(&conn, "github.projects").unwrap().is_some());
+}
+
+#[test]
+fn targeted_status_and_stop_ignore_unrelated_broken_bindings_but_full_state_does_not() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, project) = setup(&ctx);
+    let mut other = issue();
+    other["issueId"] = "883".into();
+    other["number"] = 43.into();
+    let other_node = c.call("github/link", create(&project, &other))["nodeId"].clone();
+    c.sync(&project, &[issue()]);
+    let preview = c.plan(&project, &issue(), None);
+    let attempt = c.approve(&preview);
+    let pending = c.plan(&project, &other, Some(&other_node));
+    let id = &attempt["attemptId"];
+    let full = c.call("github/state", json!({"previewId":id}));
+    assert_eq!(full["attempt"], attempt);
+    assert_eq!(full["projects"], json!([project]));
+    assert_eq!(full["bindings"].as_array().unwrap().len(), 2);
+    c.refused("github/state", json!({"lookupOnly":true}));
+    c.refused("github/state", json!({"lookupOnly":"true","previewId":id}));
+    c.refused(
+        "github/state",
+        json!({"lookupOnly":true,"previewId":id,"source":issue()}),
+    );
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE github_bindings SET source_json='invalid' WHERE node_id=?1",
+            [other_node.as_str().unwrap()]
+        )
+        .unwrap(),
+        1
+    );
+    c.refused("github/state", json!({}));
+    c.refused("github/state", json!({"previewId":id}));
+    let lookup = c.call("github/state", json!({"previewId":id,"lookupOnly":true}));
+    assert_eq!(
+        lookup,
+        json!({"homeId":c.home,"projects":[],"bindings":[],"attempt":attempt})
+    );
+    let operator = omt_exec::local::Ctx {
+        runtime_dir: ctx.runtime_dir.clone(),
+        omt_bin: env!("CARGO_BIN_EXE_omt").into(),
+        daemon_bin: None,
+    };
+    // Even a replay must use the full confirmation request. A targeted
+    // lookup here would have returned the prior attempt successfully.
+    let replay = omt_exec::github::operator::call(
+        &operator,
+        json!({"action":"run","confirm":true,"homeId":c.home,"previewId":id}),
+    );
+    assert_eq!(replay.unwrap_err().code, "CONFLICT");
+    let check = |args| omt_exec::github::operator::call(&operator, args).unwrap();
+    assert_eq!(
+        check(json!({"action":"status","homeId":c.home,"previewId":pending["previewId"]}))
+            ["preview"],
+        pending
+    );
+    assert_eq!(
+        check(json!({"action":"status","homeId":c.home,"previewId":id}))["attempt"],
+        attempt
+    );
+    assert_eq!(
+        check(json!({"action":"stop","confirm":true,"homeId":c.home,"previewId":id}))["attempt"]
+            ["state"],
+        "stopped"
+    );
+}
+
+#[test]
+fn localizing_updates_the_parent_label_but_keeps_the_actual_directory() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, story, project) = setup(&ctx);
+    let node = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let ticket = c.detail(&node);
+    let path = std::path::Path::new(ticket["node"]["path"].as_str().unwrap());
+    let parent = c.detail(&story);
+    let parent_path = ctx.home.join(parent["node"]["path"].as_str().unwrap());
+    let relative = path
+        .strip_prefix(
+            std::path::Path::new(parent["node"]["path"].as_str().unwrap())
+                .parent()
+                .unwrap(),
+        )
+        .unwrap();
+    // Updating a title does not rename the Markdown directory.
+    c.call(
+        "node/update",
+        json!({"nodeId":node,"changes":{"title":"old issue title"}}),
+    );
+    let mut args = json!({"action":"unlink","projectRevision":project["revision"],
+        "nodeId":node,"source":issue(),"expectedRevision":c.detail(&node)["node"]["revision"]});
+    c.call("github/link", args.clone());
+    let binding = &c.call("github/state", json!({"source":issue()}))["match"];
+    args["action"] = "localize".into();
+    args["expectedRevision"] = binding["revision"].clone();
+    args["expectedFileSha256"] = binding["fileSha256"].clone();
+    args["title"] = "local goal".into();
+    args["body"] = "local instructions".into();
+    c.call("github/link", args);
+    let text = std::fs::read_to_string(parent_path).unwrap();
+    assert!(!text.contains("old issue title"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "[{} local goal]({})",
+            node.as_str().unwrap(),
+            relative.display()
+        )),
+        "{text}"
+    );
+    assert!(ctx.home.join(path).is_file());
+}
+
+#[test]
+fn duplicate_members_and_non_pending_runs_are_rejected_before_later_markdown_reads() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c) = start(&ctx);
+    let epic = c.node("epic", &Value::Null);
+    let story = c.node("story", &epic);
+    let member = c.node("ticket", &story);
+    let other = c.node("ticket", &story);
+    let unreadable = c.node("ticket", &story);
+    let path = ctx
+        .home
+        .join(c.detail(&unreadable)["node"]["path"].as_str().unwrap());
+    std::fs::write(path, [0xff]).unwrap();
+    let run = c.call("run/create", json!({"nodeIds":[other]}))["run"]["runId"].clone();
+    let mut repeated = vec![member; 10_000];
+    repeated.push(unreadable.clone());
+    for (method, args) in [
+        ("run/create", json!({"nodeIds":repeated})),
+        ("run/add-members", json!({"runId":run,"nodeIds":repeated})),
+        (
+            "run/add-members",
+            json!({"runId":run,"nodeIds":[other,unreadable]}),
+        ),
+    ] {
+        let result = c.request(method, args);
+        assert!(
+            matches!(&result, Err(RpcError::Problem { code, .. }) if code=="DUPLICATE_MEMBER"),
+            "{result:?}"
+        );
+    }
+    c.call("run/control", json!({"runId":run,"action":"start"}));
+    assert!(
+        matches!(c.request("run/add-members", json!({"runId":run,"nodeIds":[unreadable]})),
+        Err(RpcError::Problem { details, .. }) if details["rule"]=="run-status-gate")
+    );
+    assert!(
+        matches!(c.request("run/add-members", json!({"runId":"RUN-9999","nodeIds":[unreadable]})),
+        Err(RpcError::Problem { code, .. }) if code=="NOT_FOUND")
+    );
+}
+
+#[test]
+fn active_subticket_cannot_move_under_a_reserved_or_checked_out_ticket() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, story, project) = setup(&ctx);
+    let parent = c.node("ticket", &story);
+    let child = c.node("subticket", &parent);
+    let sibling = c.node("subticket", &parent);
+    let linked = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let checkout = c.node("ticket", &story);
+    let path = ctx
+        .home
+        .join(c.detail(&checkout)["node"]["path"].as_str().unwrap());
+    let marker = format!(
+        "---\ngithubIssue: v1:linked:{}:{}\n",
+        "fe".repeat(32),
+        "ee".repeat(32)
+    );
+    let initial = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, initial.replacen("---\n", &marker, 1)).unwrap();
+    let run = c.call("run/create", json!({"nodeIds":[child,sibling]}))["run"]["runId"].clone();
+    c.call("run/control", json!({"runId":run,"action":"start"}));
+    let claim = c.call("run/claim", json!({"runId":run}));
+    assert_eq!(claim["item"]["nodeId"], child);
+    for target in [&linked, &checkout] {
+        let result = c.request("node/move", json!({"nodeId":child,"newParentId":target}));
+        assert!(
+            matches!(&result, Err(RpcError::Problem { code, details }) if code=="CONFLICT" && details["rule"]=="github"),
+            "{result:?}"
+        );
+        assert_eq!(c.detail(&child)["parent"]["nodeId"], parent);
+    }
+    c.call(
+        "run/report",
+        json!({"runId":run,"nodeId":child,"leaseToken":claim["lease"]["token"],"outcome":"done"}),
+    );
+    let next = c.call("run/claim", json!({"runId":run}));
+    assert_eq!(next["item"]["nodeId"], sibling);
+    c.call("run/control", json!({"runId":run,"action":"cancel"}));
+    c.call("node/move", json!({"nodeId":sibling,"newParentId":linked}));
+    assert_eq!(c.detail(&sibling)["executionRestricted"], true);
 }

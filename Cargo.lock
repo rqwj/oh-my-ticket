@@ -2777,6 +2777,7 @@ name = "omt-domain"
 version = "0.7.0"
 dependencies = [
  "omt-contracts",
+ "omt-sanitize",
  "serde",
  "serde_json",
 ]
@@ -2805,6 +2806,7 @@ name = "omt-harness"
 version = "0.7.0"
 dependencies = [
  "libc",
+ "omt-sanitize",
  "regex",
  "serde",
  "serde_json",
@@ -2844,6 +2846,10 @@ dependencies = [
  "sha2",
  "tempfile",
 ]
+
+[[package]]
+name = "omt-sanitize"
+version = "0.7.0"
 
 [[package]]
 name = "omt-storage"

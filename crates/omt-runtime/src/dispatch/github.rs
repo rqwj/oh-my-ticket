@@ -26,33 +26,46 @@ fn parse_source(params: &Value) -> Result<IssueSource> {
 
 // A checkout can bring markers into an existing index. Check the file when
 // choosing a member, even if no GitHub operation has ever run in this home.
-pub(super) fn has_marker(storage: &Storage, id: &str) -> Result<bool> {
-    let Some(node) = store::get_node(storage.conn(), id)? else {
-        return Ok(false);
-    };
+pub(super) fn file_restricted(storage: &Storage, node: &NodeRow) -> Result<bool> {
+    // Old reindexes could leave a Subticket without an edge. It cannot
+    // establish its parent's approval state until the hierarchy is repaired.
+    let parent;
     let ticket = match node.node_type {
         NodeType::Ticket => node,
-        NodeType::Subticket => match store::parent_of(storage.conn(), id)? {
-            Some(p) => p,
-            None => return Ok(false),
-        },
+        NodeType::Subticket => {
+            parent = store::parent_of(storage.conn(), &node.id)?;
+            match &parent {
+                Some(p) if p.node_type == NodeType::Ticket => p,
+                _ => return Ok(true),
+            }
+        }
         _ => return Ok(false),
     };
     match storage.files().read_optional(&ticket.path)? {
         Some(raw) => links::marked(&raw),
-        None => Ok(false),
+        None => Ok(node.node_type == NodeType::Subticket),
     }
 }
 
-pub(super) fn standard_member(storage: &Storage, id: &str) -> Result<()> {
-    if links::protected(storage.conn(), id)? || has_marker(storage, id)? {
+fn restricted_member(storage: &Storage, node: &NodeRow) -> Result<bool> {
+    Ok(links::protected(storage.conn(), &node.id)? || file_restricted(storage, node)?)
+}
+
+pub(super) fn standard_member(storage: &Storage, node: &NodeRow) -> Result<()> {
+    if restricted_member(storage, node)? {
         return Err(conflict("GitHub 工单需要单独预览并在本机确认派工"));
     }
     Ok(())
 }
 
-pub(super) fn restricted_run(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
-    Ok(links::protected_run(conn, id)? || work::dedicated_run(conn, id)?)
+pub(super) fn guard_move(storage: &Storage, node: &NodeRow, destination: &NodeRow) -> Result<()> {
+    if node.node_type == NodeType::Subticket
+        && busy(storage.conn(), &node.id)?
+        && restricted_member(storage, destination)?
+    {
+        return Err(conflict("子票仍有活动 Run，无法移入 GitHub 工单"));
+    }
+    Ok(())
 }
 
 pub(super) fn guard_standard_actions(
@@ -60,16 +73,6 @@ pub(super) fn guard_standard_actions(
     method: &str,
     params: &Value,
 ) -> Result<()> {
-    if method == "node/execute" {
-        standard_member(storage, require_str(params, "nodeId")?)?;
-    }
-    if matches!(method, "run/create" | "run/add-members") {
-        if let Some(ids) = params["nodeIds"].as_array() {
-            for id in ids.iter().filter_map(Value::as_str) {
-                standard_member(storage, id)?;
-            }
-        }
-    }
     if matches!(
         method,
         "run/claim"
@@ -80,8 +83,14 @@ pub(super) fn guard_standard_actions(
             | "run/interrupt"
     ) {
         let id = require_str(params, "runId")?;
-        if restricted_run(storage.conn(), id)? {
+        // Ordinary runs can acquire a reservation via a checkout. They
+        // have no dedicated attempt to stop, so keep cancellation available.
+        if work::dedicated_run(storage.conn(), id)? {
             return Err(conflict("GitHub 专用 Run 只能由获准的单票执行器更新"));
+        }
+        let cancel = method == "run/control" && params["action"] == "cancel";
+        if !cancel && links::protected_run(storage.conn(), id)? {
+            return Err(conflict("批次包含 GitHub 工单，请先取消批次再单独派工"));
         }
     }
     Ok(())
@@ -202,9 +211,8 @@ pub(super) fn configure(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             ..prev.clone()
         };
     }
-    links::enable(ctx.storage.conn())?;
     all.insert(key, project.clone());
-    store::in_transaction(ctx.storage.conn(), |tx| {
+    links::with_enabled(ctx.storage.conn(), |tx| {
         work::reset_project(ctx, &project)?;
         store::set_meta(tx, PROJECTS, &encode(&all)?)
     })?;
@@ -283,6 +291,20 @@ fn binding_view(
 }
 
 pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    // Heartbeats and stop must not wait for unrelated ticket files or
+    // history. Confirmation still requests the full project and binding view.
+    if params.get("lookupOnly").is_some() && field::<bool>(params, "lookupOnly")? {
+        let id = require_str(params, "previewId")?;
+        if params.get("source").is_some() {
+            return Err(invalid_input(
+                "source",
+                "lookupOnly requires a preview ID alone",
+            ));
+        }
+        let mut result = json!({"homeId":ctx.home_id()?,"projects":[],"bindings":[]});
+        work::add_lookup(ctx, id, &mut result)?;
+        return Ok(result);
+    }
     let conn = ctx.storage.conn();
     let projects = projects(ctx)?;
     let list = links::list(conn)?
@@ -410,7 +432,7 @@ fn change_ticket(
         }
         links::release_detached(ctx.storage, &mut plan, &node, expected_file)?;
         if let Some(p) = &parent {
-            append_children_block_rewrite(ctx.storage, &mut plan.files, p)?;
+            append_children_block_rewrite(ctx.storage, &mut plan, p)?;
         }
     } else {
         links::attach(ctx.storage, &mut plan, &node, source, action == "unlink")?;

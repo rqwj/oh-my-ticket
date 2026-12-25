@@ -16,12 +16,12 @@ use omt_domain::{
     error::Problem,
     github::dispatch::{Attempt, Phase, TicketSpec},
 };
-use omt_harness::{harness, sanitize::sanitize_text};
+use omt_harness::harness;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -49,15 +49,6 @@ pub(super) struct Rules {
     path: std::ffi::OsString,
 }
 
-pub(super) fn safe_spec(spec: &TicketSpec) -> bool {
-    spec.validate().is_ok()
-        && sanitize_text(&spec.goal) == spec.goal
-        && spec
-            .model
-            .as_deref()
-            .is_none_or(|v| harness::validate_model_id(v).is_ok() && sanitize_text(v) == v)
-}
-
 pub(super) fn workspace_matches(home: &Path, repo: &Path) -> bool {
     fs::canonicalize(home).is_ok_and(|p| p == repo.join(".omt"))
         && fs::canonicalize(repo).as_deref().ok() == Some(repo)
@@ -67,7 +58,7 @@ pub(super) fn rules(rt: &Path, repo: &Path, spec: &TicketSpec) -> Result<Rules, 
     let denied = |msg: &str| Problem::new("POLICY_DENIED", msg);
     let policy = policy::load(rt)?;
     policy::check_launch(&policy, LaunchOrigin::Cli, WRITER).map_err(|e| e.into_problem())?;
-    if !safe_spec(spec) || spec.max_duration_sec > policy.max_duration_sec {
+    if spec.validate().is_err() || spec.max_duration_sec > policy.max_duration_sec {
         return Err(denied("无效的派工范围或执行时限超过本机策略"));
     }
     let plan = harness::resolve_launch(rt, WRITER)
@@ -152,13 +143,54 @@ pub(super) fn supervised(rt: &Path, a: &Attempt) -> bool {
     execution(rt, a).is_some_and(|e| control::shim_maybe_alive(&e))
 }
 
-fn patch_path(rt: &Path, a: &Attempt) -> Option<PathBuf> {
-    let dir = layout::agent_dir(rt, &a.home_id, &a.agent_id).ok()?;
-    Some(dir.join("candidate.patch"))
+// Review artifacts outlive both temporary workspaces and generic agent
+// deletion. Only the shim creates directories. Status remains read-only.
+fn patch_path(rt: &Path, a: &Attempt, create: bool) -> Option<PathBuf> {
+    if !matches_attempt(a, &a.home_id) || layout::validate_segment("home id", &a.home_id).is_err() {
+        return None;
+    }
+    let rt = rt.canonicalize().ok()?;
+    let mut dir = rt.clone();
+    for part in ["github-patches", &a.home_id, &a.attempt_id] {
+        dir.push(part);
+        if create {
+            if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return None;
+                }
+            }
+        }
+        match dir.symlink_metadata() {
+            Ok(meta)
+                if meta.is_dir()
+                    && meta.mode() & 0o077 == 0
+                    && meta.uid() == unsafe { libc::geteuid() } => {}
+            Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => {
+                // Pre-upgrade shims stored patches in the agent directory.
+                return legacy_patch(&rt, a);
+            }
+            _ => return None,
+        }
+    }
+    let path = dir.join(layout::GITHUB_PATCH);
+    if !create
+        && path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return legacy_patch(&rt, a);
+    }
+    Some(path)
 }
+
+fn legacy_patch(rt: &Path, a: &Attempt) -> Option<PathBuf> {
+    let dir = layout::agent_dir(rt, &a.home_id, &a.agent_id).ok()?;
+    (dir.canonicalize().ok()? == dir).then(|| dir.join(layout::GITHUB_PATCH))
+}
+
 pub(super) fn verified_path(rt: &Path, a: &Attempt) -> Option<PathBuf> {
     let expected = a.candidate_hash.as_ref()?;
-    let path = patch_path(rt, a)?;
+    let path = patch_path(rt, a, false)?;
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)

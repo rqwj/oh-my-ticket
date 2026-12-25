@@ -82,6 +82,10 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
     }
   }
 
+  const actions = detail?.executionRestricted
+    ? detail.canCancel ? ['cancel'] : []
+    : ['pause', 'resume', 'cancel']
+
   return (
     <div className="runs-panel">
       <h3>Runs</h3>
@@ -102,9 +106,10 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
       {detail && (
         <div className="run-detail">
           <div className="run-actions">
-            {detail.executionRestricted ? (
+            {detail.executionRestricted && (
               <button className="chip" onClick={onGitHub}>查看 GitHub 派工记录</button>
-            ) : ['pause', 'resume', 'cancel'].map(action =>
+            )}
+            {actions.map(action =>
               confirming === action ? (
                 <span key={action} className="confirm-group">
                   确认 {action}？

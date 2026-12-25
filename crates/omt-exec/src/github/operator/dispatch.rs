@@ -15,9 +15,6 @@ pub(super) fn spec(args: &Value) -> Result<TicketSpec> {
     let spec: TicketSpec = serde_json::from_value(args["spec"].clone())
         .map_err(|_| invalid("派工范围需要 goal、paths、check、maxDurationSec，可选 model"))?;
     spec.validate().map_err(invalid)?;
-    if !managed::safe_spec(&spec) {
-        return Err(invalid("请从派工范围移除敏感值"));
-    }
     Ok(spec)
 }
 
@@ -89,7 +86,7 @@ impl Session {
         if control::try_active_exec_count(rt).map_err(|_| conflict("无法核对本机执行数量"))?
             >= rules.capacity
         {
-            let current = self.rpc("github/state", json!({"previewId":id}))?;
+            let current = self.rpc("github/state", json!({"previewId":id,"lookupOnly":true}))?;
             if current["attempt"].is_object() {
                 return Ok(json!({"attempt":current["attempt"],"created":false}));
             }

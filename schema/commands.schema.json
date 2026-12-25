@@ -62,7 +62,7 @@
       "type": "object",
       "description": "Detail view: node, optional parent, children, user-owned body, and non-terminal runs holding this ticket.",
       "properties": {
-        "executionRestricted": { "type": "boolean", "description": "A GitHub binding requires local approval before execution." },
+        "executionRestricted": { "type": "boolean", "description": "Ordinary execution is blocked by a GitHub reservation or unresolved parent." },
         "node": { "$ref": "common.schema.json#/$defs/NodeView" },
         "parent": { "$ref": "common.schema.json#/$defs/NodeSummary" },
         "children": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/NodeSummary" } },
@@ -280,7 +280,8 @@
     "RunGetResult": {
       "type": "object",
       "properties": {
-        "executionRestricted": { "type": "boolean", "description": "A GitHub binding requires local approval before execution." },
+        "executionRestricted": { "type": "boolean", "description": "Ordinary execution is blocked by a GitHub reservation or unresolved parent." },
+        "canCancel": { "type": "boolean", "description": "When execution is restricted, only an ordinary active run may still be canceled with run/control." },
         "run": { "$ref": "common.schema.json#/$defs/RunView" },
         "items": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/RunItemView" } }
       },
@@ -605,9 +606,12 @@
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "source": {"$ref": "#/$defs/GitHubIssueSource"},
-        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}
+        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "lookupOnly": {"type": "boolean", "description": "Resolve just previewId for status or stop. Projects and bindings are empty, and inboxes and history are omitted."}
       },
-      "required": ["homeId"]
+      "required": ["homeId"],
+      "if": {"required": ["lookupOnly"], "properties": {"lookupOnly": {"const": true}}},
+      "then": {"required": ["previewId"], "not": {"required": ["source"]}}
     },
     "GitHubStateResult": {
       "type": "object",

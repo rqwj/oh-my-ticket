@@ -906,13 +906,7 @@ pub struct ModelEntry {
 /// 派发入参的 model id 校验：非空、限 `[A-Za-z0-9._:/-]`、≤128——防
 /// argv 注入（换行/空白/新 flag）。拒绝时返回可读文案。
 pub fn validate_model_id(model: &str) -> Result<(), String> {
-    let ok_len = !model.is_empty() && model.len() <= 128;
-    // 不得以 '-' 开头——`--model --flag` 会被 CLI 当新 flag 解析（注入面）
-    let ok_prefix = !model.starts_with('-');
-    let ok_chars = model
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
-    if ok_len && ok_prefix && ok_chars {
+    if omt_sanitize::valid_model_id(model) {
         Ok(())
     } else {
         Err(format!(

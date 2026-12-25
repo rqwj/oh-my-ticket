@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use omt_domain::github::dispatch::{validate_base, validator_path, TicketSpec};
 
-use super::{sandbox_available, PATH};
+use super::{sandbox_available, Scratch, PATH};
 
 const MAX_META: usize = 4 * 1024 * 1024;
 const MAX_TREE: usize = 64 * 1024 * 1024;
@@ -36,8 +36,13 @@ fn git(
     input: Vec<u8>,
     limit: usize,
     exit: i32,
+    scratch: Option<&Scratch>,
 ) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("/usr/bin/git")
+    let mut command = Command::new("/usr/bin/git");
+    if let Some(scratch) = scratch {
+        scratch.protect(&mut command)?;
+    }
+    let mut child = command
         .current_dir(root)
         .env_clear()
         .env("PATH", PATH)
@@ -124,7 +129,7 @@ fn git(
     Ok(bytes)
 }
 
-pub(super) fn patch(dir: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn patch(dir: &Path, scratch: &Scratch) -> Result<Vec<u8>, String> {
     git(
         dir,
         &[
@@ -142,11 +147,12 @@ pub(super) fn patch(dir: &Path) -> Result<Vec<u8>, String> {
         vec![],
         MAX_META,
         1,
+        Some(scratch),
     )
 }
 
 fn read(root: &Path, args: &[&str]) -> Result<String, String> {
-    String::from_utf8(git(root, args, vec![], MAX_META, 0)?).map_err(|_| UNSUPPORTED.into())
+    String::from_utf8(git(root, args, vec![], MAX_META, 0, None)?).map_err(|_| UNSUPPORTED.into())
 }
 
 fn head(repo: &Path) -> Result<String, String> {
@@ -248,6 +254,7 @@ pub(super) fn snapshot(repo: &Path, spec: &TicketSpec) -> Result<Snapshot, Strin
         batch.into_bytes(),
         size + MAX_META,
         0,
+        None,
     )?;
     let mut blobs = raw.as_slice();
     let mut files = BTreeMap::new();

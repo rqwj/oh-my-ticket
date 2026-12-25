@@ -1584,15 +1584,38 @@ impl Storage {
 
     /// Render the managed children block of one node from live edges.
     pub fn render_children_block_for(&self, node: &NodeRow) -> Result<String> {
+        self.render_children_block_with_patch(node, None)
+    }
+
+    /// A parent rewrite is staged before its child's row update commits.
+    /// Overlay the pending label and status, keeping the actual directory.
+    pub fn render_children_block_with_patch(
+        &self,
+        node: &NodeRow,
+        patch: Option<&NodePatch>,
+    ) -> Result<String> {
         let children = store::children_of(&self.conn, &node.id)?;
         let entries: Vec<markdown::ChildEntry> = children
-            .iter()
-            .map(|child| markdown::ChildEntry {
-                id: child.id.clone(),
-                title: child.title.clone(),
-                dir_name: markdown::node_dir_name(&child.id, &child.title),
-                node_type: child.node_type.to_string(),
-                status: child.status.to_string(),
+            .into_iter()
+            .map(|child| {
+                let pending = patch.filter(|p| p.id == child.id);
+                let dir_name = child
+                    .path
+                    .rsplit('/')
+                    .nth(1)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| markdown::node_dir_name(&child.id, &child.title));
+                markdown::ChildEntry {
+                    id: child.id,
+                    title: pending
+                        .and_then(|p| p.set_title.clone())
+                        .unwrap_or(child.title),
+                    dir_name,
+                    node_type: child.node_type.to_string(),
+                    status: pending
+                        .and_then(|p| p.set_status.clone())
+                        .unwrap_or_else(|| child.status.to_string()),
+                }
             })
             .collect();
         Ok(markdown::render_children_entries(&entries))

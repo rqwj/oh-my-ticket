@@ -1,0 +1,6 @@
+[package]
+name = "omt-sanitize"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dependency-free text redaction and model ID checks shared by the daemon and harnesses."

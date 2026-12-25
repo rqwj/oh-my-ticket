@@ -28,7 +28,7 @@ use crate::store;
 use crate::{Problem, Result};
 use omt_domain::error;
 use omt_domain::markdown;
-use omt_domain::types::NodeRow;
+use omt_domain::types::{hierarchy_allows, NodeRow, NodeType};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +42,10 @@ pub struct ImportCandidate {
     /// Node id parsed from its frontmatter (`null` when unparseable — such
     /// files land in `conflicts` at execute time).
     pub id: Option<String>,
+    /// Validated against the enclosing node directory, including when both
+    /// files are being restored in the same pass.
+    #[serde(default, rename = "parentId", skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// One canonical-layout repair.
@@ -220,6 +224,46 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
         }
     }
 
+    // Quarantining a bound Ticket must never sever a surviving Subticket's
+    // only link to the reservation. Restore the Ticket or remove both files.
+    for missing in &plan.quarantines {
+        if !bindings.contains_key(&missing.id) {
+            continue;
+        }
+        // Older Markdown-only imports can also be missing the edge itself.
+        let prefix = format!("{}/", markdown::dirname(&missing.path));
+        let nested = claimed_paths
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix));
+        if nested
+            || store::children_of(conn, &missing.id)?
+                .iter()
+                .any(|child| claimed_paths.contains(&child.path))
+        {
+            plan.conflicts.push(Conflict {
+                kind: "github-binding".into(),
+                detail: format!(
+                    "missing GitHub ticket {} has surviving subtickets",
+                    missing.id
+                ),
+            });
+        }
+    }
+
+    // A parent rewrite can omit its own parent field. Recover from the
+    // enclosing directory and check any explicit declaration against it.
+    let mut layout = BTreeMap::new();
+    let mut register = |plan: &mut ReindexPlan, path: &str, id: &str, kind: NodeType| {
+        let dir = markdown::dirname(path);
+        if layout.insert(dir.clone(), (id.to_owned(), kind)).is_some() {
+            plan.conflicts.push(Conflict {
+                kind: "ambiguous-parent".into(),
+                detail: format!("multiple nodes in {dir}"),
+            });
+        }
+    };
+
     // Stray Markdown files no active row claims.
     for rel_path in files.list_markdown_under_tickets() {
         if claimed_paths.contains(&rel_path) || plan.moves.iter().any(|m| m.to == rel_path) {
@@ -227,9 +271,12 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
         }
         // A quarantined candidate's path must NOT be re-imported as a stray.
         let text = files.read_optional(&rel_path)?.unwrap_or_default();
-        let id = markdown::parse_node_file(&text)
+        let attrs = markdown::parse_node_file(&text)
             .ok()
-            .and_then(|parsed| parsed.attrs.id)
+            .map(|parsed| parsed.attrs);
+        let id = attrs
+            .as_ref()
+            .and_then(|attrs| attrs.id.clone())
             .filter(|id| {
                 !plan
                     .quarantines
@@ -247,7 +294,48 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
                 }) => {}
             _ => plan.conflicts.push(marker_conflict(&rel_path)),
         };
-        plan.imports.push(ImportCandidate { path: rel_path, id });
+        if let (Some(id), Some(attrs)) = (&id, &attrs) {
+            if let Ok(kind) = attrs
+                .node_type
+                .as_deref()
+                .unwrap_or("ticket")
+                .parse::<NodeType>()
+            {
+                register(&mut plan, &rel_path, id, kind);
+            }
+        }
+        plan.imports.push(ImportCandidate {
+            path: rel_path,
+            id,
+            parent_id: attrs.and_then(|attrs| attrs.parent),
+        });
+    }
+
+    if plan.imports.is_empty() {
+        return Ok(plan);
+    }
+    for node in nodes.iter().filter(|n| claimed_paths.contains(&n.path)) {
+        register(&mut plan, &node.path, &node.id, node.node_type);
+    }
+    for import in &mut plan.imports {
+        let dir = markdown::dirname(&import.path);
+        let Some((_, kind)) = layout.get(&dir) else {
+            continue;
+        };
+        match layout.get(&markdown::dirname(&dir)) {
+            Some((parent, parent_kind))
+                if hierarchy_allows(*parent_kind, *kind)
+                    && import.parent_id.as_ref().is_none_or(|id| id == parent) =>
+            {
+                import.parent_id = Some(parent.clone());
+            }
+            // Keep supporting standalone hand-written tickets.
+            None if *kind != NodeType::Subticket && import.parent_id.is_none() => {}
+            _ => plan.conflicts.push(Conflict {
+                kind: "ambiguous-parent".into(),
+                detail: format!("missing or conflicting parent for {}", import.path),
+            }),
+        }
     }
 
     Ok(plan)
@@ -410,8 +498,11 @@ pub fn execute(
         }
     }
 
-    // ── imports: activate stray files as rows ──
-    for import in &plan.imports {
+    // Activate parents before descendants, even when the child file sorts
+    // first. A child and its edge must become visible in one transaction.
+    let mut imports: Vec<_> = plan.imports.iter().collect();
+    imports.sort_by_key(|import| import.path.matches('/').count());
+    for import in imports {
         let text = files
             .read_optional(&import.path)?
             .ok_or_else(|| drift_problem("import file vanished mid-execute"))?;
@@ -503,6 +594,31 @@ pub fn execute(
                 github::insert(tx, binding)?;
             }
             store::insert_node(tx, &node, 1)?;
+            if let Some(parent_id) = &import.parent_id {
+                let parent = store::get_node(tx, parent_id)?
+                    .ok_or_else(|| drift_problem("import parent disappeared"))?;
+                if !hierarchy_allows(parent.node_type, node.node_type)
+                    || markdown::dirname(&parent.path)
+                        != markdown::dirname(&markdown::dirname(&node.path))
+                    || parsed
+                        .attrs
+                        .parent
+                        .as_ref()
+                        .is_some_and(|id| id != parent_id)
+                {
+                    return Err(drift_problem("import parent changed during reindex"));
+                }
+                let ord = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(ord) + 1, 0) FROM edges WHERE parent_id = ?1",
+                        [parent_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(store::sql_err("reindex child order"))?;
+                store::insert_edge(tx, parent_id, &id, ord)?;
+            } else if node.node_type == NodeType::Subticket || parsed.attrs.parent.is_some() {
+                return Err(drift_problem("import requires a parent"));
+            }
             store::index_node(tx, &id, &node.title, &indexed_body)?;
             store::reset_counters(tx, std::slice::from_ref(&id))
         })?;

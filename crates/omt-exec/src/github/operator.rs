@@ -574,6 +574,9 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
         if action == "discard" {
             return session.rpc("github/discard", query);
         }
+        if matches!(action, "status" | "stop") {
+            query["lookupOnly"] = Value::Bool(true);
+        }
     }
     let state = session.rpc("github/state", query)?;
     match action {

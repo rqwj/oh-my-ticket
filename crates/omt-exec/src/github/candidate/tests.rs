@@ -7,6 +7,13 @@ use tempfile::TempDir;
 
 const OK: &[u8] = br#"{"files":[{"path":"src/counter.js","content":"return 2"}]}"#;
 
+fn prepare(repo: &Path, spec: &TicketSpec, base: &str) -> Result<(TempDir, Workspace), String> {
+    let owner = tempfile::tempdir_in("/private/tmp").unwrap();
+    let scratch = super::Scratch::new(owner.path(), "test").unwrap();
+    let workspace = Workspace::prepare(repo, spec, base, scratch)?;
+    Ok((owner, workspace))
+}
+
 fn git(repo: &Path, args: &[&str]) {
     assert!(Command::new("/usr/bin/git")
         .current_dir(repo)
@@ -77,7 +84,7 @@ fn exact_root_index_worktree_and_head_required_even_for_unselected_files() {
     git(repo, &["commit", "-qm", "next"]);
     fs::write(repo.join("support.txt"), "modified").unwrap();
     assert_ne!(baseline(repo, &spec).unwrap(), base);
-    assert!(Workspace::prepare(repo, &spec, &base).is_err());
+    assert!(prepare(repo, &spec, &base).is_err());
 }
 
 #[test]
@@ -171,7 +178,7 @@ fn worker_receives_only_approved_inputs_patch_replays_and_workspaces_drop() {
     }
     save(repo);
     let base = baseline(repo, &spec).unwrap();
-    let mut workspace = Workspace::prepare(repo, &spec, &base).unwrap();
+    let (_owner, mut workspace) = prepare(repo, &spec, &base).unwrap();
     let worker = workspace.worker_dir().to_owned();
     assert!(!worker.starts_with(repo));
     assert_eq!(
@@ -243,7 +250,7 @@ fn strict_single_proposal_rejects_aliases_extras_duplicates_unchanged_and_large_
     let (dir, spec) = setup("exit 0\n");
     let repo = dir.path();
     let base = baseline(repo, &spec).unwrap();
-    let mut workspace = Workspace::prepare(repo, &spec, &base).unwrap();
+    let (_owner, mut workspace) = prepare(repo, &spec, &base).unwrap();
     for invalid in [
         r#"{"files":[]}"#,
         r#"{"files":[{"path":"check.sh","content":"exit 0"}]}"#,
@@ -301,7 +308,7 @@ exit 0
     fs::write(repo.join("check.sh"), script).unwrap();
     save(repo);
     let base = baseline(repo, &spec).unwrap();
-    let mut work = Workspace::prepare(repo, &spec, &base).unwrap();
+    let (_owner, mut work) = prepare(repo, &spec, &base).unwrap();
     work.apply(OK).unwrap();
     let mut command = work.validator().unwrap();
     assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
@@ -338,7 +345,7 @@ done
         invalid.paths = vec![fixture.clone()];
         assert!(baseline(repo, &invalid).is_err());
         let base = baseline(repo, &spec).unwrap();
-        let mut work = Workspace::prepare(repo, &spec, &base).unwrap();
+        let (_owner, mut work) = prepare(repo, &spec, &base).unwrap();
         let prompt = String::from_utf8(work.prompt().unwrap()).unwrap();
         assert!(!prompt.contains("return 3"));
         let proposal = serde_json::json!({"files":[{"path":fixture,"content":"return 2"}]});
@@ -366,7 +373,7 @@ fn validator_cannot_contact_a_live_loopback_listener() {
         format!("test -x /usr/bin/nc || exit 77\n/usr/bin/nc -n -z -G 1 -w 1 127.0.0.1 {port}\n");
     let (dir, spec) = setup(&script);
     let base = baseline(dir.path(), &spec).unwrap();
-    let mut work = Workspace::prepare(dir.path(), &spec, &base).unwrap();
+    let (_owner, mut work) = prepare(dir.path(), &spec, &base).unwrap();
     work.apply(OK).unwrap();
 
     // Check that this exact command can reach our private listener without
@@ -393,7 +400,7 @@ fn actual_sandbox_preserves_failure_of_the_baseline_script() {
     let (dir, spec) = setup("exit 23\n");
     let repo = dir.path();
     let base = baseline(repo, &spec).unwrap();
-    let mut work = Workspace::prepare(repo, &spec, &base).unwrap();
+    let (_owner, mut work) = prepare(repo, &spec, &base).unwrap();
     fs::write(repo.join("check.sh"), "exit 0\n").unwrap();
     fs::write(work.worker_dir().join("check.sh"), "exit 0\n").unwrap();
     work.apply(OK).unwrap();
