@@ -347,70 +347,71 @@ fn interactive_terminal_hello_read_write_and_resize() {
 fn reconnect_with_offset_replays_only_the_delta() {
     let tmp = tempfile::tempdir().unwrap();
     let _serial = isolated(tmp.path());
+    // 分段由客户端输入推进。逐行 spawn sleep 在慢机器上会让假工具
+    // 自己来不及写完，且固定的断开时间无法确定已进入回放缓冲的字节。
     let script = r#"
+stty -echo opost onlcr
 i=0
-while [ $i -lt 300 ]; do echo "line-$i"; i=$((i+1)); sleep 0.02; done
+for limit in 10 150 300; do
+  while [ "$i" -lt "$limit" ]; do echo "line-$i"; i=$((i+1)); done
+  if [ "$limit" -lt 300 ]; then read -t 20 step || exit 1; fi
+done
 "#;
     let (runtime, home_path) = setup(script, tmp.path());
     let outcome = launch(&runtime, &home_path);
+    let connect = |offset| {
+        let client = TestClient::connect(&runtime, &outcome.exec_id, offset);
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        client
+    };
+    let lines =
+        |range: std::ops::Range<u32>| range.map(|i| format!("line-{i}\r\n")).collect::<String>();
 
-    let mut first = TestClient::connect(&runtime, &outcome.exec_id, 0);
-    let _ = first.collect_until(|t| t.contains("line-9"), "首批输出");
+    let mut first = connect(0);
+    let prefix = first.collect_until(|t| t.ends_with("line-9\r\n"), "首批输出");
+    assert!(prefix.ends_with(&lines(0..10)));
     let seen_offset = first.offset;
-    drop(first); // 断开
-    std::thread::sleep(Duration::from_millis(600));
+    drop(first);
 
-    let mut second = TestClient::connect(&runtime, &outcome.exec_id, seen_offset);
+    // 原客户端离线期间，由观察者确认中间这段输出已经进入宿主缓冲区。
+    let mut observer = connect(seen_offset);
+    observer.write_input(b"more\r");
+    let gap = observer.collect_until(|t| t.ends_with("line-149\r\n"), "断开期间的输出");
+    assert_eq!(gap, lines(10..150));
+    drop(observer);
+
+    let mut second = connect(seen_offset);
     let (kind, payload) = second.read_frame().expect("Hello");
     assert_eq!(kind, FrameType::Hello);
     let hello = decode_hello_server(&payload).unwrap();
     assert_eq!(hello.offset, seen_offset, "增量回放从客户端偏移开始");
-    // F-TERM-37：增量回放的 Data 帧之后、实时流之前必须有一帧 ReplayEnd
-    // （客户端据此恢复输入转发）——回退（不发送该帧）时此断言失败
-    let mut replay_bytes = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        assert!(Instant::now() < deadline, "未在限期内收到 ReplayEnd");
-        match second.read_frame() {
-            Some((FrameType::ReplayEnd, _)) => break,
-            Some((FrameType::Data, payload)) => replay_bytes += payload.len(),
-            Some(_) => {}
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    assert!(
-        replay_bytes > 0,
-        "增量回放必须以 ReplayEnd 收尾且含增量字节"
-    );
-    assert!(replay_bytes > 0, "回放里应有增量字节");
 
-    // 会话全程每个 line-N 恰好出现一次（两段拼接，按完整行统计）
-    let mut second_text = String::new();
+    // F-TERM-37：只有收到完整的回放和唯一的 ReplayEnd 才恢复输入。
+    let mut bytes = Vec::new();
+    let mut replay_done = false;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if let Some(chunk) = second.read_data() {
-            second_text.push_str(&String::from_utf8_lossy(&chunk));
-        } else {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if second_text.contains("line-299") {
-            break;
-        }
-    }
-    assert!(
-        second_text.contains("line-299"),
-        "未追上末行：{second_text:?}"
-    );
-    let mut counts = std::collections::BTreeMap::new();
-    for line in second_text.lines() {
-        if let Some(n) = line.strip_prefix("line-") {
-            if let Ok(n) = n.parse::<u32>() {
-                *counts.entry(n).or_insert(0) += 1;
+    loop {
+        assert!(Instant::now() < deadline, "重连后等待结束帧超时");
+        match second.read_frame().expect("重连后应收到数据或控制帧") {
+            (FrameType::Data, payload) => bytes.extend(payload),
+            (FrameType::ReplayEnd, _) if !replay_done => {
+                assert_eq!(std::str::from_utf8(&bytes).unwrap(), gap, "增量回放");
+                replay_done = true;
+                bytes.clear();
+                second.write_input(b"finish\r");
             }
+            (FrameType::Exit, _) if replay_done => break,
+            (kind, _) => panic!("增量重连时出现意外帧 {kind:?}"),
         }
     }
-    let dupes: Vec<_> = counts.iter().filter(|(_, c)| **c > 1).collect();
-    assert!(dupes.is_empty(), "增量重连不得重复回放：{dupes:?}");
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        lines(150..300),
+        "实时输出"
+    );
 
     wait_status(
         &runtime,
