@@ -1,15 +1,17 @@
 # Oh-My-Ticket (OMT)
 
-![version](https://img.shields.io/badge/version-0.6.6-blue)
+![version](https://img.shields.io/badge/version-0.7.0-blue)
 ![tests](https://img.shields.io/badge/tests-root%20%2B%20desktop-brightgreen)
 ![platform](https://img.shields.io/badge/platform-DeepSeek%20Harness-purple)
 ![dsh](https://img.shields.io/badge/DeepSeek%20Harness%20tested-0.2.1--rc.2-blue)
 
-**DSH 的 ticket 管理插件**：`Epic → Story → [SubStory] → Ticket → [SubTicket]` 五级任务体系，
+**Oh My Ticket 是本地优先的工单与 Agent 执行工具。** 用默认 Tauri 桌面、NSH 原生桌面、CLI、MCP 或 DSH 插件访问同一个工作区。[下载 v0.7.0](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0) · [选择安装包和升级](docs/runtime/distribution.md) · [本版变化与限制](docs/releases/v0.7.0.md)
+
+OMT 采用 `Epic → Story → [SubStory] → Ticket → [SubTicket]` 五级任务体系。
 SQLite 存元数据与层级关系，Markdown 存正文。ticket 随项目走（`.omt/` 目录可直接进 git），
 模型通过工具创建/推进，人通过三种可切换的 UI 展现方式浏览与管理；
 run 机制支持把一批 ticket 交给模型批量执行，全程有状态机、进度与信任策略兜底。
-插件启用后，完整 OMT 操作规范默认写入系统提示，不必先 load `omt` skill。
+DSH 插件启用后，完整 OMT 操作规范默认写入系统提示，不必先 load `omt` skill。
 设置页可追加约定，并从已装 skill 勾选拆票 skill；实质性开发（新功能 / 重新对接 / 改造）以及提到 ticket / 拆任务 / 节点 id 时进入 OMT 阶段并 load 绑定 skill。
 
 ![image-20260819114848240](attachments/README/image-20260819114848240.png)
@@ -73,9 +75,9 @@ run 机制支持把一批 ticket 交给模型批量执行，全程有状态机�
 | Harness | 当前执行支持 |
 |---|---|
 | Pi、OMP、OpenCode、Claude Code | 已有后台子 agent 支持；交互与接管以各 harness 的既有能力和独立验收记录为准 |
-| Codex CLI | 已开放交互主控；后台子 agent 的事件流、MCP 注入与假 harness 自动化已准备，真实验收前仍由后端拒绝；接管未开放 |
+| Codex CLI | 已开放交互主控；后台子 agent 已在独立候选上验证，正式版仍拒绝后台派发和接管 |
 
-Codex 不在默认派发白名单中。为它显式配置白名单也不会解除尚未验收的执行模式限制；worker 注入通过本次进程的 argv 完成，不写工作区配置文件。自动化范围、临时候选验证与待做真机门禁见 [C5 验证记录](docs/plans/2026-11-24-codex-worker-c5-validation.md)。
+Codex 不在默认派发白名单中。为它显式配置白名单也不会解除尚未验收的执行模式限制；worker 注入通过本次进程的 argv 完成，不写工作区配置文件。[C5 自动化记录](docs/plans/2026-11-24-codex-worker-c5-validation.md)和[隔离候选真机记录](docs/plans/2026-12-01-codex-worker-c5-live-acceptance.md)列出了覆盖边界和待复验项。
 
 ## 🤖 模型工具
 
@@ -103,20 +105,24 @@ run 批次纪律（创建/认领/报告/续跑响应）。
 
 ## 📦 安装
 
+macOS Apple 芯片用户可在 [Releases](https://github.com/rqwj/oh-my-ticket/releases) 下载默认桌面、NSH 桌面（macOS 14+）或独立命令行工具。两款桌面都自带 CLI 和 daemon，使用不同的应用标识，默认共享工单。请先阅读[安装与回退说明](docs/runtime/distribution.md)。
+
+### DSH 插件
+
 ```sh
 # 本仓库构建并打包：
-pnpm install && pnpm build && npm pack    # → dsh-oh-my-ticket-0.6.6.tgz
+pnpm install && pnpm build && npm pack    # → dsh-oh-my-ticket-0.7.0.tgz
 
 # 安装进目标 DSH profile（profile 的 dsh.profile.bundles 依次为）：
 #   @deepseek-ai/dsh-base, @deepseek-ai/dsh-web-app, dsh-oh-my-ticket
-pnpm dsh plugin --profile <profile> add /path/to/dsh-oh-my-ticket-0.6.6.tgz
+pnpm dsh plugin --profile <profile> add /path/to/dsh-oh-my-ticket-0.7.0.tgz
 
 # 或直接从 npm 安装已发布版本：
-pnpm dsh plugin --profile <profile> add dsh-oh-my-ticket@0.6.6
+pnpm dsh plugin --profile <profile> add dsh-oh-my-ticket@0.7.0
 ```
 
 daemon 二进制随主包以 optionalDependency 自动带入（`@oh-my-ticket/darwin-arm64`），
-也可经 brew / install.sh / GitHub Release 独立获取。
+也可通过 install.sh 或 GitHub Release 独立获取。
 
 在工作区根目录 `mkdir .omt` 即可让该项目拥有独立的 ticket 库（随项目进 git）。
 安装/升级后需重启 `dsh web` 进程，新版本的工具与 UI 才会生效。
@@ -143,8 +149,14 @@ pnpm build        # lib/index.js（host 半）+ lib/client.js（浏览器半）
 pnpm watch        # 增量重建
 pnpm typecheck    # tsc --noEmit
 pnpm test         # 根目录 vitest 套件（desktop 套件需在 apps/desktop 单独运行）
-pnpm sync-version <version>   # 统一升级四端版本号（Cargo.toml 为权威源）
+pnpm sync-version <version>   # 同步产品版本号（Cargo.toml 为权威源）
 ```
+
+### NSH 原生桌面（macOS）
+
+Tauri 仍是默认桌面，NSH 随同版提供独立安装包。运行 `pnpm nsh:demo` 可在临时工作区试用原生界面和模拟 Agent。
+`pnpm nsh:dev` 和本地打包的应用会连接真实 OMT 运行目录，写入会同步到其他客户端。
+详见[启动、测试与评测记录](apps/desktop-nsh/README.md)。
 
 ### 仓库结构
 
@@ -166,6 +178,7 @@ pnpm sync-version <version>   # 统一升级四端版本号（Cargo.toml 为权�
 │                         # + DocPanel/RunsView/RunPicker/TurnTickets 等
 ├── crates/               # ticket/domain 权威：daemon、CLI/MCP、存储与共享 Rust client
 ├── packages/client-ts/   # TS daemon 客户端（discover-or-spawn、握手、RPC、事件流重放）
+├── apps/desktop-nsh/     # NSH 原生桌面，桥接程序在 crates/omt-nsh/
 ├── apps/desktop/         # Tauri 桌面端 + 本地 harness/agent 执行平面及独立测试套件
 ├── tests/                # 根目录 vitest 单测（desktop 测试位于 apps/desktop/tests）
 └── .omt/tickets/         # 本项目的 ticket 库（SQLite 索引已 gitignore，可 omt_reindex 重建）

@@ -1,12 +1,5 @@
-# Minimal CI gate (plan U11): fmt/clippy/test for the Rust workspace plus
-# typecheck/test for the npm side. Deliberately kept minimal — it is the
-# canary prerequisite (U15), not a distribution surface.
-#
-# Supply-chain hygiene (KTD8): third-party actions are referenced by tag for
-# bootstrap; policy is to pin every third-party action to an immutable commit
-# SHA before stable distribution use. No curl|bash steps anywhere;
-# permissions are least-privilege per workflow.
-
+# Release prerequisites for the Rust workspace, DSH and both desktop clients.
+# External actions are pinned. Verify NSH against its release SHA-256 before use.
 name: CI
 
 on:
@@ -28,17 +21,18 @@ jobs:
     # (glib/webkit2gtk system deps), and the product ships macOS binaries only.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       # The yaml_differential suite shells out to scripts/gen-yaml-goldens.mjs
       # (Rust vs TypeScript serialization parity) — it needs the repo's npm
       # dependencies installed, which the node job's runner never shares.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -52,14 +46,14 @@ jobs:
       # crate.
       - name: Stage desktop sidecar for tauri-build
         run: |
-          cargo build -p omt-runtime --bin omt-daemon --bin omt
+          cargo build --locked -p omt-runtime --bin omt-daemon --bin omt
           mkdir -p apps/desktop/src-tauri/binaries
           cp target/debug/omt-daemon apps/desktop/src-tauri/binaries/omt-daemon-aarch64-apple-darwin
           cp target/debug/omt apps/desktop/src-tauri/binaries/omt-aarch64-apple-darwin
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       # KD-E9: the daemon must never link the exec plane (omt-exec AND
       # omt-harness). omt-runtime's package-level [dependencies] includes
       # omt-exec for the omt CLI bin, so a daemon-side `use omt_exec` would
@@ -77,18 +71,26 @@ jobs:
     name: node (typecheck · test)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # Toolchain for the runtime-fixture daemon build path
       # (scripts/build-daemon.mjs → cargo build -p omt-runtime).
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: pnpm/action-setup@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Verify protocol bindings and product versions
+        run: |
+          pnpm gen
+          node scripts/sync-version.mjs
+          git diff --exit-code -- packages/client-ts/src/generated package.json apps/desktop/package.json apps/desktop-nsh/nsh.json apps/desktop/src-tauri/tauri.conf.json
+          test -z "$(git ls-files --others --exclude-standard -- packages/client-ts/src/generated)"
       - run: pnpm typecheck
       # Prebuild the debug daemon OUTSIDE the test hooks: on a fresh runner
       # the runtime fixture would otherwise run this minute-scale cargo
@@ -96,3 +98,25 @@ jobs:
       # sibling workers' daemon-event windows.
       - run: pnpm build:daemon
       - run: pnpm test
+
+      - run: pnpm build
+      - run: node scripts/pack-smoke.mjs
+      - run: pnpm --dir apps/desktop build
+      - run: pnpm --dir apps/desktop test
+
+  nsh:
+    name: NSH (AppKit · package)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: bash scripts/setup-nsh-ci.sh
+      - name: Exercise the isolated AppKit window and simulated terminal
+        run: node apps/desktop-nsh/desktop.mjs test
+      - name: Test the extracted release bundle with a private HOME
+        run: node apps/desktop-nsh/desktop.mjs package
