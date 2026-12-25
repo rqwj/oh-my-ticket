@@ -718,6 +718,21 @@ fn route_method(
                 return;
             }
         }
+        Parity::LocalOperator => {
+            if !credential.local_operator() {
+                respond(
+                    line_tx,
+                    jsonrpc::error_response(
+                        &request.id,
+                        jsonrpc::CODE_SERVER_ERROR,
+                        problem::FORBIDDEN,
+                        serde_json::json!({"reason":"local-operator-required","method":request.method}),
+                        "only a local CLI or desktop operator can use this action",
+                    ),
+                );
+                return;
+            }
+        }
         Parity::HumanAdministrative => {
             if !auth::is_administrator(runtime_dir, credential) {
                 respond(

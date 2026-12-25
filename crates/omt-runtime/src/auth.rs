@@ -81,6 +81,13 @@ pub struct Credential {
 }
 
 impl Credential {
+    /// Top-level user surfaces only. An enrolled MCP, DSH adapter or delegated
+    /// exec namespace cannot administer a project or approve an issue.
+    pub fn local_operator(&self) -> bool {
+        matches!(self.kind, ClientKind::Cli | ClientKind::Desktop)
+            && self.principal_id == self.actor_namespace
+    }
+
     pub fn expired(&self, now_ms: i64) -> bool {
         now_ms >= self.expires_at_ms
     }

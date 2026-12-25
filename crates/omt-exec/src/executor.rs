@@ -1628,6 +1628,13 @@ fn collect_members(
             "node/get",
             serde_json::json!({"homeId": home_id, "nodeId": current}),
         )?;
+        if resp["executionRestricted"] == true {
+            if current == node_id {
+                return Err("这张 GitHub 工单需要单独预览并确认派工".into());
+            }
+            // A batch may still process unrelated siblings.
+            continue;
+        }
         let node = &resp["node"];
         // daemon 序列化契约：views.rs 的 node_view/node_summary 输出
         // `type`/`nodeId`（见 crates/omt-runtime/src/views.rs）。
@@ -1885,6 +1892,9 @@ pub(crate) fn dispatch_daemon_side(
             "run/get",
             serde_json::json!({"homeId": home_id, "runId": run_id}),
         ) {
+            Ok(resp) if resp["executionRestricted"] == true => {
+                return Err("GitHub 专用 Run 不允许从普通执行入口启动".into());
+            }
             Ok(resp) => resp["run"]["status"]
                 .as_str()
                 .unwrap_or("pending")
@@ -6030,6 +6040,50 @@ mod tests {
         // 注册记录对账：exec 归属新建 run
         let file = read_agents_file(&runtime);
         assert_eq!(file.agents[0].execs[0].run_id.as_deref(), Some("run-new-e"));
+    }
+
+    #[test]
+    fn github_dispatch_skips_protected_subtrees_and_refuses_direct_run() {
+        let rpc = |_: &str, p: serde_json::Value| {
+            Ok(match p["nodeId"].as_str().unwrap() {
+                "story" => node_get_shape("story", "story", "open", false, &["issue", "other"]),
+                "issue" => {
+                    let mut node = node_get_shape("issue", "ticket", "open", false, &["child"]);
+                    node["executionRestricted"] = true.into();
+                    node
+                }
+                "other" => node_get_shape("other", "ticket", "open", false, &[]),
+                _ => panic!("protected children may not be expanded"),
+            })
+        };
+        assert_eq!(collect_members(&rpc, "h_test", "story").unwrap(), ["other"]);
+        assert!(collect_members(&rpc, "h_test", "issue").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_script(dir.path(), "never-run", "exit 1");
+        let (runtime, _) = setup_dispatch_env(dir.path(), "pi", &program);
+        let mut run = dispatch_run_get("running");
+        run["executionRestricted"] = true.into();
+        let daemon = FakeDaemon::new(serde_json::json!({}), run, "unused");
+        let rpc = |m: &str, p: serde_json::Value| daemon.rpc(m, p);
+        let err = dispatch_daemon_side(
+            &rpc,
+            &runtime,
+            "h_test",
+            LaunchTarget::Run("RUN-0001"),
+            LaunchOrigin::Cli,
+            "pi",
+            false,
+            None,
+            None,
+            None,
+            None,
+            crate::spec::LaunchMode::Headless,
+            crate::agents::ExecRole::Worker,
+        )
+        .unwrap_err();
+        assert!(err.contains("GitHub"), "{err}");
+        assert_eq!(daemon.method_names(), ["run/get"]);
+        assert!(read_agents_file(&runtime).agents.is_empty());
     }
 
     /// 验收回归（真实派发报「无未完成可执行成员」暴露的 mock 漂移）：

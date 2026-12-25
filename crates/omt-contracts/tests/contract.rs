@@ -678,6 +678,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     ];
     let expected_human: &[&str] = &["home/reindex"];
 
+    let expected_operator: &[&str] = &["github/state", "github/configure", "github/link"];
     let mut seen = BTreeMap::new();
     for entry in entries {
         let action = entry["action"].as_str().expect("action name");
@@ -685,14 +686,14 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
         assert!(
             matches!(
                 class,
-                "agent_available" | "adapter_only" | "human_administrative"
+                "agent_available" | "adapter_only" | "human_administrative" | "local_operator"
             ),
             "classification outside the R22 enum: {class}"
         );
         assert_eq!(entry["since"], "v1", "seed entries all land in v1");
         seen.insert(action.to_string(), class.to_string());
     }
-    assert_eq!(entries.len(), 26, "seed matrix covers all v1 methods");
+    assert_eq!(entries.len(), 29, "seed matrix covers all v1 methods");
 
     for action in expected_agent {
         assert_eq!(seen[*action], "agent_available", "{action}");
@@ -700,16 +701,20 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     for action in expected_adapter {
         assert_eq!(seen[*action], "adapter_only", "{action}");
     }
+    for action in expected_operator {
+        assert_eq!(seen[*action], "local_operator", "{action}");
+    }
     for action in expected_human {
         assert_eq!(seen[*action], "human_administrative", "{action}");
     }
-    assert_eq!(seen.len(), 26, "no duplicate actions in the matrix");
+    assert_eq!(seen.len(), 29, "no duplicate actions in the matrix");
 
-    // The classification enum itself is the R22 three-way split.
+    // GitHub actions remain disjoint from administrative and agent actions.
     let reg = registry();
     let parity = validator_for(&reg, "common.schema.json#/$defs/ActionParity");
     assert_valid(&parity, &json!("agent_available"), "enum value 1");
-    assert_invalid(&parity, &json!("sometimes"), "no fourth class");
+    assert_valid(&parity, &json!("local_operator"), "local operator");
+    assert_invalid(&parity, &json!("sometimes"), "unknown class");
 }
 
 // ── local tool family (subproject 2, Q-11) ───────────────────────────────
@@ -748,6 +753,13 @@ fn local_tool_matrix_is_disjoint_from_daemon_actions() {
 #[test]
 fn every_documented_method_has_params_and_result_defs() {
     let methods: &[(&str, &str, &str)] = &[
+        ("github/state", "GitHubStateParams", "GitHubStateResult"),
+        (
+            "github/configure",
+            "GitHubConfigureParams",
+            "GitHubConfigureResult",
+        ),
+        ("github/link", "GitHubLinkParams", "GitHubLinkResult"),
         ("node/create", "CreateNodeParams", "CreateNodeResult"),
         ("node/get", "GetNodeParams", "GetNodeResult"),
         ("node/list", "ListNodeParams", "ListNodeResult"),

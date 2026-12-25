@@ -1,0 +1,409 @@
+//! GitHub operator handlers. The home actor serializes bindings, revisions and
+//! Run membership. Network reads and process control belong to the exec plane.
+use super::*;
+use omt_domain::github::{IssueSource, Project, Repository};
+use omt_storage::github as links;
+use omt_storage::PreparedMutation;
+use serde::Serialize;
+
+fn conflict(message: impl Into<String>) -> Problem {
+    conflict_rule("github", message, json!({}))
+}
+
+fn field<T: serde::de::DeserializeOwned>(params: &Value, name: &str) -> Result<T> {
+    serde_json::from_value(params[name].clone())
+        .map_err(|_| invalid_input(name, "invalid GitHub field"))
+}
+
+fn parse_source(params: &Value) -> Result<IssueSource> {
+    let source: IssueSource = field(params, "source")?;
+    source
+        .validate()
+        .map_err(|_| invalid_input("source", "invalid issue metadata"))?;
+    Ok(source)
+}
+
+// A checkout can bring markers into an existing index. Check the file when
+// choosing a member, even if no GitHub operation has ever run in this home.
+pub(super) fn has_marker(storage: &Storage, id: &str) -> Result<bool> {
+    let Some(node) = store::get_node(storage.conn(), id)? else {
+        return Ok(false);
+    };
+    let ticket = match node.node_type {
+        NodeType::Ticket => node,
+        NodeType::Subticket => match store::parent_of(storage.conn(), id)? {
+            Some(p) => p,
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    match storage.files().read_optional(&ticket.path)? {
+        Some(raw) => links::marked(&raw),
+        None => Ok(false),
+    }
+}
+
+pub(super) fn standard_member(storage: &Storage, id: &str) -> Result<()> {
+    if links::protected(storage.conn(), id)? || has_marker(storage, id)? {
+        return Err(conflict("GitHub 工单需要单独预览并在本机确认派工"));
+    }
+    Ok(())
+}
+
+pub(super) fn restricted_run(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    links::protected_run(conn, id)
+}
+
+pub(super) fn guard_standard_actions(
+    storage: &Storage,
+    method: &str,
+    params: &Value,
+) -> Result<()> {
+    if method == "node/execute" {
+        standard_member(storage, require_str(params, "nodeId")?)?;
+    }
+    if matches!(method, "run/create" | "run/add-members") {
+        if let Some(ids) = params["nodeIds"].as_array() {
+            for id in ids.iter().filter_map(Value::as_str) {
+                standard_member(storage, id)?;
+            }
+        }
+    }
+    if matches!(
+        method,
+        "run/claim"
+            | "run/report"
+            | "run/control"
+            | "run/add-members"
+            | "run/nudge-record"
+            | "run/interrupt"
+    ) {
+        let id = require_str(params, "runId")?;
+        if restricted_run(storage.conn(), id)? {
+            return Err(conflict("GitHub 专用 Run 只能由获准的单票执行器更新"));
+        }
+    }
+    Ok(())
+}
+
+const PROJECTS: &str = "github.projects";
+
+fn read_meta<T: serde::de::DeserializeOwned>(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> Result<Option<T>> {
+    store::get_meta(conn, key)?
+        .map(|s| serde_json::from_str(&s).map_err(|_| conflict("unreadable GitHub record")))
+        .transpose()
+}
+fn encode<T: Serialize>(record: &T) -> Result<String> {
+    serde_json::to_string(record)
+        .map_err(|_| Problem::new(error::IO, "GitHub record serialization failed"))
+}
+fn projects(ctx: &Ctx) -> Result<BTreeMap<String, Project>> {
+    let entries: BTreeMap<String, Project> =
+        read_meta(ctx.storage.conn(), PROJECTS)?.unwrap_or_default();
+    let home = ctx.home_id()?;
+    if entries.iter().any(|(id, p)| {
+        p.home_id != home || &p.repository.repository_id != id || p.repository.validate().is_err()
+    }) {
+        return Err(conflict("invalid GitHub home configuration"));
+    }
+    Ok(entries)
+}
+
+fn project_for(
+    ctx: &Ctx,
+    source: &IssueSource,
+    revision: &str,
+    allow_disabled: bool,
+) -> Result<Project> {
+    let project = projects(ctx)?
+        .remove(&source.repository_id)
+        .ok_or_else(|| conflict("请先为此仓库选择工作区和默认 Story 或 Substory"))?;
+    if project.revision != revision {
+        return Err(conflict("项目映射已变化，请重新预览"));
+    }
+    if !allow_disabled && (!project.enabled || !project.matches(source)) {
+        return Err(conflict("项目已停用或可见性变化，请重新确认项目映射"));
+    }
+    Ok(project)
+}
+
+fn destination(ctx: &Ctx, id: &str) -> Result<NodeRow> {
+    let parent = require_node(ctx.storage.conn(), id)?;
+    omt_domain::hierarchy::check_child_type(&parent, NodeType::Ticket)?;
+    if parent.archived || ctx.storage.files().read_optional(&parent.path)?.is_none() {
+        return Err(conflict("目标父项已归档或缺少本地文件"));
+    }
+    Ok(parent)
+}
+
+pub(super) fn configure(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    let repository: Repository = field(params, "repository")?;
+    repository
+        .validate()
+        .map_err(|_| invalid_input("repository", "invalid repository"))?;
+    let mut all = projects(ctx)?;
+    let key = repository.repository_id.clone();
+    let previous = all.get(&key);
+    let enabled: bool = field(params, "enabled")?;
+    let parent_id = require_str(params, "parentId")?;
+    let dir = require_str(params, "codeDir")?;
+    let mut project = Project {
+        home_id: ctx.home_id()?.to_owned(),
+        repository,
+        parent_id: parent_id.to_owned(),
+        code_dir: dir.to_owned(),
+        enabled,
+        revision: crate::problem::entropy::short_id(),
+    };
+    if let Some(prev) = previous {
+        let mut same = project.clone();
+        same.revision.clone_from(&prev.revision);
+        if &same == prev {
+            return Ok(json!({"project":prev}));
+        }
+    }
+    if previous.map(|p| p.revision.as_str()) != opt_str(params, "expectedRevision") {
+        return Err(conflict("项目配置已变更，请重新预览"));
+    }
+    if enabled {
+        destination(ctx, parent_id)?;
+        let path = std::path::Path::new(dir);
+        if !path.is_absolute()
+            || !path.is_dir()
+            || path.canonicalize().ok().as_deref() != Some(path)
+        {
+            return Err(invalid_input(
+                "codeDir",
+                "select an existing absolute code directory",
+            ));
+        }
+        if all.iter().any(|(id, existing)| {
+            id != &key
+                && existing
+                    .repository
+                    .full_name
+                    .eq_ignore_ascii_case(&project.repository.full_name)
+        }) {
+            return Err(conflict(
+                "仓库名称对应的 GitHub 身份已经变化，请核对原始来源",
+            ));
+        }
+    } else {
+        // Disabling must remain possible offline, including after a directory
+        // is gone. It cannot be used to change the selected path or identity.
+        let prev = previous.ok_or_else(|| conflict("项目尚未启用"))?;
+        project = Project {
+            enabled: false,
+            revision: project.revision,
+            ..prev.clone()
+        };
+    }
+    links::enable(ctx.storage.conn())?;
+    all.insert(key, project.clone());
+    store::set_meta(ctx.storage.conn(), PROJECTS, &encode(&all)?)?;
+    Ok(json!({"project":project}))
+}
+
+fn busy(conn: &rusqlite::Connection, node_id: &str) -> Result<bool> {
+    let active = [
+        RunStatus::Pending,
+        RunStatus::Running,
+        RunStatus::Paused,
+        RunStatus::Interrupted,
+    ];
+    if !items_for_node(conn, node_id, &active)?.is_empty() {
+        return Ok(true);
+    }
+    for child in store::children_of(conn, node_id)? {
+        if !items_for_node(conn, &child.id, &active)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn binding_view(ctx: &Ctx, b: &links::Binding) -> Result<Value> {
+    let conn = ctx.storage.conn();
+    let verified = links::verify(ctx.storage, b).is_ok();
+    let mut row = json!({"homeId":ctx.home_id()?,"nodeId":b.node_id,"detached":b.detached,"missing":!verified});
+    if let Some(source) = &b.source {
+        row["source"] = json!(source);
+    }
+    if let Some(n) = store::get_node(conn, &b.node_id)? {
+        row["revision"] = json!(store::current_revision(conn, &n.id)?);
+        row["archived"] = json!(n.archived);
+        row["leaf"] = json!(store::children_of(conn, &n.id)?.is_empty());
+        row["active"] = json!(busy(conn, &n.id)?);
+    }
+    Ok(row)
+}
+
+pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    let conn = ctx.storage.conn();
+    let list = links::list(conn)?
+        .iter()
+        .map(|b| binding_view(ctx, b))
+        .collect::<Result<Vec<_>>>()?;
+    let mut result = json!({"homeId":ctx.home_id()?,"projects":projects(ctx)?.into_values().collect::<Vec<_>>(),"bindings":list});
+    if params.get("source").is_some() {
+        let source = parse_source(params)?;
+        if let Some(b) = links::find(conn, &source)? {
+            result["match"] = binding_view(ctx, &b)?;
+        }
+    }
+    Ok(result)
+}
+
+fn new_ticket(
+    ctx: &Ctx,
+    source: &IssueSource,
+    parent_id: &str,
+) -> Result<(NodeRow, PreparedMutation)> {
+    destination(ctx, parent_id)?;
+    let (node, mut plan) = plan_node_create(
+        ctx,
+        &json!({"type":"ticket","parentId":parent_id}),
+        &crate::problem::entropy::short_id(),
+        source.ticket_title(),
+    )?;
+    links::attach(ctx.storage, &mut plan, &node, source, false)?;
+    Ok((node, plan))
+}
+
+fn checkout(ctx: &Ctx, node_id: &str) -> Result<NodeRow> {
+    let node = require_node(ctx.storage.conn(), node_id)?;
+    if node.node_type != NodeType::Ticket || node.archived {
+        return Err(conflict("请选择未归档的 Ticket"));
+    }
+    if busy(ctx.storage.conn(), node_id)? {
+        return Err(conflict("这张票或其子票仍有活动 Run，请先处理现有执行"));
+    }
+    Ok(node)
+}
+
+fn local_rewrite(ctx: &Ctx, node: &NodeRow, params: &Value) -> Result<(String, String)> {
+    let title = require_str(params, "title")?.trim();
+    let body = require_str(params, "body")?.trim();
+    let text = ctx
+        .storage
+        .files()
+        .read_optional(&node.path)?
+        .ok_or_else(|| conflict("本地工单已丢失"))?;
+    let parsed = omt_domain::markdown::parse_node_file(&text)?;
+    let old = omt_domain::markdown::strip_children_block(&parsed.body);
+    if title.is_empty()
+        || body.is_empty()
+        || old.trim() == body
+        || title == node.title
+        || body.contains(omt_domain::markdown::CHILDREN_BEGIN)
+        || body.contains(omt_domain::markdown::CHILDREN_END)
+    {
+        return Err(conflict("请重写本地标题和任务正文并重新确认"));
+    }
+    let block = ctx.storage.render_children_block_for(node)?;
+    Ok((
+        title.to_owned(),
+        omt_domain::markdown::replace_children_block(body, &block),
+    ))
+}
+
+fn change_ticket(
+    ctx: &mut Ctx,
+    params: &Value,
+    source: &IssueSource,
+    action: &str,
+    existing: Option<&links::Binding>,
+) -> Result<(NodeRow, PreparedMutation)> {
+    let id = require_str(params, "nodeId")?;
+    let node = checkout(ctx, id)?;
+    let expected = opt_i64(params, "expectedRevision")?
+        .ok_or_else(|| invalid_input("expectedRevision", "current revision required"))?;
+    let revision = store::current_revision(ctx.storage.conn(), id)?;
+    if expected != revision {
+        return Err(revision_mismatch(id, expected, revision));
+    }
+    if let Some(b) = existing {
+        if b.node_id != id {
+            return Err(conflict("此 Issue 已关联另一张票"));
+        }
+        links::verify(ctx.storage, b)?;
+    }
+    let prior = existing.and_then(|b| b.source.as_ref());
+    let linked = existing.is_some_and(|b| !b.detached && b.source.is_some());
+    let (title, body) = match action {
+        "attach" if !linked => (None, None),
+        "accept" if linked => (None, None),
+        "unlink" if linked && prior == Some(source) => (None, None),
+        "localize" if existing.is_some_and(|b| b.detached) && prior == Some(source) => {
+            let (title, body) = local_rewrite(ctx, &node, params)?;
+            (Some(title), Some(body))
+        }
+        _ => return Err(conflict("关联状态已变化，请重新预览工单")),
+    };
+    let parent = store::parent_of(ctx.storage.conn(), id)?;
+    let mut plan = ctx.storage.plan_update(
+        &crate::problem::entropy::short_id(),
+        &node,
+        title,
+        None,
+        None,
+        None,
+        body,
+        None,
+        parent.as_ref(),
+        vec![],
+        json!({"nodeId":id}),
+    )?;
+    if action == "localize" {
+        links::release_detached(ctx.storage, &mut plan, &node)?;
+        if let Some(p) = &parent {
+            append_children_block_rewrite(ctx.storage, &mut plan.files, p)?;
+        }
+    } else {
+        links::attach(ctx.storage, &mut plan, &node, source, action == "unlink")?;
+    }
+    Ok((node, plan))
+}
+
+pub(super) fn link(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    let source = parse_source(params)?;
+    let action = require_str(params, "action")?;
+    let project = project_for(
+        ctx,
+        &source,
+        require_str(params, "projectRevision")?,
+        matches!(action, "unlink" | "localize"),
+    )?;
+    if action != "localize" && (params.get("title").is_some() || params.get("body").is_some()) {
+        return Err(invalid_input(
+            "action",
+            "only a confirmed local rewrite may supply content",
+        ));
+    }
+    let existing = links::find(ctx.storage.conn(), &source)?;
+    let home = ctx.home_id()?.to_owned();
+    let (node, mut plan) = if action == "create" {
+        if params.get("nodeId").is_some() {
+            return Err(invalid_input("nodeId", "select attach to link a Ticket"));
+        }
+        if let Some(b) = existing {
+            links::verify(ctx.storage, &b)?;
+            if b.detached || b.source.is_none() {
+                return Err(conflict("请核对来源后明确重新关联原票"));
+            }
+            return Ok(json!({"homeId":home,"nodeId":b.node_id}));
+        }
+        new_ticket(
+            ctx,
+            &source,
+            opt_str(params, "parentId").unwrap_or(&project.parent_id),
+        )?
+    } else {
+        change_ticket(ctx, params, &source, action, existing.as_ref())?
+    };
+    plan.result = json!({"homeId":home,"nodeId":node.id});
+    ctx.execute_node(plan)
+}

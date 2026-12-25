@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://omt.dev/schemas/v1/parity.schema.json",
   "title": "OMT action-parity matrix (v1)",
-  "description": "Classification of every protocol action (R22): agent_available actions expose identical qualified context on every consumer (DSH adapter, CLI, Tauri, MCP); adapter_only actions belong to one adapter channel; human_administrative actions are reserved for humans via CLI/desktop and audited when delegated. The entries array is the seed for the extracted v1 vocabulary; later units extend it additively.",
+  "description": "Classification of every protocol action (R22): agent_available actions expose identical qualified context on every consumer (DSH adapter, CLI, Tauri, MCP); adapter_only actions belong to one adapter channel; human_administrative actions are reserved for humans via CLI/desktop and audited when delegated. local_operator actions require a top-level CLI or desktop principal and a scoped home. The entries array is the seed for the extracted v1 vocabulary; later units extend it additively.",
   "$defs": {
     "ActionName": {
       "type": "string",
@@ -30,18 +30,18 @@
     },
     "SeedActionParityMatrix": {
       "type": "object",
-      "$comment": "Seed classification of the U1 command vocabulary. node/execute and ui/* are the DSH-adapter channels; home/reindex is human maintenance (CLI/desktop). Everything else is agent-available everywhere.",
+      "$comment": "Seed classification of the U1 command vocabulary. node/execute and ui/* are the DSH-adapter channels; home/reindex is human maintenance (CLI/desktop). github/* is reserved for local CLI and desktop operators.",
       "properties": {
-        "revision": { "const": 1 },
+        "revision": { "const": 2 },
         "entries": {
           "type": "array",
           "items": { "$ref": "#/$defs/ActionParityEntry" },
-          "minItems": 24
+          "minItems": 29
         }
       },
       "required": ["revision", "entries"],
       "default": {
-        "revision": 1,
+        "revision": 2,
         "entries": [
           { "action": "node/create", "classification": "agent_available", "summary": "Create a ticket node in an authorized home.", "since": "v1" },
           { "action": "node/get", "classification": "agent_available", "summary": "Node detail: view, parent, children, body, holding runs.", "since": "v1" },
@@ -68,7 +68,10 @@
           { "action": "ui/recent-get", "classification": "adapter_only", "summary": "Recently-touched nodes under the single shared key 'recent' (R4).", "since": "v1" },
           { "action": "ui/recent-set", "classification": "adapter_only", "summary": "Replace recently-touched bag per adapter key.", "since": "v1" },
           { "action": "home/declare", "classification": "agent_available", "summary": "Idempotently register an existing on-disk home into the running daemon (U5/R6-R9); same-uid trust boundary, MCP minimum-privilege credentials exclude it via the home operation family.", "since": "v1" },
-          { "action": "home/list-known", "classification": "adapter_only", "summary": "Runtime-dir known-homes catalog for surface pickers (persisted across generations; open/missing annotated). Discovery aid, not an agent action.", "since": "v1" }
+          { "action": "home/list-known", "classification": "adapter_only", "summary": "Runtime-dir known-homes catalog for surface pickers (persisted across generations; open/missing annotated). Discovery aid, not an agent action.", "since": "v1" },
+          { "action": "github/state", "classification": "local_operator", "summary": "Inspect local project mappings and issue bindings.", "since": "v1" },
+          { "action": "github/configure", "classification": "local_operator", "summary": "Opt in or change a GitHub project mapping.", "since": "v1" },
+          { "action": "github/link", "classification": "local_operator", "summary": "Create, link, refresh or detach one Ticket.", "since": "v1" }
         ]
       }
     },

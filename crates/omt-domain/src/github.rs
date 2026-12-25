@@ -11,6 +11,26 @@ pub struct Repository {
     pub private: bool,
 }
 
+/// An explicit choice by a local operator. Repository names may change, IDs
+/// may not. No mapping is inferred from a remote URL or the current directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Project {
+    pub home_id: String,
+    pub repository: Repository,
+    pub parent_id: String,
+    pub code_dir: String,
+    pub enabled: bool,
+    pub revision: String,
+}
+
+impl Project {
+    pub fn matches(&self, source: &IssueSource) -> bool {
+        self.repository.repository_id == source.repository_id
+            && self.repository.private == source.private
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IssueRef {
@@ -96,6 +116,15 @@ impl IssueRef {
 }
 
 impl IssueSource {
+    /// A remote title, body or command is never a default instruction.
+    pub fn ticket_title(&self) -> String {
+        if self.private {
+            "GitHub · 私有工单".into()
+        } else {
+            format!("GitHub · {}#{}", self.repository, self.number)
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         positive_decimal(&self.repository_id)?;
         positive_decimal(&self.issue_id)?;

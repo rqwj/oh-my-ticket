@@ -1583,7 +1583,7 @@ impl Storage {
     }
 
     /// Render the managed children block of one node from live edges.
-    fn render_children_block_for(&self, node: &NodeRow) -> Result<String> {
+    pub fn render_children_block_for(&self, node: &NodeRow) -> Result<String> {
         let children = store::children_of(&self.conn, &node.id)?;
         let entries: Vec<markdown::ChildEntry> = children
             .iter()

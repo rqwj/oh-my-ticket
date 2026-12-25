@@ -11,6 +11,8 @@
 //! the U4a journal vocabulary has no run-row ops yet (documented
 //! deviation, README).
 
+mod github;
+
 use omt_contracts::{NodeStatus, NodeType, RunItemState, RunStatus};
 use omt_domain::error;
 use omt_domain::types::{NodeRow, RunItemRow};
@@ -35,6 +37,7 @@ pub enum Parity {
     AgentAvailable,
     AdapterOnly,
     HumanAdministrative,
+    LocalOperator,
 }
 
 pub fn parity_of(method: &str) -> Parity {
@@ -42,6 +45,7 @@ pub fn parity_of(method: &str) -> Parity {
         "node/execute" | "ui/filters-get" | "ui/filters-set" | "ui/recent-get"
         | "ui/recent-set" => Parity::AdapterOnly,
         "home/reindex" => Parity::HumanAdministrative,
+        s if s.starts_with("github/") => Parity::LocalOperator,
         _ => Parity::AgentAvailable,
     }
 }
@@ -52,6 +56,9 @@ pub fn parity_of(method: &str) -> Parity {
 /// daemon instead of importing this list.
 #[allow(dead_code)]
 pub const METHODS: &[&str] = &[
+    "github/state",
+    "github/configure",
+    "github/link",
     "node/create",
     "node/get",
     "node/list",
@@ -205,6 +212,15 @@ pub fn dispatch_cancellable(
             }
         }
         Parity::HumanAdministrative => {}
+        Parity::LocalOperator => {
+            if !auth_credential.local_operator() {
+                return Err(auth::forbidden(
+                    "local-operator-required",
+                    json!({"method":method}),
+                ));
+            }
+            require_str(&params, "homeId")?;
+        }
     }
     // Operation-family scope.
     if !auth_credential.operation_allowed(method) {
@@ -259,7 +275,11 @@ pub fn dispatch_cancellable(
         subscribe_key,
     };
 
+    github::guard_standard_actions(ctx.storage, method, &params)?;
     let outcome = match method {
+        "github/state" => github::state(ctx, &params),
+        "github/configure" => github::configure(ctx, &params),
+        "github/link" => github::link(ctx, &params),
         "node/create" => node_create(ctx, &params),
         "node/get" => node_get(ctx, &params),
         "node/list" => node_list(ctx, &params),
@@ -509,6 +529,19 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     // returned above).
     check_idempotency_room(ctx)?;
 
+    let (node, mutation) = plan_node_create(ctx, params, &command, title_raw)?;
+    ctx.execute_node(mutation)?;
+    let node_row = require_node(ctx.storage.conn(), &node.id)?;
+    Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &node_row) }))
+}
+
+// The binding and any dedicated Run must share the node's journal entry.
+fn plan_node_create(
+    ctx: &Ctx,
+    params: &Value,
+    command: &str,
+    title_raw: String,
+) -> Result<(NodeRow, omt_storage::PreparedMutation)> {
     let node_type_text = require_str(params, "type")?;
     let node_type: NodeType = node_type_text.parse().map_err(|_| {
         Problem::with_details(
@@ -574,11 +607,8 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
 
     let mutation = ctx
         .storage
-        .plan_create(&command, &node, parent.as_ref(), &body, true)?;
-    ctx.execute_node(mutation)?;
-
-    let node_row = require_node(ctx.storage.conn(), &id)?;
-    Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &node_row) }))
+        .plan_create(command, &node, parent.as_ref(), &body, true)?;
+    Ok((node, mutation))
 }
 
 fn node_get(ctx: &mut Ctx, params: &Value) -> Result<Value> {
@@ -598,13 +628,20 @@ fn node_get(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let children = store::children_of(conn, &node.id)?;
     let parent = store::parent_of(conn, &node.id)?;
     let runs = holding_runs(conn, &home_id, &node.id)?;
-    Ok(json!({
+    let mut result = json!({
         "node": views_node(&home_id, conn, &node),
         "parent": parent.map(|p| crate::views::node_summary(&home_id, &p)),
         "children": children.iter().map(|c| crate::views::node_summary(&home_id, c)).collect::<Vec<_>>(),
         "body": parsed.body,
         "runs": runs,
-    }))
+    });
+    if omt_storage::github::marked(&file)?
+        || omt_storage::github::protected(conn, &node.id)?
+        || (node.node_type == NodeType::Subticket && github::has_marker(ctx.storage, &node.id)?)
+    {
+        result["executionRestricted"] = Value::Bool(true);
+    }
+    Ok(result)
 }
 
 /// Non-terminal runs holding one node (RunLink projection).
@@ -1024,24 +1061,13 @@ fn append_children_block_rewrite(
     files: &mut Vec<FileOp>,
     node: &NodeRow,
 ) -> Result<()> {
-    let entries: Vec<omt_domain::markdown::ChildEntry> =
-        store::children_of(storage.conn(), &node.id)?
-            .iter()
-            .map(|child| omt_domain::markdown::ChildEntry {
-                id: child.id.clone(),
-                title: child.title.clone(),
-                dir_name: omt_domain::markdown::node_dir_name(&child.id, &child.title),
-                node_type: child.node_type.to_string(),
-                status: child.status.to_string(),
-            })
-            .collect();
-    let block = omt_domain::markdown::render_children_entries(&entries);
+    let block = storage.render_children_block_for(node)?;
     let raw = storage.files().read_optional(&node.path)?.ok_or_else(|| {
         Problem::with_details(error::IO, "parent file missing", |d| {
             d.insert("path".into(), node.path.clone().into());
         })
     })?;
-    let parsed = omt_domain::markdown::parse_node_file(&raw)?;
+    let parsed = omt_storage::github::parse_for_rewrite(storage.conn(), &raw)?;
     let content = omt_domain::store::serialize_from_row(
         node,
         None,
@@ -1068,6 +1094,10 @@ fn observe_node_status(
     reported: bool,
 ) -> Result<Vec<RunItemRow>> {
     if archived_change != Some(true) && status_change.is_none() {
+        return Ok(vec![]);
+    }
+    // A manual ticket edit cannot serve as a GitHub worker report.
+    if omt_storage::github::protected(ctx.storage.conn(), node_id)? {
         return Ok(vec![]);
     }
     let advanced = std::cell::RefCell::new(Vec::new());
@@ -1582,14 +1612,22 @@ fn run_view_full(ctx: &mut Ctx, home_id: &str, run_id: &str) -> Result<Value> {
     let items = store::list_run_items(conn, run_id)?;
     let counts = state_counts(conn, run_id)?;
     let mut item_views = Vec::new();
+    let mut restricted = github::restricted_run(conn, run_id)?;
     for item in &items {
         let title = store::get_node(conn, &item.node_id)?.map(|n| n.title);
+        if !restricted {
+            restricted = github::has_marker(ctx.storage, &item.node_id)?;
+        }
         item_views.push(crate::views::run_item_view(home_id, item, title.as_deref()));
     }
-    Ok(json!({
+    let mut result = json!({
         "run": crate::views::run_view(home_id, &run, &counts, &items),
         "items": item_views,
-    }))
+    });
+    if restricted {
+        result["executionRestricted"] = Value::Bool(true);
+    }
+    Ok(result)
 }
 
 fn run_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
@@ -2116,7 +2154,10 @@ fn run_claim(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let executor = ctx.auth.actor_namespace.clone();
 
     let now_iso = ctx.now_iso();
-    let (claimed, drained) = store::claim_next_run_item(conn, &run_id, &executor, &now_iso)?;
+    let (claimed, drained) =
+        store::claim_next_run_item(conn, &run_id, &executor, &now_iso, |id| {
+            github::standard_member(ctx.storage, id)
+        })?;
 
     // Durable item events: drained members first, then the claim (ratified
     // decision 3 ordering).
