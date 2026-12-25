@@ -10,6 +10,30 @@ pub fn valid_model_id(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))
 }
 
+// A pasted GitHub credential need not have a key or Authorization header.
+// Check a short ASCII prefix of its payload, including fine-grained PATs.
+// Deliberately leave short source identifiers and examples alone.
+fn github_credential_offset(text: &str) -> Option<usize> {
+    for (start, _) in text.match_indices('g') {
+        let suffix = &text[start..];
+        let payload = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+            .iter()
+            .find_map(|p| suffix.strip_prefix(*p));
+        if payload.is_some_and(|rest| {
+            rest.as_bytes()
+                .get(..20)
+                .is_some_and(|s| s.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+        }) {
+            return Some(start);
+        }
+    }
+    None
+}
+
+pub fn has_github_credential(text: &str) -> bool {
+    github_credential_offset(text).is_some()
+}
+
 /// §3.1 secrets 纪律：无 regex 依赖的行级启发式脱敏，用于诊断和本地派工检查。
 ///
 /// §51 修订：
@@ -65,7 +89,7 @@ pub fn sanitize_line(line: &str) -> String {
     // F-U2-8(a)：ascii 小写不改字节长度——lower 的偏移对原串安全（多字节
     // 非 ASCII 字符不会被 to_ascii_lowercase 改写）。
     let lower = line.to_ascii_lowercase();
-    let mut cut: Option<usize> = None;
+    let mut cut = github_credential_offset(line);
     let mut note = |at: usize| {
         cut = Some(cut.map_or(at, |c| c.min(at)));
     };
@@ -227,4 +251,29 @@ pub fn sanitize_text(text: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_github_credentials_are_masked_even_without_a_header() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+            let raw = format!("样例 ghp_short，{prefix}{} 不应保留", "Example0".repeat(5));
+            assert!(has_github_credential(&raw));
+            let masked = sanitize_line(&raw);
+            assert_eq!(masked, "样例 ghp_short， ***");
+            assert_eq!(sanitize_line(&masked), masked);
+        }
+        for snippet in [
+            "ghp_test_method",
+            "github_pat_…",
+            "ghs_中文说明",
+            "src/auth.rs",
+        ] {
+            assert!(!has_github_credential(snippet));
+            assert_eq!(sanitize_line(snippet), snippet);
+        }
+    }
 }

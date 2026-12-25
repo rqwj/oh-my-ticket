@@ -56,6 +56,9 @@ pub(super) fn workspace_matches(home: &Path, repo: &Path) -> bool {
 
 pub(super) fn rules(rt: &Path, repo: &Path, spec: &TicketSpec) -> Result<Rules, Problem> {
     let denied = |msg: &str| Problem::new("POLICY_DENIED", msg);
+    if !rt.canonicalize().is_ok_and(|path| !path.starts_with(repo)) {
+        return Err(denied("请将 OMT_RUNTIME_DIR 放在项目目录之外"));
+    }
     let policy = policy::load(rt)?;
     policy::check_launch(&policy, LaunchOrigin::Cli, WRITER).map_err(|e| e.into_problem())?;
     if spec.validate().is_err() || spec.max_duration_sec > policy.max_duration_sec {
@@ -294,4 +297,32 @@ fn finish(rt: &Path, spec: &LaunchSpec, phase: Phase, reason: &str) -> Result<()
         agent.attachment = AgentAttachment::None;
     })
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn plan_rejects_runtime_inside_project_before_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let rt = repo.join(".omt/runtime");
+        fs::create_dir_all(&rt).unwrap();
+        let alias = dir.path().join("external-looking");
+        symlink(&rt, &alias).unwrap();
+        let spec = TicketSpec {
+            goal: "test".into(),
+            paths: vec!["lib.js".into()],
+            check: "check.sh".into(),
+            model: None,
+            max_duration_sec: 120,
+        };
+        for r in [&repo, &rt, &alias] {
+            let error = rules(r, &repo, &spec).err().unwrap();
+            assert_eq!(error.code, "POLICY_DENIED");
+            assert!(error.message.contains("OMT_RUNTIME_DIR"));
+        }
+    }
 }

@@ -281,8 +281,12 @@ pub(super) fn snapshot(repo: &Path, spec: &TicketSpec) -> Result<Snapshot, Strin
     let mut approved = 0;
     for path in spec.paths.iter().chain([&spec.check]) {
         let file = files.get(path).ok_or(UNSUPPORTED)?;
-        if file.bytes.contains(&0) || std::str::from_utf8(&file.bytes).is_err() {
+        let text = std::str::from_utf8(&file.bytes).map_err(|_| UNSUPPORTED)?;
+        if file.bytes.contains(&0) {
             return Err(UNSUPPORTED.into());
+        }
+        if omt_harness::sanitize::has_github_credential(text) {
+            return Err("选定文件可能包含 GitHub 凭据，请先移除再预览".into());
         }
         approved += file.bytes.len();
     }

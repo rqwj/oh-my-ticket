@@ -131,6 +131,26 @@ fn approved_files_must_be_tracked_ordinary_and_text() {
 }
 
 #[test]
+fn raw_github_credentials_are_not_sent_to_pi_or_saved_as_proposals() {
+    let (dir, spec) = setup("exit 0\n");
+    let repo = dir.path();
+    let synthetic = format!("ghp_{}", "example0".repeat(5));
+    fs::write(repo.join("support.txt"), &synthetic).unwrap();
+    save(repo);
+    let base = baseline(repo, &spec).unwrap();
+    let (_owner, mut workspace) = prepare(repo, &spec, &base).unwrap();
+    let suggestion = serde_json::to_vec(&serde_json::json!({
+        "files":[{"path":"src/counter.js","content":synthetic}]
+    }))
+    .unwrap();
+    assert!(workspace.apply(&suggestion).is_err());
+    fs::write(repo.join("src/counter.js"), format!("// {synthetic}")).unwrap();
+    save(repo);
+    let error = baseline(repo, &spec).unwrap_err();
+    assert!(!error.contains(&synthetic));
+}
+
+#[test]
 fn reject_symlink_components_and_gitlinks_even_with_an_ordinary_target() {
     let (dir, spec) = setup("exit 0\n");
     let repo = dir.path();

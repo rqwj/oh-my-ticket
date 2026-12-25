@@ -4,7 +4,7 @@
 /// Failed 诊断 stderr 尾部的最大字符数（截断在 UTF-8 边界回退）。
 const STDERR_TAIL_MAX_CHARS: usize = 2000;
 
-pub use omt_sanitize::{sanitize_line, sanitize_text};
+pub use omt_sanitize::{has_github_credential, sanitize_line, sanitize_text};
 
 pub fn sanitize_stderr_tail(tail: &str) -> String {
     let mut joined = tail

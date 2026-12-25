@@ -22,6 +22,7 @@ pub fn validate_base(value: &str) -> bool {
 /// Proposal targets and the check script use a restricted literal syntax.
 pub fn ordinary_path(path: &str) -> bool {
     path.len() <= 240
+        && !omt_sanitize::has_github_credential(path)
         && path.split('/').all(|component| {
             !component.starts_with('-')
                 && component

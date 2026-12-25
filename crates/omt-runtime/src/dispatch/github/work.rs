@@ -39,6 +39,8 @@ impl Record {
         let a = &mut self.attempt;
         if a.preview.spec.validate().is_err() {
             a.preview.spec.goal = "原派工内容已隐藏".into();
+            a.preview.spec.paths = vec!["[hidden]".into()];
+            a.preview.spec.check = "[hidden]".into();
             a.preview.spec.model = None;
             if matches!(a.state, Phase::Queued | Phase::Running | Phase::Reported) {
                 a.state = Phase::Stopping;

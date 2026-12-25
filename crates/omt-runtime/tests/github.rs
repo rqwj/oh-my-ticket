@@ -571,6 +571,34 @@ fn direct_plan_rejects_credentials_without_echoing_or_persisting_them() {
 }
 
 #[test]
+fn raw_github_credential_in_any_task_field_cannot_enter_metadata() {
+    let ctx = TestCtx::spawn();
+    let (proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    let synthetic = format!("github_pat_{}", "Example0".repeat(6));
+    for (field, input) in [
+        ("goal", json!(format!("修复 {synthetic} 相关的提示"))),
+        ("model", json!(format!("vendor/{synthetic}"))),
+        ("paths", json!([format!("lib/{synthetic}.js")])),
+        ("check", json!(format!("ci/{synthetic}.sh"))),
+    ] {
+        let mut args = preview_req(&p, &issue(), None);
+        args["spec"][field] = input;
+        c.refused("github/plan", args);
+        let leaked: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE instr(value, ?1) > 0)",
+                [&synthetic],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!leaked);
+        assert!(!proc.stderr_text().contains(&synthetic));
+    }
+}
+
+#[test]
 fn legacy_preview_with_credentials_is_neither_exposed_nor_confirmed() {
     use omt_storage::store;
     let ctx = TestCtx::spawn();
@@ -614,6 +642,8 @@ fn legacy_attempt_with_credentials_is_redacted_but_can_still_be_stopped() {
         let mut record: Value =
             serde_json::from_str(&store::get_meta(&conn, &key).unwrap().unwrap()).unwrap();
         record["attempt"]["preview"]["spec"]["model"] = format!("vendor/sk-{SYNTHETIC}").into();
+        record["attempt"]["preview"]["spec"]["paths"] = json!([format!("example/{SYNTHETIC}.txt")]);
+        record["attempt"]["preview"]["spec"]["check"] = json!(format!("{SYNTHETIC}.sh"));
         store::set_meta(&conn, &key, &record.to_string()).unwrap();
         let state = c.call("github/state", json!({}));
         assert_eq!(state["attempts"][0]["attemptId"], a["attemptId"]);

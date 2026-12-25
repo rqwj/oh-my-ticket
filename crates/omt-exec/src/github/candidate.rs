@@ -168,6 +168,7 @@ impl Workspace {
         for Replacement { path, content } in proposal.files {
             if !self.spec.paths.iter().any(|p| p == path)
                 || content.contains('\0')
+                || omt_harness::sanitize::has_github_credential(&content)
                 || self.source.files.get(path).ok_or(INVALID)?.bytes == content.as_bytes()
                 || changes.insert(path, content).is_some()
             {
