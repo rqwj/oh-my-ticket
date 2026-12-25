@@ -33,11 +33,15 @@ export interface ActionParityMatrix {
 }
 
 export interface SeedActionParityMatrix {
-  revision: 2;
+  revision: 3;
   /**
-   * @minItems 29
+   * @minItems 33
    */
   entries: [
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
     ActionParityEntry,
     ActionParityEntry,
     ActionParityEntry,

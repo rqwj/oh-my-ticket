@@ -1,6 +1,7 @@
 //! GitHub.com source references. Names and issue numbers locate an issue but
 //! only the pair of database IDs identifies it across renames.
 
+pub mod dispatch;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -602,7 +602,8 @@
       "description": "Method github/state. Inspect the selected home, optionally resolving an issue by stable identity.",
       "properties": {
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
-        "source": {"$ref": "#/$defs/GitHubIssueSource"}
+        "source": {"$ref": "#/$defs/GitHubIssueSource"},
+        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}
       },
       "required": ["homeId"]
     },
@@ -612,7 +613,11 @@
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "projects": {"type": "array", "items": {"$ref": "#/$defs/GitHubProject"}},
         "bindings": {"type": "array", "items": {"$ref": "#/$defs/GitHubBinding"}},
-        "match": {"$ref": "#/$defs/GitHubBinding"}
+        "match": {"$ref": "#/$defs/GitHubBinding"},
+        "inboxes": {"type": "array", "items": {"$ref": "#/$defs/GitHubInbox"}},
+        "attempts": {"type": "array", "items": {"$ref": "#/$defs/GitHubAttempt"}},
+        "preview": {"$ref": "#/$defs/GitHubPreview"},
+        "attempt": {"$ref": "#/$defs/GitHubAttempt"}
       },
       "required": ["homeId", "projects", "bindings"]
     },
@@ -659,6 +664,170 @@
         "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"}
       },
       "required": ["homeId", "nodeId"]
+    },
+
+    "GitHubTicketSpec": {
+      "type": "object",
+      "description": "L1 local candidate. One Pi writer receives only the approved task and files. The check is a baseline shell script outside the allowed changes.",
+      "properties": {
+        "goal": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "paths": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 12},
+        "check": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "maxDurationSec": {"type": "integer", "minimum": 60, "maximum": 3600}
+      },
+      "required": ["goal", "paths", "check", "maxDurationSec"]
+    },
+    "GitHubInbox": {
+      "type": "object",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "repositoryId": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+        "sources": {"type": "array", "items": {"$ref": "#/$defs/GitHubIssueSource"}},
+        "available": {"type": "boolean"},
+        "lastSuccessMs": {"type": "integer", "minimum": 0},
+        "retryAtMs": {"type": "integer", "minimum": 0}
+      },
+      "required": ["homeId", "repositoryId", "sources", "available"]
+    },
+    "GitHubSyncParams": {
+      "type": "object",
+      "description": "Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "repositoryId": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+        "projectRevision": {"type": "string", "minLength": 1},
+        "mode": {"type": "string", "enum": ["complete", "observe", "unavailable"]},
+        "sources": {"type": "array", "items": {"$ref": "#/$defs/GitHubIssueSource"}},
+        "retryAtMs": {"type": "integer", "minimum": 0}
+      },
+      "required": ["homeId", "repositoryId", "projectRevision", "mode"]
+    },
+    "GitHubSyncResult": {
+      "type": "object",
+      "properties": {
+        "inbox": {"$ref": "#/$defs/GitHubInbox"}
+      },
+      "required": ["inbox"]
+    },
+    "GitHubPlanParams": {
+      "type": "object",
+      "description": "Method github/plan. Use nodeId for ticket entry. Inbox dispatch requires an open issue with omt:ready.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "projectRevision": {"type": "string", "minLength": 1},
+        "entry": {"type": "string", "enum": ["inbox", "ticket"]},
+        "spec": {"$ref": "#/$defs/GitHubTicketSpec"},
+        "source": {"$ref": "#/$defs/GitHubIssueSource"},
+        "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+        "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"}
+      },
+      "required": ["homeId", "projectRevision", "entry", "spec", "source", "base", "policyHash"]
+    },
+    "GitHubPreview": {
+      "type": "object",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "projectRevision": {"type": "string", "minLength": 1},
+        "entry": {"type": "string", "enum": ["inbox", "ticket"]},
+        "spec": {"$ref": "#/$defs/GitHubTicketSpec"},
+        "source": {"$ref": "#/$defs/GitHubIssueSource"},
+        "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+        "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "parentId": {"$ref": "common.schema.json#/$defs/NodeId"},
+        "targetId": {"$ref": "common.schema.json#/$defs/NodeId"},
+        "revision": {"$ref": "common.schema.json#/$defs/Revision"},
+        "targetHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "expiresAtMs": {"type": "integer", "minimum": 0},
+        "previousAttemptId": {"type": "string", "pattern": "^[a-f0-9]{24}$"}
+      },
+      "required": ["homeId", "projectRevision", "entry", "spec", "source", "base", "policyHash", "previewId", "parentId", "targetId", "revision", "targetHash", "expiresAtMs"]
+    },
+    "GitHubPlanResult": {
+      "type": "object",
+      "properties": {
+        "preview": {"$ref": "#/$defs/GitHubPreview"}
+      },
+      "required": ["preview"]
+    },
+    "GitHubConfirmParams": {
+      "type": "object",
+      "description": "Method github/confirm. Consume once, atomically with a dedicated Run and Ticket. A replay returns created=false.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "claimHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "source": {"$ref": "#/$defs/GitHubIssueSource"},
+        "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+        "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["homeId", "previewId", "claimHash", "source", "base", "policyHash"]
+    },
+    "GitHubConfirmResult": {
+      "type": "object",
+      "properties": {
+        "attempt": {"$ref": "#/$defs/GitHubAttempt"},
+        "created": {"type": "boolean"}
+      },
+      "required": ["attempt", "created"]
+    },
+    "GitHubEvidence": {
+      "type": "object",
+      "properties": {
+        "attemptId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+        "candidateHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "check": {"type": "string", "minLength": 1},
+        "exitCode": {"type": "integer"}
+      },
+      "required": ["attemptId", "base", "candidateHash", "check", "exitCode"]
+    },
+    "GitHubAttempt": {
+      "type": "object",
+      "description": "Worker reports, independent checks and human approval are separate. Verified is a candidate awaiting human review.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "attemptId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "preview": {"$ref": "#/$defs/GitHubPreview"},
+        "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"},
+        "runId": {"$ref": "common.schema.json#/$defs/RunId"},
+        "execId": {"type": "string", "minLength": 1},
+        "agentId": {"type": "string", "minLength": 1},
+        "approvedBy": {"type": "string", "minLength": 1},
+        "state": {"type": "string", "enum": ["queued", "running", "reported", "stopping", "unknown", "stopped", "failed", "verificationFailed", "verified"]},
+        "createdAtMs": {"type": "integer", "minimum": 0},
+        "updatedAtMs": {"type": "integer", "minimum": 0},
+        "reason": {"type": "string", "minLength": 1},
+        "candidateHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "evidence": {"$ref": "#/$defs/GitHubEvidence"}
+      },
+      "required": ["homeId", "attemptId", "preview", "nodeId", "runId", "execId", "agentId", "approvedBy", "state", "createdAtMs", "updatedAtMs"]
+    },
+    "GitHubAttemptParams": {
+      "type": "object",
+      "description": "Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.",
+      "properties": {
+        "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
+        "attemptId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "action": {"type": "string", "enum": ["claim", "check", "report", "verify", "stop", "stopped", "failed", "unknown"]},
+        "proof": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "reason": {"type": "string", "minLength": 1},
+        "candidateHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "evidence": {"$ref": "#/$defs/GitHubEvidence"},
+        "source": {"$ref": "#/$defs/GitHubIssueSource"},
+        "base": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
+        "policyHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["homeId", "attemptId", "action"]
+    },
+    "GitHubAttemptResult": {
+      "type": "object",
+      "properties": {
+        "attempt": {"$ref": "#/$defs/GitHubAttempt"}
+      },
+      "required": ["attempt"]
     }
   }
 }

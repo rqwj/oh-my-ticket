@@ -885,6 +885,7 @@ export interface GitHubStateParams {
    */
   homeId: string;
   source?: GitHubIssueSource;
+  previewId?: string;
   [k: string]: unknown;
 }
 
@@ -896,6 +897,135 @@ export interface GitHubStateResult {
   projects: GitHubProject[];
   bindings: GitHubBinding[];
   match?: GitHubBinding;
+  inboxes?: GitHubInbox[];
+  attempts?: GitHubAttempt[];
+  preview?: GitHubPreview;
+  attempt?: GitHubAttempt;
+  [k: string]: unknown;
+}
+
+export interface GitHubInbox {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  repositoryId: string;
+  sources: GitHubIssueSource[];
+  available: boolean;
+  lastSuccessMs?: number;
+  retryAtMs?: number;
+  [k: string]: unknown;
+}
+/**
+ * Worker reports, independent checks and human approval are separate. Verified is a candidate awaiting human review.
+ */
+
+/**
+ * Worker reports, independent checks and human approval are separate. Verified is a candidate awaiting human review.
+ */
+export interface GitHubAttempt {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  attemptId: string;
+  preview: GitHubPreview;
+  /**
+   * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
+   */
+  nodeId: string;
+  /**
+   * Run identifier within one home, e.g. RUN-0001.
+   */
+  runId: string;
+  execId: string;
+  agentId: string;
+  approvedBy: string;
+  state:
+    | "queued"
+    | "running"
+    | "reported"
+    | "stopping"
+    | "unknown"
+    | "stopped"
+    | "failed"
+    | "verificationFailed"
+    | "verified";
+  createdAtMs: number;
+  updatedAtMs: number;
+  reason?: string;
+  candidateHash?: string;
+  evidence?: GitHubEvidence;
+  [k: string]: unknown;
+}
+
+export interface GitHubPreview {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  projectRevision: string;
+  entry: "inbox" | "ticket";
+  spec: GitHubTicketSpec;
+  source: GitHubIssueSource;
+  base: string;
+  policyHash: string;
+  previewId: string;
+  /**
+   * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
+   */
+  parentId: string;
+  /**
+   * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
+   */
+  targetId: string;
+  /**
+   * Optimistic-concurrency revision counter of a node or run.
+   */
+  revision: number;
+  targetHash: string;
+  expiresAtMs: number;
+  previousAttemptId?: string;
+  [k: string]: unknown;
+}
+/**
+ * L1 local candidate. One Pi writer receives only the approved task and files. The check is a baseline shell script outside the allowed changes.
+ */
+
+/**
+ * L1 local candidate. One Pi writer receives only the approved task and files. The check is a baseline shell script outside the allowed changes.
+ */
+export interface GitHubTicketSpec {
+  goal: string;
+  /**
+   * @minItems 1
+   * @maxItems 12
+   */
+  paths:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string];
+  check: string;
+  model?: string;
+  maxDurationSec: number;
+  [k: string]: unknown;
+}
+
+export interface GitHubEvidence {
+  attemptId: string;
+  base: string;
+  candidateHash: string;
+  check: string;
+  exitCode: number;
   [k: string]: unknown;
 }
 /**
@@ -966,5 +1096,111 @@ export interface GitHubLinkResult {
    * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
    */
   nodeId: string;
+  [k: string]: unknown;
+}
+/**
+ * Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.
+ */
+
+/**
+ * Method github/sync. Only a complete paginated read advances lastSuccessMs. Also observe bound items missing from the ready set.
+ */
+export interface GitHubSyncParams {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  repositoryId: string;
+  projectRevision: string;
+  mode: "complete" | "observe" | "unavailable";
+  sources?: GitHubIssueSource[];
+  retryAtMs?: number;
+  [k: string]: unknown;
+}
+
+export interface GitHubSyncResult {
+  inbox: GitHubInbox;
+  [k: string]: unknown;
+}
+/**
+ * Method github/plan. Use nodeId for ticket entry. Inbox dispatch requires an open issue with omt:ready.
+ */
+
+/**
+ * Method github/plan. Use nodeId for ticket entry. Inbox dispatch requires an open issue with omt:ready.
+ */
+export interface GitHubPlanParams {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  projectRevision: string;
+  entry: "inbox" | "ticket";
+  spec: GitHubTicketSpec;
+  source: GitHubIssueSource;
+  base: string;
+  policyHash: string;
+  /**
+   * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
+   */
+  nodeId?: string;
+  [k: string]: unknown;
+}
+
+export interface GitHubPlanResult {
+  preview: GitHubPreview;
+  [k: string]: unknown;
+}
+/**
+ * Method github/confirm. Consume once, atomically with a dedicated Run and Ticket. A replay returns created=false.
+ */
+
+/**
+ * Method github/confirm. Consume once, atomically with a dedicated Run and Ticket. A replay returns created=false.
+ */
+export interface GitHubConfirmParams {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  previewId: string;
+  claimHash: string;
+  source: GitHubIssueSource;
+  base: string;
+  policyHash: string;
+  [k: string]: unknown;
+}
+
+export interface GitHubConfirmResult {
+  attempt: GitHubAttempt;
+  created: boolean;
+  [k: string]: unknown;
+}
+/**
+ * Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.
+ */
+
+/**
+ * Method github/attempt. Stop revokes acceptance. Claim and evidence require a process-local proof that never reaches a renderer or persisted record.
+ */
+export interface GitHubAttemptParams {
+  /**
+   * Stable public identifier of one OMT home. Every public reference in the protocol must be qualified with a HomeId (R4). Bare filesystem/workspace paths are DSH-adapter compatibility inputs and are resolved to a HomeId before anything crosses the wire.
+   */
+  homeId: string;
+  attemptId: string;
+  action: "claim" | "check" | "report" | "verify" | "stop" | "stopped" | "failed" | "unknown";
+  proof?: string;
+  reason?: string;
+  candidateHash?: string;
+  evidence?: GitHubEvidence;
+  source?: GitHubIssueSource;
+  base?: string;
+  policyHash?: string;
+  [k: string]: unknown;
+}
+
+export interface GitHubAttemptResult {
+  attempt: GitHubAttempt;
   [k: string]: unknown;
 }

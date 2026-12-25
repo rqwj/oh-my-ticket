@@ -362,3 +362,343 @@ fn marker_from_checkout_blocks_existing_run_before_reindex() {
     assert_eq!(view["items"][0]["state"], "pending");
     assert_eq!(view["executionRestricted"], true);
 }
+
+fn ticket_spec() -> Value {
+    json!({"goal":"Fix visible counter after switching sessions","paths":["src/counter.js"],
+            "check":"tests/counter.sh","maxDurationSec":120})
+}
+fn preview_req(project: &Value, source: &Value, node: Option<&Value>) -> Value {
+    let mut r = json!({"entry":if node.is_some(){"ticket"}else{"inbox"},
+            "projectRevision":project["revision"],"source":source,"spec":ticket_spec(),
+            "base":"a".repeat(40),"policyHash":"b".repeat(64)});
+    if let Some(n) = node {
+        r["nodeId"] = n.clone();
+    }
+    r
+}
+fn sync(project: &Value, mode: &str, sources: &[Value]) -> Value {
+    json!({"mode":mode,"repositoryId":project["repository"]["repositoryId"],"projectRevision":project["revision"],"sources":sources})
+}
+fn proof() -> String {
+    "d".repeat(64)
+}
+fn confirm(preview: &Value) -> Value {
+    json!({"previewId":preview["previewId"],"source":preview["source"],
+        "base":preview["base"],"policyHash":preview["policyHash"],"claimHash":omt_storage::files::sha256_hex(&proof())})
+}
+fn step(a: &Value, action: &str) -> Value {
+    let preview = &a["preview"];
+    json!({"attemptId":a["attemptId"],"action":action,"proof":proof(),
+         "source":preview["source"],"base":preview["base"],"policyHash":preview["policyHash"]})
+}
+fn report(a: &Value) -> Value {
+    let mut r = step(a, "report");
+    r["candidateHash"] = "c".repeat(64).into();
+    r
+}
+fn verify(a: &Value, exit: i64) -> Value {
+    let mut r = step(a, "verify");
+    r["evidence"] = json!({"attemptId":a["attemptId"],"base":a["preview"]["base"],
+        "candidateHash":"c".repeat(64),"check":a["preview"]["spec"]["check"],"exitCode":exit});
+    r
+}
+impl Client {
+    fn sync(&mut self, p: &Value, rows: &[Value]) -> Value {
+        self.call("github/sync", sync(p, "complete", rows))["inbox"].clone()
+    }
+    fn plan(&mut self, p: &Value, source: &Value, node: Option<&Value>) -> Value {
+        self.call("github/plan", preview_req(p, source, node))["preview"].clone()
+    }
+    fn approve(&mut self, plan: &Value) -> Value {
+        let r = self.call("github/confirm", confirm(plan));
+        assert_eq!(r["created"], true);
+        assert_eq!(r["attempt"]["state"], "queued");
+        r["attempt"].clone()
+    }
+    fn advance(&mut self, args: Value, state: &str) -> Value {
+        let r = self.call("github/attempt", args);
+        assert_eq!(r["attempt"]["state"], state);
+        r["attempt"].clone()
+    }
+    fn lookup(&mut self, a: &Value) -> Value {
+        self.call("github/state", json!({"previewId":a["attemptId"]}))["attempt"].clone()
+    }
+}
+
+#[test]
+fn complete_inbox_only_no_auto_dispatch_and_revocations_are_per_entry() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.refused("github/plan", preview_req(&p, &issue(), None));
+    let inbox = c.sync(&p, &[issue(), issue()]);
+    assert_eq!(inbox["sources"], json!([issue()]));
+    let last = inbox["lastSuccessMs"].clone();
+    let preview = c.plan(&p, &issue(), None);
+    let unavailable = c.call("github/sync", sync(&p, "unavailable", &[]))["inbox"].clone();
+    assert_eq!(unavailable["available"], false);
+    assert_eq!(unavailable["lastSuccessMs"], last);
+    c.refused("github/plan", preview_req(&p, &issue(), None));
+    c.sync(&p, &[issue()]);
+    c.refused("github/confirm", confirm(&preview));
+    let preview = c.plan(&p, &issue(), None);
+    let mut bare = issue();
+    bare["ready"] = false.into();
+    assert_eq!(
+        c.sync(&p, std::slice::from_ref(&bare))["sources"],
+        json!([])
+    );
+    c.sync(&p, &[issue()]);
+    c.refused("github/confirm", confirm(&preview));
+    let state = c.call("github/state", json!({}));
+    assert_eq!(state["bindings"], json!([]));
+    assert_eq!(state["attempts"], json!([]));
+    let n = c.call("github/link", create(&p, &bare))["nodeId"].clone();
+    let plan = c.plan(&p, &bare, Some(&n));
+    c.sync(&p, &[issue()]);
+    let a = c.approve(&plan);
+    assert_eq!(a["nodeId"], n);
+    assert_eq!(c.detail(&n)["runs"].as_array().unwrap().len(), 1);
+    c.advance(step(&a, "claim"), "running");
+    c.advance(step(&a, "failed"), "failed");
+}
+
+#[test]
+fn approval_has_one_consumer_and_one_managed_item_across_clients() {
+    let ctx = TestCtx::spawn();
+    let (_proc, ep, mut c, parent, p) = setup(&ctx);
+    let mut desktop = Client::new(&ep, "desktop");
+    c.sync(&p, &[issue()]);
+    let preview = c.plan(&p, &issue(), None);
+    assert_eq!(preview["targetId"], parent);
+    let req = confirm(&preview);
+    let copy = req.clone();
+    let other = std::thread::spawn(move || desktop.call("github/confirm", copy));
+    let first = c.call("github/confirm", req.clone());
+    let second = other.join().unwrap();
+    assert_ne!(first["created"], second["created"]);
+    assert_eq!(first["attempt"], second["attempt"]);
+    let a = &first["attempt"];
+    let node = &a["nodeId"];
+    let run = &a["runId"];
+    let view = c.call("run/get", json!({"runId":run}));
+    assert_eq!(view["executionRestricted"], true);
+    assert_eq!(view["items"].as_array().unwrap().len(), 1);
+    assert_eq!(view["items"][0]["nodeId"], *node);
+    assert_eq!(
+        c.call("github/state", json!({}))["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for (method, args) in [
+        ("run/claim", json!({"runId":run})),
+        ("run/control", json!({"runId":run,"action":"start"})),
+        ("run/add-members", json!({"runId":run,"nodeIds":[node]})),
+        (
+            "run/report",
+            json!({"runId":run,"nodeId":node,"outcome":"done"}),
+        ),
+    ] {
+        c.refused(method, args);
+    }
+    let mut forged = step(a, "claim");
+    forged["proof"] = "a".repeat(64).into();
+    c.refused("github/attempt", forged);
+    c.advance(step(a, "claim"), "running");
+    c.refused("github/attempt", step(a, "claim"));
+    c.refused("github/attempt", verify(a, 0));
+    c.advance(report(a), "reported");
+    let mut stale = verify(a, 0);
+    stale["evidence"]["candidateHash"] = "f".repeat(64).into();
+    c.refused("github/attempt", stale);
+    c.advance(verify(a, 1), "verificationFailed");
+    let replay = c.call("github/confirm", req);
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["attempt"]["state"], "verificationFailed");
+    let next = c.plan(&p, &issue(), Some(node));
+    let alternate = c.plan(&p, &issue(), None);
+    assert_eq!(next["previousAttemptId"], a["attemptId"]);
+    let a2 = c.approve(&next);
+    assert_ne!(a2["runId"], *run);
+    assert_eq!(a2["nodeId"], *node);
+    let duplicate = c.call("github/confirm", confirm(&alternate));
+    assert_eq!(duplicate["created"], false);
+    assert_eq!(duplicate["attempt"]["attemptId"], a2["attemptId"]);
+    c.advance(step(&a2, "claim"), "running");
+    c.advance(report(&a2), "reported");
+    let mut stale = verify(&a2, 0);
+    stale["evidence"]["attemptId"] = a["attemptId"].clone();
+    c.refused("github/attempt", stale);
+    let done = c.advance(verify(&a2, 0), "verified");
+    assert_eq!(done["evidence"]["exitCode"], 0);
+    assert_ne!(c.detail(node)["node"]["status"], "done");
+    let state = c.call("github/state", json!({}));
+    assert_eq!(state["attempts"].as_array().unwrap().len(), 2);
+    assert!(!state.to_string().contains(&proof()));
+    assert!(!state.to_string().contains("claimHash"));
+    assert_eq!(
+        c.call("github/confirm", confirm(&alternate))["created"],
+        false
+    );
+}
+
+#[test]
+fn changing_target_before_consent_or_claim_never_expands_a_ticket() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    let n = c.call("github/link", create(&p, &issue()))["nodeId"].clone();
+    let preview = c.plan(&p, &issue(), Some(&n));
+    c.call(
+        "node/update",
+        json!({"nodeId":n,"changes":{"body":"revised goal"}}),
+    );
+    c.refused("github/confirm", confirm(&preview));
+    for (key, value) in [("base", "9".repeat(40)), ("policyHash", "b1".repeat(32))] {
+        let mut q = confirm(&c.plan(&p, &issue(), Some(&n)));
+        q[key] = value.into();
+        c.refused("github/confirm", q);
+    }
+    let mut q = confirm(&c.plan(&p, &issue(), Some(&n)));
+    q["source"]["contentHash"] = "88".repeat(32).into();
+    c.refused("github/confirm", q);
+    let first = c.plan(&p, &issue(), Some(&n));
+    let a = c.approve(&first);
+    let child = c.node("subticket", &n);
+    c.refused("github/attempt", step(&a, "claim"));
+    c.refused("github/plan", preview_req(&p, &issue(), Some(&n)));
+    assert_eq!(c.detail(&child)["runs"], json!([]));
+    assert_ne!(c.lookup(&a)["state"], "running");
+    c.advance(step(&a, "stopped"), "stopped");
+    c.refused("github/plan", preview_req(&p, &issue(), Some(&n)));
+}
+
+#[test]
+fn stop_revoke_and_late_success_after_reopen_never_auto_restart() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let preview = c.plan(&p, &issue(), None);
+    let first = c.approve(&preview);
+    let id = first["nodeId"].clone();
+    c.advance(
+        json!({"action":"stop","attemptId":first["attemptId"]}),
+        "stopping",
+    );
+    c.refused("github/attempt", step(&first, "claim"));
+    c.refused("github/plan", preview_req(&p, &issue(), Some(&id)));
+    c.advance(step(&first, "stopped"), "stopped");
+    for changed in ["open", "ready", "contentHash"] {
+        let pr = c.plan(&p, &issue(), None);
+        let a = c.approve(&pr);
+        c.advance(step(&a, "claim"), "running");
+        c.advance(report(&a), "reported");
+        let mut row = issue();
+        row[changed] = if changed == "contentHash" {
+            "4d".repeat(32).into()
+        } else {
+            false.into()
+        };
+        c.call("github/sync", sync(&p, "observe", &[row]));
+        assert_eq!(c.lookup(&a)["state"], "stopping");
+        c.sync(&p, &[issue()]);
+        c.refused("github/attempt", verify(&a, 0));
+        c.refused("github/plan", preview_req(&p, &issue(), Some(&id)));
+        c.advance(step(&a, "stopped"), "stopped");
+        c.refused("github/attempt", verify(&a, 0));
+        assert_eq!(c.call("github/confirm", confirm(&pr))["created"], false);
+    }
+    let p2 = c.plan(&p, &issue(), Some(&id));
+    let a = c.approve(&p2);
+    c.advance(step(&a, "claim"), "running");
+    c.call(
+        "github/configure",
+        json!({"repository":p["repository"],"codeDir":p["codeDir"],
+       "parentId":p["parentId"],"enabled":false,"expectedRevision":p["revision"]}),
+    );
+    assert_eq!(c.lookup(&a)["state"], "stopping");
+    c.refused("github/attempt", report(&a));
+    c.advance(step(&a, "stopped"), "stopped");
+}
+
+#[test]
+fn source_recheck_and_scope_may_only_narrow_access() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    for (k, v) in [
+        ("paths", json!(["../etc/passwd"])),
+        ("paths", json!([".omt/omt.db"])),
+        ("paths", json!(["src/.env"])),
+        ("paths", json!(["tests/counter.sh"])),
+        ("paths", json!(["src/a", "src/A"])),
+        ("paths", json!([])),
+        ("goal", json!("  ")),
+        ("maxDurationSec", json!(59)),
+        ("maxDurationSec", json!(90000)),
+        ("check", json!("tests/t.sh;whoami")),
+        ("check", json!("/usr/bin/true")),
+        ("model", json!("--api-key")),
+        ("tool", json!("shell")),
+        ("level", json!("L3")),
+    ] {
+        let mut r = preview_req(&p, &issue(), None);
+        r["spec"][k] = v;
+        c.refused("github/plan", r);
+    }
+    let preview = c.plan(&p, &issue(), None);
+    let a = c.approve(&preview);
+    let mut claim = step(&a, "claim");
+    claim["source"]["open"] = false.into();
+    c.refused("github/attempt", claim);
+    c.refused("github/attempt", step(&a, "claim"));
+    c.advance(step(&a, "stopped"), "stopped");
+    let preview = c.plan(&p, &issue(), None);
+    let a = c.approve(&preview);
+    c.advance(step(&a, "claim"), "running");
+    c.advance(report(&a), "reported");
+    let mut receipt = verify(&a, 0);
+    receipt["base"] = "f".repeat(40).into();
+    c.refused("github/attempt", receipt);
+    c.refused("github/attempt", verify(&a, 0));
+    c.advance(step(&a, "stopped"), "stopped");
+}
+
+#[test]
+fn lost_ack_or_restart_never_resends_approved_work() {
+    let ctx = TestCtx::spawn();
+    let (mut proc, _, mut c, _, p) = setup(&ctx);
+    let mut other = issue();
+    other["number"] = 7.into();
+    other["issueId"] = "77".into();
+    c.sync(&p, &[issue(), other.clone()]);
+    let pending = c.plan(&p, &other, None);
+    let ready = c.plan(&p, &issue(), None);
+    let a = c.approve(&ready);
+    c.advance(step(&a, "claim"), "running");
+    drop(c);
+    // SAFETY: the handle owns this isolated daemon and we have not waited on it.
+    unsafe {
+        libc::kill(proc.pid() as i32, libc::SIGTERM);
+    }
+    assert!(proc.wait_with_timeout(Duration::from_secs(15)).is_some());
+    let (_reopened, _, mut c) = start(&ctx);
+    c.refused("github/confirm", confirm(&pending));
+    let replay = c.call("github/confirm", confirm(&ready));
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["attempt"]["execId"], a["execId"]);
+    c.refused("github/attempt", step(&a, "claim"));
+    c.advance(
+        json!({"action":"unknown","attemptId":a["attemptId"]}),
+        "unknown",
+    );
+    c.refused("github/plan", preview_req(&p, &issue(), None));
+    assert_eq!(
+        c.call("github/state", json!({}))["attempts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    c.advance(step(&a, "stopped"), "stopped");
+}

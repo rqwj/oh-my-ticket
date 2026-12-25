@@ -32,16 +32,16 @@
       "type": "object",
       "$comment": "Seed classification of the U1 command vocabulary. node/execute and ui/* are the DSH-adapter channels; home/reindex is human maintenance (CLI/desktop). github/* is reserved for local CLI and desktop operators.",
       "properties": {
-        "revision": { "const": 2 },
+        "revision": { "const": 3 },
         "entries": {
           "type": "array",
           "items": { "$ref": "#/$defs/ActionParityEntry" },
-          "minItems": 29
+          "minItems": 33
         }
       },
       "required": ["revision", "entries"],
       "default": {
-        "revision": 2,
+        "revision": 3,
         "entries": [
           { "action": "node/create", "classification": "agent_available", "summary": "Create a ticket node in an authorized home.", "since": "v1" },
           { "action": "node/get", "classification": "agent_available", "summary": "Node detail: view, parent, children, body, holding runs.", "since": "v1" },
@@ -71,7 +71,11 @@
           { "action": "home/list-known", "classification": "adapter_only", "summary": "Runtime-dir known-homes catalog for surface pickers (persisted across generations; open/missing annotated). Discovery aid, not an agent action.", "since": "v1" },
           { "action": "github/state", "classification": "local_operator", "summary": "Inspect local project mappings and issue bindings.", "since": "v1" },
           { "action": "github/configure", "classification": "local_operator", "summary": "Opt in or change a GitHub project mapping.", "since": "v1" },
-          { "action": "github/link", "classification": "local_operator", "summary": "Create, link, refresh or detach one Ticket.", "since": "v1" }
+          { "action": "github/link", "classification": "local_operator", "summary": "Create, link, refresh or detach one Ticket.", "since": "v1" },
+          { "action": "github/sync", "classification": "local_operator", "summary": "Record a complete ready inbox or revoke stale snapshots on explicit refresh.", "since": "v1" },
+          { "action": "github/plan", "classification": "local_operator", "summary": "Preview one bounded Pi assignment without launching it.", "since": "v1" },
+          { "action": "github/confirm", "classification": "local_operator", "summary": "Consume one local approval and reserve a single-member Run.", "since": "v1" },
+          { "action": "github/attempt", "classification": "local_operator", "summary": "Check, stop or advance a dedicated execution with fenced evidence.", "since": "v1" }
         ]
       }
     },

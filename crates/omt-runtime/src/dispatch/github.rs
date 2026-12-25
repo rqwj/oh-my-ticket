@@ -1,5 +1,6 @@
 //! GitHub operator handlers. The home actor serializes bindings, revisions and
 //! Run membership. Network reads and process control belong to the exec plane.
+pub(super) mod work;
 use super::*;
 use omt_domain::github::{IssueSource, Project, Repository};
 use omt_storage::github as links;
@@ -51,7 +52,7 @@ pub(super) fn standard_member(storage: &Storage, id: &str) -> Result<()> {
 }
 
 pub(super) fn restricted_run(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
-    links::protected_run(conn, id)
+    Ok(links::protected_run(conn, id)? || work::dedicated_run(conn, id)?)
 }
 
 pub(super) fn guard_standard_actions(
@@ -203,7 +204,10 @@ pub(super) fn configure(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     }
     links::enable(ctx.storage.conn())?;
     all.insert(key, project.clone());
-    store::set_meta(ctx.storage.conn(), PROJECTS, &encode(&all)?)?;
+    store::in_transaction(ctx.storage.conn(), |tx| {
+        work::reset_project(ctx, &project)?;
+        store::set_meta(tx, PROJECTS, &encode(&all)?)
+    })?;
     Ok(json!({"project":project}))
 }
 
@@ -254,6 +258,7 @@ pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
             result["match"] = binding_view(ctx, &b)?;
         }
     }
+    work::add_state(ctx, params, &mut result)?;
     Ok(result)
 }
 
@@ -404,6 +409,7 @@ pub(super) fn link(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     } else {
         change_ticket(ctx, params, &source, action, existing.as_ref())?
     };
+    work::invalidate_link(ctx, &mut plan, &source)?;
     plan.result = json!({"homeId":home,"nodeId":node.id});
     ctx.execute_node(plan)
 }

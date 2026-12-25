@@ -678,7 +678,15 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     ];
     let expected_human: &[&str] = &["home/reindex"];
 
-    let expected_operator: &[&str] = &["github/state", "github/configure", "github/link"];
+    let expected_operator: &[&str] = &[
+        "github/state",
+        "github/configure",
+        "github/link",
+        "github/sync",
+        "github/plan",
+        "github/confirm",
+        "github/attempt",
+    ];
     let mut seen = BTreeMap::new();
     for entry in entries {
         let action = entry["action"].as_str().expect("action name");
@@ -693,7 +701,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
         assert_eq!(entry["since"], "v1", "seed entries all land in v1");
         seen.insert(action.to_string(), class.to_string());
     }
-    assert_eq!(entries.len(), 29, "seed matrix covers all v1 methods");
+    assert_eq!(entries.len(), 33, "seed matrix covers all v1 methods");
 
     for action in expected_agent {
         assert_eq!(seen[*action], "agent_available", "{action}");
@@ -707,7 +715,7 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     for action in expected_human {
         assert_eq!(seen[*action], "human_administrative", "{action}");
     }
-    assert_eq!(seen.len(), 29, "no duplicate actions in the matrix");
+    assert_eq!(seen.len(), 33, "no duplicate actions in the matrix");
 
     // GitHub actions remain disjoint from administrative and agent actions.
     let reg = registry();
@@ -760,6 +768,18 @@ fn every_documented_method_has_params_and_result_defs() {
             "GitHubConfigureResult",
         ),
         ("github/link", "GitHubLinkParams", "GitHubLinkResult"),
+        ("github/sync", "GitHubSyncParams", "GitHubSyncResult"),
+        ("github/plan", "GitHubPlanParams", "GitHubPlanResult"),
+        (
+            "github/confirm",
+            "GitHubConfirmParams",
+            "GitHubConfirmResult",
+        ),
+        (
+            "github/attempt",
+            "GitHubAttemptParams",
+            "GitHubAttemptResult",
+        ),
         ("node/create", "CreateNodeParams", "CreateNodeResult"),
         ("node/get", "GetNodeParams", "GetNodeResult"),
         ("node/list", "ListNodeParams", "ListNodeResult"),
