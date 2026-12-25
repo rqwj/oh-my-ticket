@@ -55,6 +55,16 @@ fn save(ctx: &mut Ctx, r: Record) -> Result<Value> {
     let run = store::get_run(conn, &a.run_id)?.ok_or_else(|| error::not_found_run(&a.run_id))?;
     let item = store::get_run_item(conn, &a.run_id, &a.node_id)?
         .ok_or_else(|| error::not_found_run_item(&a.run_id, &a.node_id))?;
+    if r.owner.is_none()
+        && (run.status != RunStatus::Pending
+            || item.state != RunItemState::Pending
+            || item.executor_session_id.is_some()
+            || item.attempts != 0
+            || item.started_at.is_some()
+            || read_meta::<String>(conn, &run_key(&a.run_id))?.as_ref() != Some(&a.attempt_id))
+    {
+        return Err(conflict("未认领的派工与待执行 Run 不一致"));
+    }
     let mut changes = vec![metadata(&key(&a.attempt_id), &r)?];
     let mut patch = omt_storage::ItemPatch {
         run_id: a.run_id.clone(),
@@ -63,7 +73,7 @@ fn save(ctx: &mut Ctx, r: Record) -> Result<Value> {
     };
     let (item_state, run_status) = match a.state {
         Phase::Running => {
-            patch.set_started_at = Some(now.clone());
+            patch.set_started_at_preserve = Some(now.clone());
             patch.set_executor_session_id = Some(a.exec_id.clone());
             patch.set_attempts = Some(1);
             (RunItemState::Running, RunStatus::Running)
@@ -91,18 +101,27 @@ fn save(ctx: &mut Ctx, r: Record) -> Result<Value> {
     }
     patch.set_state = Some(item_state.to_string());
     changes.push(DbChange::ItemPatch { patch });
+    let mut events = vec![(
+        "run.item_changed",
+        json!({
+            "kind": "run.item_changed",
+            "ref": { "homeId": a.home_id, "runId": a.run_id, "nodeId": a.node_id },
+            "state": item_state.to_string(),
+        }),
+    )];
     if run_status != run.status {
         check_run_transition(&a.run_id, run.status, run_status)?;
         changes.push(DbChange::RunPatch {
             patch: run_patch(&a.run_id, run_status, &now),
         });
+        events.push(run_changed_event(&a.home_id, &a.run_id));
     }
     let mutation = ctx.storage.plan_run_mutation(
         &short_id(),
         "github_attempt",
         &[&a.attempt_id, &now],
         changes,
-        vec![run_changed_event(&a.home_id, &a.run_id)],
+        events,
         json!({"attempt":a}),
     );
     ctx.execute_node(mutation)
@@ -135,40 +154,53 @@ pub(in crate::dispatch) fn advance(ctx: &mut Ctx, params: &Value) -> Result<Valu
     let action = require_str(params, "action")?;
     let mut r = required_record(ctx, id)?;
     let phase = r.attempt.state;
+    let unclaimed = r.owner.is_none()
+        && matches!(
+            phase,
+            Phase::Queued | Phase::Stopping | Phase::Unknown | Phase::Stopped | Phase::Failed
+        );
     if matches!(action, "stop" | "unknown") {
         if !phase.terminal() {
-            r.attempt.state = if action == "stop" {
-                Phase::Stopping
-            } else {
-                Phase::Unknown
+            // A worker cannot start until claim commits. A terminal save
+            // revokes the claim and releases the pending Run together.
+            // Once claimed, wait for the owner's receipt.
+            let (state, reason) = match action {
+                "stop" if unclaimed => (Phase::Stopped, "stopped"),
+                "stop" => (Phase::Stopping, "stopped"),
+                _ => (Phase::Unknown, "receiptLost"),
             };
-            r.attempt.reason = Some(if action == "stop" {
-                "stopped".into()
-            } else {
-                "receiptLost".into()
-            });
+            // A repeated status poll is not a new transition. Preserve the
+            // original revocation reason and timestamp without another write.
+            if phase == state {
+                return Ok(json!({"attempt":r.attempt}));
+            }
+            r.attempt.state = state;
+            r.attempt.reason = Some(reason.into());
             r.attempt.updated_at_ms = ctx.now_ms();
+            if state.terminal() {
+                return save(ctx, r);
+            }
             store::set_meta(ctx.storage.conn(), &key(id), &encode(&r)?)?;
         }
         return Ok(json!({"attempt":r.attempt}));
     }
     let proof = opt_str(params, "proof").unwrap_or_default();
-    // A desktop holding the original, unspent proof may compensate its
-    // own failed registration. Worker reports must come from the CLI shim.
-    let registration_failure = phase == Phase::Queued
-        && action == "failed"
-        && r.owner.is_none()
-        && ctx.auth.kind == auth::ClientKind::Desktop
-        && ctx.auth.principal_id == r.attempt.approved_by;
-    if phase.terminal()
-        || !digest(proof)
-        || sha256_hex(proof) != r.claim_hash
-        || (ctx.auth.kind != auth::ClientKind::Cli && !registration_failure)
-        || r.owner
-            .as_ref()
-            .is_some_and(|s| s != &ctx.auth.principal_id)
-    {
+    // Registration belongs to the approving local operator. Only the CLI
+    // shim can send worker reports after spending the proof on claim.
+    let authorized = if action == "failed" && opt_str(params, "reason") == Some("launchFailed") {
+        unclaimed && ctx.auth.principal_id == r.attempt.approved_by
+    } else {
+        !phase.terminal()
+            && ctx.auth.kind == auth::ClientKind::Cli
+            && r.owner.as_ref().is_none_or(|s| s == &ctx.auth.principal_id)
+    };
+    if !authorized || !digest(proof) || sha256_hex(proof) != r.claim_hash {
         return Err(conflict("派工已结束或当前进程未获授权"));
+    }
+    if phase.terminal() {
+        // Stop won the race, or the registration failure was already saved.
+        // A matching receipt can acknowledge that result but never change it.
+        return Ok(json!({"attempt":r.attempt}));
     }
     if matches!(phase, Phase::Stopping | Phase::Unknown) && !matches!(action, "stopped" | "failed")
     {

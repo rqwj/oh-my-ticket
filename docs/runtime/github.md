@@ -121,7 +121,9 @@ omt_issue status PREVIEW_ID
 | `verified` | 查看 `attempt.evidence`、`attempt.candidateHash` 和 `patchPath`。先人工审查。若文件缺失或摘要不一致，显示 `patchUnavailable`，不要应用 |
 | `failed` / `verificationFailed` | 区分执行失败与验收失败，查看原因及退出码。排查后在原票上重新拟定，再次确认才会新建尝试 |
 | `stopping` / `stopped` | 前者仅表示已撤销接纳，后者表示已确认停止。停止动作根据受管执行身份核对进程 |
-| `unknown` | 无法证明原执行是否结束。按同一编号复查、核对执行记录并保留工单库和运行目录，不会自动补发。无法确认时不得删除状态来强制重试 |
+| `unknown` | 用同一编号复查。希望取消时可明确请求停止。只有确认执行从未领取、或已收到执行端的终止回执，才能释放这张票。已经领取且无法确认终止的尝试会继续阻止重派 |
+
+如果确认后连接断开，先用 `omt_issue status PREVIEW_ID` 查询。执行器有 10 秒注册宽限期，超过后若仍没有可核实的执行记录，查询可能显示 `unknown`。需要取消时使用派工记录中的停止确认，或 `omt_issue stop PREVIEW_ID --confirm`。随后重新查询，确认已变为 `stopped` 才重新拟定。通用 CLI 和 MCP 的 `exec/stop` 不处理 GitHub 派工。请保留工单库和运行目录，不要删除记录强制重试。
 
 核对补丁时先切到原项目目录，比较实际 HEAD 与 `attempt.preview.base`，比较摘要与本次 `candidateHash`。将 `patch_path` 设为本次 `status` 返回的 `patchPath`。以下命令只检查补丁。
 

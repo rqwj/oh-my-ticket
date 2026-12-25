@@ -56,8 +56,7 @@ pub struct FrontmatterAttrs {
 }
 
 /// Split a node file into frontmatter attributes and body text.
-/// Mirrors `/^---\n([\s\S]*?)\n---\n?/` + `yaml.load` with unknown-field
-/// tolerance: unrecognized keys are preserved in [`Self::extra`].
+/// Unrecognized keys are preserved in [`Self::extra`].
 #[derive(Debug, Clone, Default)]
 pub struct ParsedNodeFile {
     pub attrs: FrontmatterAttrs,
@@ -65,23 +64,22 @@ pub struct ParsedNodeFile {
     pub body: String,
 }
 
-/// `/^---\n([\s\S]*?)\n---\n?/` — returns `(inner_yaml, body_after_match)`.
-///
-/// Safe against literal-block frontmatter values: block content is always
-/// indented, so a content line can never start at column 0 and collide with
-/// the closing `---` fence search.
-fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
-    let rest = content.strip_prefix("---\n")?;
-    if let Some(rel) = rest.find("\n---") {
-        let after = rel + 4; // past "---"
-        let body_start = if rest.as_bytes().get(after) == Some(&b'\n') {
-            after + 1
-        } else {
-            after
-        };
-        return Some((&rest[..rel], &rest[body_start..]));
-    }
-    None
+fn strip_newline(text: &str) -> Option<&str> {
+    text.strip_prefix('\n')
+        .or_else(|| text.strip_prefix("\r\n"))
+}
+
+/// Split frontmatter and body at LF or CRLF fences, allowing a UTF-8 BOM.
+/// Both slices borrow the file so callers can still hash the original bytes.
+/// Literal-block content is indented and cannot match a column-zero fence.
+pub fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let rest = strip_newline(content.strip_prefix("---")?)?;
+    let (yaml, body) = rest.split_once("\n---")?;
+    Some((
+        yaml.strip_suffix('\r').unwrap_or(yaml),
+        strip_newline(body).unwrap_or(body),
+    ))
 }
 
 /// Parse one node file. Invalid frontmatter YAML is an INVALID_INPUT
@@ -131,7 +129,10 @@ fn attrs_from_map(map: &Map<String, Value>) -> FrontmatterAttrs {
 /// blank lines between entries are skipped.
 fn parse_flat_yaml(text: &str) -> Result<Map<String, Value>> {
     let mut out = Map::new();
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
     let mut index = 0usize;
     while index < lines.len() {
         let trimmed = lines[index].trim();
@@ -1189,7 +1190,16 @@ pub fn dirname(path: &str) -> String {
 
 #[cfg(test)]
 mod boundary_tests {
-    use super::floor_char_boundary;
+    use super::{floor_char_boundary, parse_node_file};
+
+    #[test]
+    fn checkout_fences_decode_multiline_yaml_without_converting_the_body() {
+        let body = "one\r\ntwo\n";
+        let raw = format!("\u{feff}---\r\ntitle: |-\r\n  first\r\n  second\r\n---\r\n{body}");
+        let parsed = parse_node_file(&raw).unwrap();
+        assert_eq!(parsed.attrs.title.as_deref(), Some("first\nsecond"));
+        assert_eq!(parsed.body, body);
+    }
 
     /// The U7a production crash shape: a byte budget cut inside a 3-byte
     /// CJK char. Raw `s[..i]` panics; the helper must return the previous

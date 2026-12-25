@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use omt_storage::{reindex, store};
+use omt_storage::{files::sha256_hex, reindex, store, FileOp};
 
 #[test]
 fn copied_marker_blocks_reindex_before_any_import() {
@@ -289,7 +289,15 @@ fn checkout_and_fresh_reindex_restore_only_a_guard_not_an_approval() {
     let issue = source();
     first.execute(&create(&first, "first", &n, &issue)).unwrap();
     let original = first.files().read(&n.path).unwrap();
-    for already_indexed in [true, false] {
+    for (already_indexed, bom, newline) in [
+        (true, "", "\n"),
+        (false, "", "\n"),
+        (true, "", "\r\n"),
+        (true, "\u{feff}", "\n"),
+        (false, "\u{feff}", "\r\n"),
+    ] {
+        let original = format!("{bom}{}", original.replace('\n', newline));
+        assert!(github::marked(&original).unwrap());
         let (_dir, home) = temp_home();
         let mut other = open_storage(&home, &clock);
         if already_indexed {
@@ -355,10 +363,43 @@ fn checkout_and_fresh_reindex_restore_only_a_guard_not_an_approval() {
                 .unwrap(),
             0
         );
+        // Recovery leaves the checkout bytes untouched. The next ordinary
+        // rewrite must compare the raw file hash and keep exactly one marker.
+        assert_eq!(other.files().read(&n.path).unwrap(), original);
+        let edit = update(&other, "edit", &n, None);
+        assert!(matches!(&edit.files[0],
+            FileOp::Write { before_sha: Some(hash), .. } if *hash == sha256_hex(&original)
+        ));
+        other.execute(&edit).unwrap();
+        let rewritten = other.files().read(&n.path).unwrap();
+        assert_eq!(rewritten.matches("githubIssue:").count(), 1);
+        assert!(rewritten.contains(&format!("---\n\nlocal notes{newline}")));
+        github::verify(&other, &restored).unwrap();
+
         let mut p = update(&other, "explicit-relink", &n, None);
         github::attach(&other, &mut p, &n, &issue, false).unwrap();
         other.execute(&p).unwrap();
         assert_bound(&other, &n, &issue, false);
+    }
+}
+
+#[test]
+fn checkout_marker_validation_is_limited_to_frontmatter() {
+    let marker = format!(
+        "githubIssue: v1:linked:{}:{}",
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    let header = "\u{feff}---\r\nid: TICKET-0001\r\ntype: ticket\r\n";
+    assert!(!github::marked(&format!("{header}---\r\n{marker}")).unwrap());
+    for invalid in [
+        marker.replace("v1:", "v2:"),
+        format!("{marker}\r\n{marker}"),
+    ] {
+        expect_problem(
+            github::marked(&format!("{header}{invalid}\r\n---\r\n")),
+            "CONFLICT",
+        );
     }
 }
 

@@ -712,6 +712,36 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         fn start(&self, id: &str) -> Value {
             self.ok(&["github", "run", id, "--confirm"])
         }
+        fn mcp_stop(&self, exec_id: &str) -> Value {
+            let mut child = self
+                .cmd()
+                .arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            for message in [
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2024-11-05","capabilities":{},
+                    "clientInfo":{"name":"github-cli-test","version":"0"}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"exec__stop","arguments":{"execId":exec_id}}}),
+            ] {
+                writeln!(input, "{message}").unwrap();
+            }
+            drop(input);
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|reply| reply["id"] == 2)
+                .expect("exec__stop response")
+        }
         fn starts(&self) -> usize {
             fs::read_to_string(self.ctx.dir.path().join("starts"))
                 .unwrap_or_default()
@@ -839,7 +869,66 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
         assert_eq!(item.2, "TICKET-0001");
         assert_ne!(shown["node"]["status"], "done");
         fs::write(patch, "changed").unwrap();
-        assert!(rig.ok(&["github", "status", &id])["patchPath"].is_null());
+        for removed in [false, true] {
+            if removed {
+                fs::remove_file(patch).unwrap();
+            }
+            let changed = rig.ok(&["github", "status", &id]);
+            assert!(changed.get("patchPath").is_none());
+            assert_eq!(changed["patchUnavailable"], true);
+            assert_eq!(changed["attempt"], result["attempt"]);
+        }
+        assert_eq!(rig.starts(), 1);
+        rig.assert_untouched();
+    }
+
+    #[test]
+    fn lost_confirmation_without_a_shim_requires_explicit_stop_before_replanning() {
+        let rig = setup(false);
+        let id = rig.plan(true);
+        let preview = &rig.ok(&["github", "status", &id])["preview"];
+        let endpoint = Descriptor::read(&rig.ctx.runtime_dir).unwrap().endpoint;
+        let (mut client, credential) = common::connected_client(&endpoint, "desktop").unwrap();
+        // Drop the confirm response without registering a shim or retaining
+        // a claim proof. All recovery must work from the original ID alone.
+        client
+            .call(
+                "github/confirm",
+                common::authed(
+                    json!({
+                        "homeId":preview["homeId"], "previewId":id, "source":preview["source"],
+                        "base":preview["base"],"policyHash":preview["policyHash"],
+                        "claimHash":omt_storage::files::sha256_hex(&"c".repeat(64))
+                    }),
+                    &credential,
+                ),
+            )
+            .unwrap();
+        drop(client);
+        let queued = rig.ok(&["github", "status", &id]);
+        assert_eq!(queued["attempt"]["state"], "queued");
+        let exec_id = &queued["attempt"]["execId"];
+        assert!(exec_id.as_str().unwrap().starts_with("exec-gh-"));
+        // Only a real clock + a real CLI exercises the startup grace interval.
+        std::thread::sleep(Duration::from_millis(10_050));
+        let unknown = rig.until(&id, "unknown");
+        assert_eq!(unknown["attempt"]["execId"], *exec_id);
+        assert!(unknown["attempt"]["evidence"].is_null());
+        assert!(unknown.get("patchPath").is_none());
+        let replay = rig.start(&id);
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["attempt"], unknown["attempt"]);
+        assert!(!rig.spec(true, "approved-local-goal").status.success());
+        rig.fail(&["github", "stop", &id]);
+        // Polling the same missing identity must not advance the ledger clock.
+        assert_eq!(rig.ok(&["github", "status", &id]), unknown);
+        let stopped = rig.ok(&["github", "stop", &id, "--confirm"]);
+        assert_eq!(stopped["attempt"]["state"], "stopped");
+        assert_eq!(rig.ok(&["show", "TICKET-0001"])["runs"], json!([]));
+        let next = rig.plan(true);
+        assert_ne!(id, next);
+        rig.ok(&["github", "discard", &next]);
+        assert_eq!(rig.starts(), 0);
         rig.assert_untouched();
     }
 
@@ -952,7 +1041,7 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
             let rig = setup(true);
             rig.mode("wait");
             let id = rig.plan(false);
-            rig.start(&id);
+            let started = rig.start(&id);
             rig.until(&id, "running");
             let end = Instant::now() + Duration::from_secs(10);
             while !rig.ctx.dir.path().join("ready").is_file() {
@@ -960,6 +1049,21 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
                 std::thread::sleep(Duration::from_millis(50));
             }
             if user_stop {
+                let exec_id = started["attempt"]["execId"].as_str().unwrap();
+                let reply = rig.mcp_stop(exec_id);
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+                assert!(reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("POLICY_DENIED:"));
+                assert!(rig
+                    .fail(&["exec", "stop", exec_id])
+                    .contains("POLICY_DENIED"));
+                assert_eq!(rig.ok(&["exec", "status", exec_id])["active"], true);
+                assert_eq!(
+                    rig.ok(&["github", "status", &id])["attempt"]["state"],
+                    "running"
+                );
                 rig.fail(&["github", "stop", &id]);
                 rig.ok(&["github", "stop", &id, "--confirm"]);
             } else {

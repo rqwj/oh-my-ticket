@@ -152,9 +152,14 @@ pub fn marked(text: &str) -> Result<bool> {
 /// A checkout may deliver a marker to an already indexed v4 ticket. Do not
 /// allow an ordinary rewrite to erase it before the owner runs reindex.
 pub fn parse_for_rewrite(conn: &Connection, text: &str) -> Result<markdown::ParsedNodeFile> {
-    let parsed = markdown::parse_node_file(text)?;
+    let mut parsed = markdown::parse_node_file(text)?;
     if parsed.extra.contains_key("githubIssue") && !enabled(conn)? {
         return Err(conflict("GitHub marker requires reindex before editing"));
+    }
+    // The canonical writer adds its own blank line and strips only leading
+    // LF. Consume the equivalent CRLF separator without changing body lines.
+    if parsed.attrs.id.is_some() && parsed.body.starts_with("\r\n") {
+        parsed.body.drain(..2);
     }
     Ok(parsed)
 }
@@ -162,10 +167,7 @@ pub fn parse_for_rewrite(conn: &Connection, text: &str) -> Result<markdown::Pars
 /// Parse only opaque, strictly versioned references. Refuse duplicate keys
 /// rather than allowing a second scalar to override the first.
 pub(crate) fn marker_from(text: &str) -> Result<Option<Binding>> {
-    let Some((front, _)) = text
-        .strip_prefix("---\n")
-        .and_then(|s| s.split_once("\n---"))
-    else {
+    let Some((front, _)) = markdown::split_frontmatter(text) else {
         return Ok(None);
     };
     if !front.contains("githubIssue") {

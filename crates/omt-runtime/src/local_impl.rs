@@ -139,9 +139,16 @@ impl LocalTools for LocalImpl {
                 omt_exec::local::exec_start(ctx, origin(caller), &args, master.as_ref())
             }
             "exec/stop" => {
-                // §89 F-TERM-110：master 的 stop 限自己派出的子 agent；
-                // 顶层会话（master=None）不受限（Q-4）
                 let exec_id = str_arg(&args, "execId")?;
+                // GitHub 专用 shim 必须先通过操作员确认并在派工记录中撤销接纳，
+                // 再发送停止信号。通用 CLI 和 MCP 都不能绕过这一步。
+                if exec_id.starts_with("exec-gh-") {
+                    return Err(Problem::new(
+                        "POLICY_DENIED",
+                        "GitHub 派工只能由本机操作员通过 omt github stop <派工编号> --confirm 停止",
+                    ));
+                }
+                // §89 F-TERM-110：master 的 stop 限自己派出的子 agent。
                 if let Some(master) = &master {
                     omt_exec::local::master_may_stop(&ctx.runtime_dir, master, exec_id)?;
                 }

@@ -114,6 +114,24 @@ const other = {
 }
 
 describe('GitHub desk navigation', () => {
+  it('explains a missing or changed patch without offering an unchecked path', async () => {
+    const verified = { ...attempt, candidateHash: '0'.repeat(64) }
+    const f = fixture({
+      state: { ...state, attempts: [verified] },
+      status: { attempt: verified, patchUnavailable: true },
+    })
+    await vi.waitFor(() => expect(f.desk.read().busy).toBe(false))
+    f.desk.select('history')
+    await f.press('查看派工')
+    const row = f.desk.read().rows.find((r) => r.title.includes('验收退出码'))
+    expect(row?.info).toContain(verified.candidateHash)
+    expect(row?.info).toContain('补丁已缺失或摘要不匹配')
+    expect(row?.tone).toBe('notice')
+    expect(row?.text).toBeUndefined()
+    expect(f.calls.filter((c) => c.action === 'run')).toEqual([])
+    f.close()
+  })
+
   it('keeps Stop available during polling and ignores the reply once confirmation opens', async () => {
     const poll = deferred()
     const { desk, press, close, results, calls } = fixture({

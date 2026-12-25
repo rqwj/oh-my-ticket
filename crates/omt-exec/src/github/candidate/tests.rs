@@ -357,6 +357,38 @@ done
 }
 
 #[test]
+fn validator_cannot_contact_a_live_loopback_listener() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script =
+        format!("test -x /usr/bin/nc || exit 77\n/usr/bin/nc -n -z -G 1 -w 1 127.0.0.1 {port}\n");
+    let (dir, spec) = setup(&script);
+    let base = baseline(dir.path(), &spec).unwrap();
+    let mut work = Workspace::prepare(dir.path(), &spec, &base).unwrap();
+    work.apply(OK).unwrap();
+
+    // Check that this exact command can reach our private listener without
+    // the profile. A missing binary or inactive listener must not count as denial.
+    let control = Command::new("/bin/sh")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("check.sh")
+        .output()
+        .unwrap();
+    assert!(control.status.success(), "{control:?}");
+    drop(listener.accept().unwrap());
+    let restricted = work.validator().unwrap().output().unwrap();
+    assert_eq!(restricted.status.code(), Some(1), "{restricted:?}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn actual_sandbox_preserves_failure_of_the_baseline_script() {
     let (dir, spec) = setup("exit 23\n");
     let repo = dir.path();

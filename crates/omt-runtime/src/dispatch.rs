@@ -267,6 +267,13 @@ pub fn dispatch_cancellable(
         }
     }
 
+    // A failed confirmation or transition can leave an absolute ledger and
+    // Run patch awaiting replay. Resolve it on this actor before any GitHub
+    // request observes or supersedes that state, including compensation.
+    if method.starts_with("github/") {
+        storage.recover_pending()?;
+    }
+
     let ctx = &mut Ctx {
         storage,
         hub,
