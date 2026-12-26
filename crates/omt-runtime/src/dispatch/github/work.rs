@@ -142,15 +142,28 @@ pub(in crate::dispatch) fn dedicated_run(conn: &rusqlite::Connection, id: &str) 
     Ok(links::enabled(conn)? && store::get_meta(conn, &run_key(id))?.is_some())
 }
 
-pub(super) fn add_state(ctx: &Ctx, params: &Value, result: &mut Value) -> Result<()> {
+pub(super) fn add_inboxes(
+    ctx: &Ctx,
+    projects: &BTreeMap<String, Project>,
+    number: Option<u64>,
+    result: &mut Value,
+) -> Result<()> {
     let conn = ctx.storage.conn();
     let mut inboxes = vec![];
-    for id in projects(ctx)?.keys() {
-        if let Some(inbox) = read_meta::<Inbox>(conn, &inbox_key(id))? {
+    for id in projects.keys() {
+        if let Some(mut inbox) = read_meta::<Inbox>(conn, &inbox_key(id))? {
+            if let Some(number) = number {
+                inbox.sources.retain(|s| s.number == number);
+            }
             inboxes.push(inbox);
         }
     }
     result["inboxes"] = json!(inboxes);
+    Ok(())
+}
+
+pub(super) fn add_state(ctx: &Ctx, params: &Value, result: &mut Value) -> Result<()> {
+    let conn = ctx.storage.conn();
     let mut stmt=conn.prepare("SELECT value FROM meta WHERE key GLOB 'github.attempt.*' ORDER BY rowid DESC LIMIT 100")
         .map_err(store_sql("github history"))?;
     let mut attempts = vec![];

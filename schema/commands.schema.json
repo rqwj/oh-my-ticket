@@ -607,9 +607,27 @@
         "homeId": {"$ref": "common.schema.json#/$defs/HomeId"},
         "source": {"$ref": "#/$defs/GitHubIssueSource"},
         "previewId": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "linkLookup": {
+          "type": "object",
+          "description": "Preview or link one Issue. Verify only the selected node and source match. A reference requests alias and known-number metadata before the remote read. History is omitted.",
+          "properties": {
+            "nodeId": {"$ref": "common.schema.json#/$defs/NodeId"},
+            "reference": {
+              "type": "object",
+              "properties": {
+                "repository": {"type": "string", "minLength": 1},
+                "number": {"type": "integer", "minimum": 1}
+              },
+              "required": ["repository", "number"],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "lookupOnly": {"type": "boolean", "description": "Resolve just previewId for status or stop. Projects and bindings are empty, and inboxes and history are omitted."}
       },
       "required": ["homeId"],
+      "not": {"required": ["linkLookup"], "anyOf": [{"required": ["previewId"]}, {"required": ["lookupOnly"]}]},
       "if": {"required": ["lookupOnly"], "properties": {"lookupOnly": {"const": true}}},
       "then": {"required": ["previewId"], "not": {"required": ["source"]}}
     },
@@ -620,6 +638,18 @@
         "projects": {"type": "array", "items": {"$ref": "#/$defs/GitHubProject"}},
         "bindings": {"type": "array", "items": {"$ref": "#/$defs/GitHubBinding"}},
         "match": {"$ref": "#/$defs/GitHubBinding"},
+        "linkSources": {
+          "type": "array",
+          "description": "The first alias and any linked sources sharing the requested number, without projecting unrelated ticket files. In this mode inbox sources are filtered to that number.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {"$ref": "#/$defs/GitHubIssueSource"},
+              "detached": {"type": "boolean"}
+            },
+            "required": ["source", "detached"]
+          }
+        },
         "inboxes": {"type": "array", "items": {"$ref": "#/$defs/GitHubInbox"}},
         "attempts": {"type": "array", "items": {"$ref": "#/$defs/GitHubAttempt"}},
         "preview": {"$ref": "#/$defs/GitHubPreview"},

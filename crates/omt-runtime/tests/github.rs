@@ -517,6 +517,57 @@ fn marker_from_checkout_blocks_existing_run_before_reindex() {
 }
 
 #[test]
+fn parent_checkout_after_claim_blocks_report_and_pending_controls_before_reindex() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c) = start(&ctx);
+    let epic = c.node("epic", &Value::Null);
+    let story = c.node("story", &epic);
+    let parent = c.node("ticket", &story);
+    let child = c.node("subticket", &parent);
+    let local = c.node("ticket", &story);
+    let path = ctx
+        .home
+        .join(c.detail(&parent)["node"]["path"].as_str().unwrap());
+    let running = c.call("run/create", json!({"nodeIds":[child]}))["run"]["runId"].clone();
+    let pending = c.call("run/create", json!({"nodeIds":[local,child]}))["run"]["runId"].clone();
+    c.call("run/control", json!({"runId":running,"action":"start"}));
+    let claim = c.call("run/claim", json!({"runId":running}));
+    let before = c.detail(&child)["node"].clone();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let marker = format!(
+        "---\ngithubIssue: v1:linked:{}:{}\n",
+        "0a".repeat(32),
+        "0b".repeat(32)
+    );
+    std::fs::write(&path, original.replacen("---\n", &marker, 1)).unwrap();
+    let report = json!({"runId":running,"nodeId":child,"leaseToken":claim["lease"]["token"],"outcome":"done"});
+    for (method, args) in [
+        ("run/report", report.clone()),
+        ("run/control", json!({"runId":pending,"action":"start"})),
+        (
+            "run/control",
+            json!({"runId":pending,"action":"remove","nodeId":local}),
+        ),
+    ] {
+        let result = c.request(method, args);
+        assert!(
+            matches!(&result, Err(RpcError::Problem { code, details }) if code=="CONFLICT" && details["rule"]=="github"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(c.detail(&child)["node"], before);
+    let view = c.call("run/get", json!({"runId":pending}));
+    assert_eq!(view["items"][1]["state"], "pending");
+    assert_eq!(view["executionRestricted"], true);
+    assert_eq!(view["canCancel"], true);
+    c.call("run/control", json!({"runId":pending,"action":"cancel"}));
+    // A denied report must leave the lease intact if checkout is undone.
+    std::fs::write(path, original).unwrap();
+    c.call("run/report", report);
+    assert_eq!(c.detail(&child)["node"]["status"], "done");
+}
+
+#[test]
 fn sibling_run_polls_only_the_current_parent_frontmatter() {
     let ctx = TestCtx::spawn();
     let (_proc, _, mut c) = start(&ctx);
@@ -1617,9 +1668,37 @@ fn unresolved_subticket_blocks_membership_execution_and_claim_until_repaired() {
     c.refused("run/create", json!({"nodeIds":[child]}));
     Client::new(&ep, "desktop").refused("node/execute", json!({"nodeId":child}));
     c.refused("run/claim", json!({"runId":run}));
+    c.refused("run/control", json!({"runId":run,"action":"pause"}));
     c.call("run/control", json!({"runId":run,"action":"cancel"}));
     c.call("node/move", json!({"nodeId":child,"newParentId":local}));
     c.call("run/create", json!({"nodeIds":[child]}));
+}
+
+#[test]
+fn missing_edge_cannot_hide_a_subticket_or_its_active_run_from_the_parent() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, story, project) = setup(&ctx);
+    let ticket = c.node("ticket", &story);
+    let child = c.node("subticket", &ticket);
+    let run = c.call("run/create", json!({"nodeIds":[child]}))["run"]["runId"].clone();
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    omt_storage::store::delete_edge(&conn, ticket.as_str().unwrap(), child.as_str().unwrap())
+        .unwrap();
+    let attach = json!({"action":"attach","nodeId":ticket,"source":issue(),
+        "projectRevision":project["revision"],"expectedRevision":c.detail(&ticket)["node"]["revision"]});
+    c.refused("github/link", attach.clone());
+    c.call("run/control", json!({"runId":run,"action":"cancel"}));
+    c.call("github/link", attach);
+    let state = c.call("github/state", json!({"source":issue()}));
+    for binding in [&state["bindings"][0], &state["match"]] {
+        assert_eq!(binding["active"], false);
+        assert_eq!(binding["leaf"], false);
+        assert_eq!(binding["canPlan"], false);
+    }
+    c.refused(
+        "github/plan",
+        preview_req(&project, &issue(), Some(&ticket)),
+    );
 }
 
 #[test]
@@ -1707,6 +1786,72 @@ fn first_project_failure_rolls_back_schema_ledger_and_metadata() {
 }
 
 #[test]
+fn targeted_link_lookup_checks_selected_files_and_keeps_aliases_and_backoff() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, project) = setup(&ctx);
+    let mut renamed = issue();
+    renamed["repository"] = "acme/renamed".into();
+    let first = c.call("github/link", create(&project, &renamed))["nodeId"].clone();
+    let mut other = issue();
+    other["issueId"] = "883".into();
+    other["number"] = 43.into();
+    let second = c.call("github/link", create(&project, &other))["nodeId"].clone();
+    let inbox = c.sync(&project, &[renamed.clone(), other.clone()]);
+    let mut limited = sync(&project, "unavailable", &[]);
+    limited["retryAtMs"] = (inbox["lastSuccessMs"].as_i64().unwrap() + 120_000).into();
+    c.call("github/sync", limited.clone());
+    let reference = json!({"repository":"ACME/renamed","number":43});
+    let initial = c.call(
+        "github/state",
+        json!({"linkLookup":{"reference":reference}}),
+    );
+    assert_eq!(initial["projects"], json!([project]));
+    assert_eq!(initial["bindings"], json!([]));
+    assert!(initial.get("attempts").is_none());
+    assert_eq!(
+        initial["linkSources"],
+        json!([
+            {"source":renamed,"detached":false},{"source":other,"detached":false}
+        ])
+    );
+    assert_eq!(initial["inboxes"][0]["sources"], json!([other]));
+    assert_eq!(initial["inboxes"][0]["retryAtMs"], limited["retryAtMs"]);
+    let by_ticket = c.call("github/state", json!({"linkLookup":{"nodeId":first}}));
+    assert_eq!(by_ticket["bindings"].as_array().unwrap().len(), 1);
+    let target = &by_ticket["bindings"][0];
+    assert_eq!(target["nodeId"], first);
+    assert_eq!(target["missing"], false);
+    let fresh = json!({"linkLookup":{"nodeId":first},"source":renamed});
+    let matched = c.call("github/state", fresh.clone());
+    assert_eq!(matched["match"], *target);
+    assert_eq!(matched["bindings"], json!([target]));
+    let conflict = c.call(
+        "github/state",
+        json!({"linkLookup":{"nodeId":second},"source":renamed}),
+    );
+    assert_eq!(conflict["match"]["nodeId"], first);
+    assert!(conflict["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["nodeId"] == second));
+    let path = ctx
+        .home
+        .join(c.detail(&first)["node"]["path"].as_str().unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(c.call("github/state", fresh)["match"]["missing"], true);
+    for bad in [
+        json!({"linkLookup":true}),
+        json!({"linkLookup":{},"lookupOnly":false}),
+        json!({"linkLookup":{},"previewId":"a".repeat(24)}),
+        json!({"linkLookup":{"nodeId":"invalid"}}),
+        json!({"linkLookup":{"reference":{"repository":"acme/app","number":0}}}),
+    ] {
+        c.refused("github/state", bad);
+    }
+}
+
+#[test]
 fn targeted_status_and_stop_ignore_unrelated_broken_bindings_but_full_state_does_not() {
     let ctx = TestCtx::spawn();
     let (_proc, _, mut c, _, project) = setup(&ctx);
@@ -1740,6 +1885,9 @@ fn targeted_status_and_stop_ignore_unrelated_broken_bindings_but_full_state_does
     );
     c.refused("github/state", json!({}));
     c.refused("github/state", json!({"previewId":id}));
+    let by_source = c.call("github/state", json!({"linkLookup":{},"source":issue()}));
+    assert_eq!(by_source["match"]["nodeId"], attempt["nodeId"]);
+    assert_eq!(by_source["bindings"].as_array().unwrap().len(), 1);
     let lookup = c.call("github/state", json!({"previewId":id,"lookupOnly":true}));
     assert_eq!(
         lookup,

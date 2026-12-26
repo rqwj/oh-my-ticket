@@ -90,7 +90,9 @@ impl Session {
 
 fn known_number(state: &Value, repository: &str, number: u64) -> bool {
     let matches = |s: &Value| s["repositoryId"] == repository && s["number"] == number;
-    state["bindings"]
+    state
+        .get("linkSources")
+        .unwrap_or(&state["bindings"])
         .as_array()
         .into_iter()
         .flatten()

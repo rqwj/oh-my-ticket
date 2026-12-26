@@ -34,13 +34,24 @@ fn snapshot(ctx: &Ctx, node: NodeRow, parent_id: String, text: &str) -> Result<T
 }
 
 pub(super) fn ensure_leaf(ctx: &Ctx, source: &IssueSource, node_id: &str) -> Result<Target> {
-    let conn = ctx.storage.conn();
-    let binding = links::find(conn, source)?
-        .filter(|b| !b.detached && b.source.is_some() && b.node_id == node_id)
+    let binding = links::find(ctx.storage.conn(), source)?
+        .filter(|b| b.node_id == node_id)
         .ok_or_else(|| conflict("请先确认 Issue 与此票的关联"))?;
-    let text = links::verified_file(ctx.storage, &binding)?;
-    let node = require_node(conn, node_id)?;
-    let parent_id = plan_parent(ctx, &node, store::children_of(conn, node_id)?.is_empty())?;
+    // A live attempt already owns the dedicated Run.
+    linked_target(ctx, &binding, false)
+}
+
+fn linked_target(ctx: &Ctx, binding: &links::Binding, require_idle: bool) -> Result<Target> {
+    if binding.detached || binding.source.is_none() {
+        return Err(conflict("请先确认 Issue 与此票的关联"));
+    }
+    let text = links::verified_file(ctx.storage, binding)?;
+    let node = require_node(ctx.storage.conn(), &binding.node_id)?;
+    let usage = ticket_usage(ctx.storage.conn(), &node)?;
+    if require_idle && usage.active {
+        return Err(conflict("关联工单仍被其他 Run 占用"));
+    }
+    let parent_id = plan_parent(ctx, &node, usage.leaf, &mut BTreeSet::new())?;
     snapshot(ctx, node, parent_id, &text)
 }
 
@@ -76,10 +87,10 @@ fn target(
         ));
     }
     if let Some(binding) = links::find(conn, source)? {
-        if requested.is_some_and(|id| id != binding.node_id) || busy(conn, &binding.node_id)? {
-            return Err(conflict("关联工单已变化或仍被其他 Run 占用"));
+        if requested.is_some_and(|id| id != binding.node_id) {
+            return Err(conflict("关联工单已变化"));
         }
-        return ensure_leaf(ctx, source, &binding.node_id);
+        return linked_target(ctx, &binding, true);
     }
     if requested.is_some() || entry != Entry::Inbox {
         return Err(conflict("此来源尚未关联，请重新确认"));

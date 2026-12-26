@@ -423,7 +423,9 @@ fn fetch_issue(session: &mut Session, args: &Value, state: &Value) -> Result<Iss
         let candidates = projects(state)?;
         // A refreshed ticket can already know a new canonical name while the
         // project mapping still uses the previous one. Both must obey disable.
-        let alias = state["bindings"]
+        let alias = state
+            .get("linkSources")
+            .unwrap_or(&state["bindings"])
             .as_array()
             .into_iter()
             .flatten()
@@ -495,7 +497,9 @@ impl Session {
         if !project.enabled || !project.matches(source) {
             return Err(conflict("项目可见性变化，请重新确认项目配置"));
         }
-        let fresh = self.rpc("github/state", json!({"source":source}))?;
+        let mut query = link_query(args, false)?;
+        query["source"] = json!(source);
+        let fresh = self.rpc("github/state", query)?;
         if by_id(&fresh, &source.repository_id)? != project {
             return Err(conflict("项目映射已变化，请重新预览"));
         }
@@ -557,6 +561,19 @@ impl Session {
     }
 }
 
+fn link_query(args: &Value, before_fetch: bool) -> Result<Value> {
+    let mut lookup = json!({});
+    if let Some(id) = args.get("nodeId") {
+        lookup["nodeId"] = id.clone();
+    }
+    if before_fetch {
+        if let Some(reference) = args["reference"].as_str() {
+            lookup["reference"] = json!(parse_issue_ref(reference).map_err(|e| invalid(&e))?);
+        }
+    }
+    Ok(json!({"linkLookup":lookup}))
+}
+
 /// Entry point for the native desktop and the top-level CLI only. Remote
 /// text is returned to the initiating UI as data. Only a confirmed run may start a worker.
 pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
@@ -569,7 +586,12 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
     let action = validate_request(&args)?;
     let mut session = Session::open(ctx, &args)?;
     let mut query = json!({});
-    if let Some(id) = args.get("previewId") {
+    if matches!(
+        action,
+        "preview" | "create" | "attach" | "accept" | "unlink" | "localize"
+    ) {
+        query = link_query(&args, true)?;
+    } else if let Some(id) = args.get("previewId") {
         query["previewId"] = id.clone();
         if action == "discard" {
             return session.rpc("github/discard", query);

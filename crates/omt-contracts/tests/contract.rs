@@ -760,6 +760,25 @@ fn github_targeted_lookup_requires_preview_identity_alone() {
     assert_valid(&state, &request, "full state with source");
 }
 
+#[test]
+fn github_link_lookup_keeps_reference_and_attempt_queries_separate() {
+    let state = validator_for(&registry(), "commands.schema.json#/$defs/GitHubStateParams");
+    let mut request = json!({"homeId": HOME, "linkLookup": {
+        "reference": {"repository":"acme/app","number":42}, "nodeId":"TICKET-0001"
+    }});
+    assert_valid(&state, &request, "preview by reference and selected node");
+    request["linkLookup"]["reference"]["number"] = json!(0);
+    assert_invalid(&state, &request, "invalid issue number");
+    request["linkLookup"] = json!({});
+    request["source"] = issue_source();
+    assert_valid(&state, &request, "match by source");
+    request["previewId"] = json!("a".repeat(24));
+    assert_invalid(&state, &request, "link lookup with preview ID");
+    request.as_object_mut().unwrap().remove("previewId");
+    request["lookupOnly"] = json!(false);
+    assert_invalid(&state, &request, "multiple lookup modes");
+}
+
 // ── handshake + capabilities ──────────────────────────────────────────────
 
 #[test]

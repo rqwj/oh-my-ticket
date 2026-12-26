@@ -2,10 +2,11 @@
 //! Run membership. Network reads and process control belong to the exec plane.
 pub(super) mod work;
 use super::*;
-use omt_domain::github::{IssueSource, Project, Repository};
+use omt_domain::github::{IssueRef, IssueSource, Project, Repository};
 use omt_storage::github as links;
 use omt_storage::PreparedMutation;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 
 fn conflict(message: impl Into<String>) -> Problem {
@@ -126,7 +127,7 @@ pub(super) fn standard_member(storage: &Storage, node: &NodeRow) -> Result<()> {
 
 pub(super) fn guard_move(storage: &Storage, node: &NodeRow, destination: &NodeRow) -> Result<()> {
     if node.node_type == NodeType::Subticket
-        && busy(storage.conn(), &node.id)?
+        && ticket_usage(storage.conn(), node)?.active
         && restricted_member(storage, destination)?
     {
         return Err(conflict("子票仍有活动 Run，无法移入 GitHub 工单"));
@@ -155,7 +156,10 @@ pub(super) fn guard_standard_actions(
             return Err(conflict("GitHub 专用 Run 只能由获准的单票执行器更新"));
         }
         let cancel = method == "run/control" && params["action"] == "cancel";
-        if !cancel && links::protected_run(storage.conn(), id)? {
+        if !cancel
+            && (links::protected_run(storage.conn(), id)?
+                || run_files_restricted(storage, id).unwrap_or(true))
+        {
             return Err(conflict("批次包含 GitHub 工单，请先取消批次再单独派工"));
         }
     }
@@ -285,37 +289,98 @@ pub(super) fn configure(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     Ok(json!({"project":project}))
 }
 
-fn busy(conn: &rusqlite::Connection, node_id: &str) -> Result<bool> {
-    let active = [
-        RunStatus::Pending,
-        RunStatus::Running,
-        RunStatus::Paused,
-        RunStatus::Interrupted,
-    ];
-    if !items_for_node(conn, node_id, &active)?.is_empty() {
-        return Ok(true);
-    }
-    for child in store::children_of(conn, node_id)? {
-        if !items_for_node(conn, &child.id, &active)?.is_empty() {
-            return Ok(true);
+struct TicketUsage {
+    leaf: bool,
+    active: bool,
+}
+
+// Old reindexes could lose an edge while retaining the indexed Subticket.
+// Check both representations. Build this once per list, never across requests.
+#[derive(Default)]
+struct TicketTree {
+    edges: BTreeMap<String, Vec<String>>,
+    paths: BTreeSet<(String, String)>,
+    active: BTreeSet<String>,
+}
+
+impl TicketTree {
+    fn load(conn: &rusqlite::Connection, target: Option<&NodeRow>) -> Result<Self> {
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.path, e.parent_id,
+                    EXISTS(SELECT 1 FROM run_items i JOIN runs r ON r.id = i.run_id
+                           WHERE i.node_id = n.id AND r.status IN ('pending','running','paused','interrupted'))
+             FROM nodes n LEFT JOIN edges e ON e.child_id = n.id
+             WHERE (?1 IS NULL AND n.type IN ('ticket','subticket'))
+                OR n.id = ?1 OR e.parent_id = ?1 OR instr(n.path, ?2) = 1"
+        ).map_err(store_sql("GitHub ticket tree"))?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                target.map(|n| &n.id),
+                target.map(|n| format!("{}/", omt_domain::markdown::dirname(&n.path)))
+            ])
+            .map_err(store_sql("GitHub ticket tree"))?;
+        let mut tree = Self::default();
+        let read = store_sql("GitHub ticket membership");
+        while let Some(row) = rows.next().map_err(&read)? {
+            let id: String = row.get(0).map_err(&read)?;
+            if let Some(parent) = row.get::<_, Option<String>>(2).map_err(&read)? {
+                tree.edges.entry(parent).or_default().push(id.clone());
+            }
+            if row.get::<_, bool>(3).map_err(&read)? {
+                tree.active.insert(id.clone());
+            }
+            tree.paths.insert((row.get(1).map_err(&read)?, id));
         }
+        Ok(tree)
     }
-    Ok(false)
+
+    fn usage(&self, node: &NodeRow) -> TicketUsage {
+        let prefix = format!("{}/", omt_domain::markdown::dirname(&node.path));
+        let nested = self
+            .paths
+            .range((prefix.clone(), String::new())..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(_, id)| id)
+            .filter(|id| *id != &node.id);
+        let mut usage = TicketUsage {
+            leaf: true,
+            active: self.active.contains(&node.id),
+        };
+        for child in self.edges.get(&node.id).into_iter().flatten().chain(nested) {
+            usage.leaf = false;
+            usage.active |= self.active.contains(child);
+        }
+        usage
+    }
+}
+
+fn ticket_usage(conn: &rusqlite::Connection, node: &NodeRow) -> Result<TicketUsage> {
+    Ok(TicketTree::load(conn, Some(node))?.usage(node))
 }
 
 // Keep the state projection and the live checks at plan/confirm in sync.
 // Reuse the node and child lookup already needed for the binding view.
-fn plan_parent(ctx: &Ctx, node: &NodeRow, leaf: bool) -> Result<String> {
+fn plan_parent(
+    ctx: &Ctx,
+    node: &NodeRow,
+    leaf: bool,
+    checked: &mut BTreeSet<String>,
+) -> Result<String> {
     if node.node_type != NodeType::Ticket
         || node.archived
         || matches!(node.status, NodeStatus::Done | NodeStatus::Skipped)
         || !leaf
     {
-        return Err(conflict("只能派发未归档、未完成且没有子项的 Ticket"));
+        return Err(conflict(
+            "只能派发未归档、未完成且没有子项的 Ticket，请核对工单层级和目录",
+        ));
     }
     let parent = store::parent_of(ctx.storage.conn(), &node.id)?
         .ok_or_else(|| conflict("请先为工单选择父项"))?;
-    destination(ctx, &parent.id)?;
+    if !checked.contains(&parent.id) {
+        destination(ctx, &parent.id)?;
+        checked.insert(parent.id.clone());
+    }
     Ok(parent.id)
 }
 
@@ -323,6 +388,8 @@ fn binding_view(
     ctx: &Ctx,
     b: &links::Binding,
     projects: &BTreeMap<String, Project>,
+    tree: Option<&TicketTree>,
+    parents: &mut BTreeSet<String>,
 ) -> Result<Value> {
     let conn = ctx.storage.conn();
     let file = links::verified_file(ctx.storage, b).ok();
@@ -338,8 +405,10 @@ fn binding_view(
     if let Some(n) = store::get_node(conn, &b.node_id)? {
         row["revision"] = json!(store::current_revision(conn, &n.id)?);
         row["archived"] = json!(n.archived);
-        let leaf = store::children_of(conn, &n.id)?.is_empty();
-        let active = busy(conn, &n.id)?;
+        let TicketUsage { leaf, active } = match tree {
+            Some(tree) => tree.usage(&n),
+            None => ticket_usage(conn, &n)?,
+        };
         let project = b
             .source
             .as_ref()
@@ -348,7 +417,7 @@ fn binding_view(
             && !b.detached
             && !active
             && project.is_some_and(|p| p.enabled)
-            && plan_parent(ctx, &n, leaf).is_ok();
+            && plan_parent(ctx, &n, leaf, parents).is_ok();
         row["leaf"] = json!(leaf);
         row["active"] = json!(active);
         row["canPlan"] = json!(can_plan);
@@ -356,7 +425,74 @@ fn binding_view(
     Ok(row)
 }
 
+// The operator needs repository aliases and existing issue numbers before
+// contacting GitHub. Those identities are metadata, not permission to execute.
+fn link_bindings(
+    ctx: &Ctx,
+    lookup: &Value,
+    projects: &BTreeMap<String, Project>,
+    matched: Option<&links::Binding>,
+    result: &mut Value,
+) -> Result<Vec<links::Binding>> {
+    if !lookup.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "nodeId" | "reference"))
+    }) {
+        return Err(invalid_input("linkLookup", "invalid link lookup"));
+    }
+    let conn = ctx.storage.conn();
+    let mut list = vec![];
+    if lookup.get("nodeId").is_some() {
+        let id = require_str(lookup, "nodeId")?;
+        if !omt_domain::types::id_matches_pattern(id) {
+            return Err(invalid_input("nodeId", "invalid node ID"));
+        }
+        if !matched.is_some_and(|b| b.node_id == id) {
+            list.extend(links::for_node(conn, id)?);
+        }
+    }
+    let number = if lookup.get("reference").is_some() {
+        let reference: IssueRef = field(lookup, "reference")?;
+        reference
+            .validate()
+            .map_err(|_| invalid_input("reference", "invalid issue reference"))?;
+        let mut alias = false;
+        let mut sources = vec![];
+        for b in links::list(conn)? {
+            let Some(source) = b.source else { continue };
+            let first = !alias
+                && source
+                    .repository
+                    .eq_ignore_ascii_case(&reference.repository);
+            alias |= first;
+            if first || (!b.detached && source.number == reference.number) {
+                sources.push(json!({"source":source,"detached":b.detached}));
+            }
+        }
+        result["linkSources"] = Value::Array(sources);
+        Some(reference.number)
+    } else {
+        list.first()
+            .and_then(|b| b.source.as_ref())
+            .map(|s| s.number)
+    };
+    if let Some(number) = number {
+        work::add_inboxes(ctx, projects, Some(number), result)?;
+    }
+    list.extend(matched.cloned());
+    Ok(list)
+}
+
 pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
+    let lookup = params.get("linkLookup");
+    if lookup.is_some() && (params.get("lookupOnly").is_some() || params.get("previewId").is_some())
+    {
+        return Err(invalid_input(
+            "linkLookup",
+            "cannot combine link and attempt lookups",
+        ));
+    }
     // Heartbeats and stop must not wait for unrelated ticket files or
     // history. Confirmation still requests the full project and binding view.
     if params.get("lookupOnly").is_some() && field::<bool>(params, "lookupOnly")? {
@@ -373,18 +509,33 @@ pub(super) fn state(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     }
     let conn = ctx.storage.conn();
     let projects = projects(ctx)?;
-    let list = links::list(conn)?
-        .iter()
-        .map(|b| binding_view(ctx, b, &projects))
-        .collect::<Result<Vec<_>>>()?;
-    let mut result = json!({"homeId":ctx.home_id()?,"projects":projects.values().collect::<Vec<_>>(),"bindings":list});
-    if params.get("source").is_some() {
-        let source = parse_source(params)?;
-        if let Some(b) = links::find(conn, &source)? {
-            result["match"] = binding_view(ctx, &b, &projects)?;
+    let mut result =
+        json!({"homeId":ctx.home_id()?,"projects":projects.values().collect::<Vec<_>>()});
+    let matched = if params.get("source").is_some() {
+        links::find(conn, &parse_source(params)?)?
+    } else {
+        None
+    };
+    let bindings = if let Some(lookup) = lookup {
+        link_bindings(ctx, lookup, &projects, matched.as_ref(), &mut result)?
+    } else {
+        work::add_inboxes(ctx, &projects, None, &mut result)?;
+        work::add_state(ctx, params, &mut result)?;
+        links::list(conn)?
+    };
+    let mut parents = BTreeSet::new();
+    let tree = (bindings.len() > 1)
+        .then(|| TicketTree::load(conn, None))
+        .transpose()?;
+    let mut list = Vec::with_capacity(bindings.len());
+    for b in bindings {
+        let view = binding_view(ctx, &b, &projects, tree.as_ref(), &mut parents)?;
+        if Some(&b) == matched.as_ref() {
+            result["match"] = view.clone();
         }
+        list.push(view);
     }
-    work::add_state(ctx, params, &mut result)?;
+    result["bindings"] = Value::Array(list);
     Ok(result)
 }
 
@@ -409,7 +560,7 @@ fn checkout(ctx: &Ctx, node_id: &str) -> Result<NodeRow> {
     if node.node_type != NodeType::Ticket || node.archived {
         return Err(conflict("请选择未归档的 Ticket"));
     }
-    if busy(ctx.storage.conn(), node_id)? {
+    if ticket_usage(ctx.storage.conn(), &node)?.active {
         return Err(conflict("这张票或其子票仍有活动 Run，请先处理现有执行"));
     }
     Ok(node)

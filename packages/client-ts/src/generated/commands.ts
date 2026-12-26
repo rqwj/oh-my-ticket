@@ -899,6 +899,19 @@ export interface GitHubStateParams {
   source?: GitHubIssueSource;
   previewId?: string;
   /**
+   * Preview or link one Issue. Verify only the selected node and source match. A reference requests alias and known-number metadata before the remote read. History is omitted.
+   */
+  linkLookup?: {
+    /**
+     * Ticket node identifier within one home, e.g. TICKET-0001, EPIC-0003.
+     */
+    nodeId?: string;
+    reference?: {
+      repository: string;
+      number: number;
+    };
+  };
+  /**
    * Resolve just previewId for status or stop. Projects and bindings are empty, and inboxes and history are omitted.
    */
   lookupOnly?: boolean;
@@ -913,6 +926,14 @@ export interface GitHubStateResult {
   projects: GitHubProject[];
   bindings: GitHubBinding[];
   match?: GitHubBinding;
+  /**
+   * The first alias and any linked sources sharing the requested number, without projecting unrelated ticket files. In this mode inbox sources are filtered to that number.
+   */
+  linkSources?: {
+    source: GitHubIssueSource;
+    detached: boolean;
+    [k: string]: unknown;
+  }[];
   inboxes?: GitHubInbox[];
   attempts?: GitHubAttempt[];
   preview?: GitHubPreview;
