@@ -140,6 +140,7 @@ export class OmtClient {
     name?: string
     sessionId?: string
   } | null = null
+  private connecting: Promise<HandshakeOutcome> | null = null
   private closedByCaller = false
   /** close() retires outstanding work even if connect() reopens the client. */
   private lifecycle = 0
@@ -274,10 +275,8 @@ export class OmtClient {
   // ── lifecycle ────────────────────────────────────────────────────────
 
   /**
-   * Discover-or-spawn, connect, and enroll via handshake/request. Idempotent:
-   * an already-connected client re-handshakes only when kinds/scopes differ
-   * from the active credential's origin is impossible to know — so callers
-   * should treat this as connect-once per client instance.
+   * A readiness probe and an automatic reconnect can overlap. Reuse the
+   * active handshake or share a single pending one per client instance.
    */
   async connect(
     kind: ClientKind,
@@ -286,9 +285,19 @@ export class OmtClient {
     sessionId?: string,
   ): Promise<HandshakeOutcome> {
     if (this.transport?.isConnected && this.handshakeResult) return this.handshakeResult
+    if (this.connecting) return this.connecting
     this.connectArgs = { kind, scopes, name, sessionId }
     this.closedByCaller = false
+    const pending = this.openConnection(this.connectArgs)
+    this.connecting = pending
+    try {
+      return await pending
+    } finally {
+      if (this.connecting === pending) this.connecting = null
+    }
+  }
 
+  private async openConnection({ kind, scopes, name, sessionId }: NonNullable<OmtClient['connectArgs']>): Promise<HandshakeOutcome> {
     const lifecycle = this.lifecycle
     const descriptor = await OmtClient.discoverOrSpawn(this.options)
     if (lifecycle !== this.lifecycle) throw new Error('client closed during discovery')
@@ -350,7 +359,9 @@ export class OmtClient {
         while (lifecycle === this.lifecycle && !this.connected && this.connectArgs) {
           const delay = Math.min(max, initial * 2 ** attempt++)
           await sleep(delay)
-          if (lifecycle !== this.lifecycle || this.connected) return
+          // A ready() probe may already have restored the socket during
+          // backoff. The reconnect callback and cursor replay still belong here.
+          if (lifecycle !== this.lifecycle) return
           try {
             const handshake = await this.connect(this.connectArgs.kind, this.connectArgs.scopes, this.connectArgs.name, this.connectArgs.sessionId)
             if (lifecycle !== this.lifecycle) return
@@ -656,6 +667,7 @@ export class OmtClient {
   close(): void {
     this.lifecycle++
     this.closedByCaller = true
+    this.connecting = null
     for (const sub of this.subscriptions) sub.dispose()
     this.handshakeResult = null
     this.transport?.end()

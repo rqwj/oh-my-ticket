@@ -166,6 +166,40 @@ describe('credential renewal', () => {
     expect(fx.calls).toHaveLength(1)
   })
 
+  it.each(['complete', 'pending'])('resumes surviving listeners when an explicit connect is %s at the end of backoff', async phase => {
+    const onReconnected = vi.fn()
+    const fx = await fixture({ reconnect: { initialDelayMs: 100 }, onReconnected })
+    const received: number[] = []
+    fx.accept = (r, reply, _reject, socket) => {
+      if (r.method === 'disconnect') return socket.destroy()
+      if (r.method !== 'events/resume') return reply('ok')
+      const cursor = r.params.cursor + 1
+      reply({ cursor, events: [{ homeId: 'A', cursor }] })
+    }
+    const off = fx.client.events('A', e => received.push(e.cursor))
+    await fx.client.call('node/list')
+    expect(received).toEqual([1])
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await expect(fx.client.call('disconnect')).rejects.toThrow('connection closed')
+
+    // The service's readiness probe can reconnect before the retry timer fires.
+    const held = deferred<Reply>()
+    if (phase === 'pending') fx.enroll = (_r, reply) => held.resolve(reply)
+    const ready = fx.client.connect('dsh')
+    const reply = phase === 'pending' ? await held.promise : undefined
+    if (!reply) await ready
+    await vi.advanceTimersByTimeAsync(100)
+    reply?.(fx.outcome('token-2'))
+    await ready
+    await vi.advanceTimersByTimeAsync(0)
+    await fx.client.call('node/list')
+    expect(OmtClient.discoverOrSpawn).toHaveBeenCalledTimes(2)
+    expect(onReconnected).toHaveBeenCalledTimes(1)
+    expect(fx.connections).toBe(2)
+    expect(received).toEqual([1, 2])
+    off()
+  })
+
   it.each(['backoff', 'discovery', 'handshake'])('close during reconnect %s stops the old connection', async phase => {
     const onReconnected = vi.fn()
     const fx = await fixture({ reconnect: { initialDelayMs: 100 }, onReconnected })
