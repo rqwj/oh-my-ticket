@@ -1526,9 +1526,12 @@ exec /bin/sleep 30
                     .as_str()
                     .unwrap()
                     .starts_with("POLICY_DENIED:"));
-                assert!(rig
-                    .fail(&["exec", "stop", exec_id])
-                    .contains("POLICY_DENIED"));
+                let denied = rig.fail(&["exec", "stop", exec_id]);
+                assert!(denied.contains("POLICY_DENIED"));
+                assert!(
+                    denied.contains("omt --home HOME_PATH_OR_ID github stop ATTEMPT_ID --confirm")
+                );
+                assert!(omt_runtime::cli::USAGE.contains("github stop ATTEMPT_ID --confirm"));
                 assert_eq!(rig.ok(&["exec", "status", exec_id])["active"], true);
                 assert_eq!(
                     rig.ok(&["github", "status", &id])["attempt"]["state"],

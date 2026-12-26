@@ -146,7 +146,7 @@ impl LocalTools for LocalImpl {
                 if exec_id.starts_with("exec-gh-") {
                     return Err(Problem::new(
                         "POLICY_DENIED",
-                        "GitHub 派工只能由本机操作员通过 omt github stop <派工编号> --confirm 停止",
+                        "GitHub 派工只能由本机操作员停止。核对回执中的 attempt.attemptId 后执行 omt --home HOME_PATH_OR_ID github stop ATTEMPT_ID --confirm",
                     ));
                 }
                 // §89 F-TERM-110：master 的 stop 限自己派出的子 agent。

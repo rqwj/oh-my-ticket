@@ -73,8 +73,10 @@ GITHUB (explicit --home PATH|ID, local operator only, reads via gh on github.com
       JSON: goal, paths, check, maxDurationSec and optional model. Pi, patch only.
   github discard PREVIEW_ID
   github run PREVIEW_ID --confirm
-  github status PREVIEW_ID
-  github stop PREVIEW_ID --confirm
+      Check attempt.attemptId in the receipt. It may differ from PREVIEW_ID.
+      If the reply was lost, use github status PREVIEW_ID. Do not resubmit.
+  github status ATTEMPT_ID
+  github stop ATTEMPT_ID --confirm
 
 LOCAL TOOLS (no daemon round-trip for reads; launches obey <runtime-dir>/exec/policy.json):
   harness list
