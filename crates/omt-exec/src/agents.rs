@@ -767,6 +767,25 @@ pub fn delete_agent(
             "agent {agent_id} 处于不受控态（pid 存活）——请先强制终止再删除"
         ));
     }
+    // A lease override cannot authorize loss of an independent GitHub
+    // artifact, or bypass the identity checks guarding private scratch.
+    if agent_id.starts_with("agent-exec-gh-") {
+        for (name, reason) in [
+            (
+                layout::GITHUB_PATCH,
+                "此 GitHub 派工仍保留 candidate.patch，请先将补丁移到安全位置再删除 agent",
+            ),
+            (
+                layout::GITHUB_WORK,
+                "此 GitHub 派工的临时工作区尚未清理，请在进程退出并对账后再删除 agent",
+            ),
+        ] {
+            match dir.join(name).symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(reason.into()),
+            }
+        }
+    }
     // F-EXEC-13(2)：任一 exec 仍是待对账目标时拒绝删除——目录连记录一起
     // 删会把对账目标带走，daemon 侧租约永久泄漏。F-EXEC-14(1)：谓词收拢为
     // is_reconcile_target 单一事实源（与 list_reconcile_targets 同一函数，
@@ -1343,6 +1362,23 @@ mod tests {
         assert!(err2.contains("不存在"), "{err2}");
         let file = snapshot(&runtime, "h_test");
         assert!(file.agents.is_empty());
+    }
+
+    #[test]
+    fn delete_agent_preserves_github_patch_even_with_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let agent = exited_agent(rt, "exec-gh-0123456789abcdef01234567");
+        let dir = layout::agent_dir(rt, "h_test", &agent.id).unwrap();
+        let patch = dir.join("candidate.patch");
+        std::fs::write(&patch, b"reviewed").unwrap();
+        for force in [false, true] {
+            let error = delete_agent(rt, "h_test", &agent.id, force).unwrap_err();
+            assert!(error.contains("candidate.patch"), "{error}");
+            assert_eq!(std::fs::read(&patch).unwrap(), b"reviewed");
+        }
+        std::fs::remove_file(patch).unwrap();
+        delete_agent(rt, "h_test", &agent.id, false).unwrap();
     }
 
     /// 验收「强制删除」注：删除 agent 时一并移除指向它的绑定（此前留下

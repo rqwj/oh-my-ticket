@@ -163,6 +163,35 @@ test('rejecting a run item leaves it interrupted and retryable', async () => {
   expect(app.shows('暂停')).toBe(true)
 })
 
+test('GitHub verification drops the worker review prompt and refuses a stale reject', async () => {
+  const runId = 'run-1'
+  const nodeId = 'TICKET-0001'
+  const execId = 'exec-gh-12ab34cd56ef12ab34cd56ef'
+  let restricted = false
+  const writes: string[] = []
+  const s = createStore(async <T,>(method: string) => {
+    if (method === 'exec/list') return { execs: [{ execId, runId, mode: 'headless' }] } as T
+    if (method === 'exec/tail') return [] as T
+    if (method === 'run/get') return {
+      run: { runId, homeId: 'A', status: 'running', progress: { awaitingConfirmation: 1 } },
+      executionRestricted: restricted,
+      items: [{ runId, nodeId, homeId: 'A', state: 'awaiting_confirmation', canReview: !restricted }],
+    } as T
+    writes.push(method)
+    throw new Error('unexpected write')
+  })
+  s.home.set({ homeId: 'A', kind: 'workspace', name: 'Test' })
+  await s.navigate('Agents')
+  expect(s.awaitingCount(execId)).toBe(1)
+  await s.openRun(runId)
+  restricted = true
+  await s.control(runId, 'reject', nodeId)
+  expect(writes).toEqual([])
+  expect(s.run()?.executionRestricted).toBe(true)
+  await s.refresh()
+  expect(s.awaitingCount(execId)).toBe(0)
+})
+
 test('worker picker restores, searches and dispatches a model', async () => {
   const app = await open('./tests/Fixture.tsx', options)
   await app.press('执行')
@@ -344,4 +373,93 @@ test('changing theme preserves the ticket draft and expanded log details', async
   await app.press('turn-0-1-1')
   await app.press('quick-theme-clay')
   expect(app.texts().some((t) => t.includes('second line'))).toBe(true)
+})
+
+test('GitHub reads only on request, distinguishes ticket import and drops a canceled assignment', async () => {
+  const app = await open('./tests/Fixture.tsx', options)
+  await app.press('Other')
+  await app.press('nav-github')
+  await app.waitFor('从 Issue 创建或关联')
+  await app.type('github-reference', 'acme/app#42')
+  await app.press('预览 Issue')
+  await app.waitFor('确认创建并关联')
+  expect(app.texts()).toContain('/omt run')
+  await app.press('确认创建并关联')
+  await app.waitFor('TICKET-0001 已关联。未启动 Agent。')
+  await app.press('拟定任务')
+  await app.waitFor('拟定本地任务')
+  await app.type('github-goal', 'Fix counter')
+  await app.type('github-paths', 'src/a.ts')
+  await app.type('github-check', 'check.sh')
+  await app.press('预览派工')
+  await app.waitFor('确认并运行')
+  await app.press('取消派工')
+  await app.waitFor('已撤销本次预览，可继续编辑。')
+  expect(app.value('github-goal')).toBe('Fix counter')
+  expect(app.texts()).not.toContain('确认并运行')
+})
+
+test('GitHub inbox opens a single-task preview then shows evidence for the confirmed ID', async () => {
+  const app = await open('./tests/Fixture.tsx', { width: 1030, height: 620 })
+  await app.press('Other')
+  await app.press('nav-github')
+  await app.waitFor('从 Issue 创建或关联')
+  await app.press('收件箱')
+  await app.press('读取收件箱')
+  await app.waitFor('拟定任务')
+  await app.press('拟定任务')
+  await app.waitFor('拟定本地任务')
+  await app.type('github-goal', 'Fix counter')
+  await app.type('github-paths', 'src/a.ts')
+  await app.type('github-check', 'check.sh')
+  const top = app.layout('拟定本地任务')!.y
+  await app.scroll('拟定本地任务', 220)
+  expect(app.layout('拟定本地任务')!.y < top).toBe(true)
+  await app.press('预览派工')
+  await app.waitFor('确认并运行')
+  expect(app.layout('确认派工范围')!.y).toBe(top)
+  await app.press('确认并运行')
+  await app.waitFor('检查通过，等待人工复核')
+  await app.waitFor('/private/fixture.patch')
+  expect(app.texts()).toContain('验收退出码  0')
+  await app.press('派工记录')
+  await app.press('查看派工')
+  await app.waitFor('检查通过，等待人工复核')
+})
+
+test('GitHub reconnects after a lost launch reply and checks only the original ID', async () => {
+  const app = await open('./tests/Fixture.tsx', { width: 1030, height: 620 })
+  await app.press('Other')
+  await app.press('nav-github')
+  await app.waitFor('从 Issue 创建或关联')
+  await app.press('收件箱')
+  await app.press('读取收件箱')
+  await app.waitFor('拟定任务')
+  await app.press('拟定任务')
+  await app.waitFor('拟定本地任务')
+  await app.press('预览派工')
+  await app.waitFor('expected a local goal')
+  expect(app.shows('重新连接')).toBe(false)
+  await app.type('github-goal', 'Fix counter')
+  await app.type('github-paths', 'src/a.ts')
+  await app.type('github-check', 'check.sh')
+  await app.type('github-model', 'test/disconnect')
+  await app.press('预览派工')
+  await app.waitFor('确认并运行')
+  await app.press('确认并运行')
+  await app.waitFor('启动结果未知，请勿重复派工')
+  const id = 'a'.repeat(24)
+  expect(app.shows('重新连接')).toBe(true)
+  expect(app.shows('确认并运行')).toBe(false)
+  expect(app.texts().some((text) => text.includes(id))).toBe(true)
+  await app.press('刷新本地记录')
+  await app.waitFor('请重新连接桌面服务')
+  expect(app.shows('重新连接')).toBe(true)
+  await app.press('重新连接')
+  await app.waitFor('核对派工状态')
+  expect(app.shows('重新连接')).toBe(false)
+  expect(app.texts().some((text) => text.includes(id))).toBe(true)
+  await app.press('核对派工状态')
+  await app.waitFor('/private/fixture.patch')
+  expect(app.texts()).toContain('检查通过，等待人工复核')
 })

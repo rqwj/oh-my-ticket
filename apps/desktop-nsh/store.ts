@@ -21,7 +21,7 @@ import type {
 } from '../../packages/client-ts/src/generated/commands'
 import type { Call } from './bridge'
 
-export type Page = '工单' | '运行批次' | 'Agents' | '设置'
+export type Page = '工单' | '运行批次' | 'Agents' | 'GitHub' | '设置'
 interface Session {
   sample?: boolean
   homes: HomeInfo[]
@@ -66,6 +66,16 @@ interface RunDetail extends RunGetResult {
   allowedControls?: RunControl[]
   items: (RunItemView & { canReview?: boolean; canRetry?: boolean })[]
 }
+
+// The bridge distinguishes ordinary human review from GitHub verification.
+function reviewableItems(detail: RunDetail, homeId: string, runId: string) {
+  if (detail.executionRestricted || detail.run.runId !== runId
+    || (detail.run.homeId !== undefined && detail.run.homeId !== homeId)) return []
+  return detail.items.filter((item) =>
+    item.canReview && item.runId === runId && (item.homeId === undefined || item.homeId === homeId),
+  )
+}
+
 interface DispatchPreferences {
   defaultHarness?: string
   models?: Record<string, string>
@@ -142,6 +152,7 @@ export function createStore(call: Call) {
   const known = signal<ListKnownHomesResult['homes']>([])
   const home = signal<HomeInfo>()
   const page = signal<Page>('工单')
+  const githubEntry = signal<'links' | 'history'>()
   const busy = signal(false)
   const error = signal('')
   const note = signal('')
@@ -271,9 +282,9 @@ export function createStore(call: Call) {
           tail.set({ execId, events })
         }
         if (runId && revision === token) {
-          const batch = await here<RunGetResult>('run/get', { runId }).catch(() => undefined)
+          const batch = await here<RunDetail>('run/get', { runId }).catch(() => undefined)
           if (revision === token)
-            awaiting.set({ execId, count: batch?.run.progress.awaitingConfirmation ?? 0 })
+            awaiting.set({ execId, count: batch ? reviewableItems(batch, home()!.homeId, runId).length : 0 })
         }
         break
       }
@@ -301,6 +312,7 @@ export function createStore(call: Call) {
       editor() ||
       launch() ||
       page() === '设置' ||
+      page() === 'GitHub' ||
       error()
     )
       return
@@ -321,11 +333,12 @@ export function createStore(call: Call) {
       await call('terminal/detach')
     }
   }
-  async function navigate(next: Page) {
+  async function navigate(next: Page, entry?: 'links' | 'history') {
     await detach()
     editor.set(undefined)
     launch.set(undefined)
     adding.set(false)
+    githubEntry.set(entry)
     page.set(next)
     await refresh()
   }
@@ -414,8 +427,15 @@ export function createStore(call: Call) {
     nodeId?: string,
   ) {
     if (action === 'approve') await here('run/report', { runId, nodeId, outcome: 'done', note: '人工确认' })
-    else if (action === 'reject') await here('node/update', { nodeId, changes: { status: 'open' } })
-    else await here('run/control', { runId, action, nodeId })
+    else if (action === 'reject') {
+      const homeId = home()!.homeId
+      const current = await here<RunDetail>('run/get', { runId })
+      if (home()?.homeId !== homeId || run()?.run.runId !== runId || current.run.runId !== runId
+        || (current.run.homeId !== undefined && current.run.homeId !== homeId)) return
+      run.set(current)
+      if (!reviewableItems(current, homeId, runId).some((item) => item.nodeId === nodeId)) return
+      await here('node/update', { nodeId, changes: { status: 'open' } })
+    } else await here('run/control', { runId, action, nodeId })
     await refresh()
   }
   async function loadHarnesses() {
@@ -486,6 +506,7 @@ export function createStore(call: Call) {
     known,
     home,
     page,
+    githubEntry,
     busy,
     error,
     note,

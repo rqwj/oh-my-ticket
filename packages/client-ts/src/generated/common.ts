@@ -120,13 +120,13 @@ export type RunReportOutcome = "done" | "failed" | "blocked" | "skipped";
  */
 export type RunControlAction = "start" | "pause" | "resume" | "cancel" | "retry" | "remove";
 /**
- * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop.
+ * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop. Local operator actions require an explicit home and a top-level CLI or desktop principal.
  */
 
 /**
- * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop.
+ * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop. Local operator actions require an explicit home and a top-level CLI or desktop principal.
  */
-export type ActionParity = "agent_available" | "adapter_only" | "human_administrative";
+export type ActionParity = "agent_available" | "adapter_only" | "human_administrative" | "local_operator";
 /**
  * Stable machine-readable error code (R5). Open vocabulary: new codes may be added as long as they match the pattern; clients must treat unknown codes as their nearest coarse ancestor. See problems.schema.json for the seeded registry.
  */

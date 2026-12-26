@@ -109,6 +109,14 @@ impl LocalTools for LocalImpl {
 
     fn call(&self, caller: LocalCaller, tool: &str, args: Value) -> Result<Value, Problem> {
         let ctx = &self.ctx;
+        // This entry point is intentionally absent from the MCP tool registry.
+        if tool == "github/operator" {
+            if caller != LocalCaller::Cli || actor_from_argv().is_some() {
+                return Err(Problem::new("FORBIDDEN", "GitHub 操作只允许本机用户发起"));
+            }
+            omt_runtime::signal::install(Box::new(omt_exec::github::cancel_cli));
+            return omt_exec::github::operator::call(ctx, args);
+        }
         // 每次调用都重新校验（KTD6）：agent 记录与会话存活状态会变，启动时
         // 的一次性判定不够。
         let master = if matches!(tool, "exec/start" | "exec/stop") {
@@ -132,9 +140,16 @@ impl LocalTools for LocalImpl {
                 omt_exec::local::exec_start(ctx, origin(caller), &args, master.as_ref())
             }
             "exec/stop" => {
-                // §89 F-TERM-110：master 的 stop 限自己派出的子 agent；
-                // 顶层会话（master=None）不受限（Q-4）
                 let exec_id = str_arg(&args, "execId")?;
+                // GitHub 专用 shim 必须先通过操作员确认并在派工记录中撤销接纳，
+                // 再发送停止信号。通用 CLI 和 MCP 都不能绕过这一步。
+                if exec_id.starts_with("exec-gh-") {
+                    return Err(Problem::new(
+                        "POLICY_DENIED",
+                        "GitHub 派工只能由本机操作员停止。核对回执中的 attempt.attemptId 后执行 omt --home HOME_PATH_OR_ID github stop ATTEMPT_ID --confirm",
+                    ));
+                }
+                // §89 F-TERM-110：master 的 stop 限自己派出的子 agent。
                 if let Some(master) = &master {
                     omt_exec::local::master_may_stop(&ctx.runtime_dir, master, exec_id)?;
                 }

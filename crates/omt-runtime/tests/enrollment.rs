@@ -318,3 +318,88 @@ fn session_id_derives_nested_actor_namespace() {
 
     proc.kill();
 }
+
+fn assert_github_denied(client: &mut TestClient, credential: &serde_json::Value, case: &str) {
+    // Check the parity denial itself, before method validation or home dispatch.
+    for method in [
+        "github/state",
+        "github/configure",
+        "github/link",
+        "github/sync",
+        "github/plan",
+        "github/discard",
+        "github/confirm",
+        "github/attempt",
+    ] {
+        let params = authed(json!({"homeId": credential["homes"][0]}), credential);
+        match client.call(method, params) {
+            Err(RpcError::Problem { code, details }) => {
+                assert_eq!(code, "FORBIDDEN", "{case} {method}");
+                assert_eq!(
+                    details["reason"], "local-operator-required",
+                    "{case} {method}"
+                );
+                assert_eq!(details["method"], method);
+            }
+            _ => panic!("{case} {method} must be forbidden"),
+        }
+    }
+}
+
+#[test]
+fn github_requires_a_top_level_cli_or_desktop_credential() {
+    let (_ctx, _proc, endpoint) = ready();
+    for kind in ["mcp", "dsh", "external"] {
+        let (mut client, credential) = connected_client(&endpoint, kind).unwrap();
+        assert_github_denied(&mut client, &credential, kind);
+    }
+    for kind in ["cli", "desktop"] {
+        let (mut client, operator) = connected_client(&endpoint, kind).unwrap();
+        let base = operator["principalId"].as_str().unwrap();
+        let (_, explicit) = enroll(&mut client, kind, json!({"actorNamespace": base})).unwrap();
+        for top_level in [&operator, &explicit] {
+            let params = authed(json!({"homeId": top_level["homes"][0]}), top_level);
+            client.call("github/state", params).unwrap();
+        }
+        for actor in [format!("{base}/exec:worker"), "exec:foreign".into()] {
+            let (_, delegated) =
+                enroll(&mut client, kind, json!({"actorNamespace": actor})).unwrap();
+            assert_github_denied(&mut client, &delegated, &actor);
+        }
+    }
+}
+
+#[test]
+fn github_session_delegation_survives_the_namespace_length_limit() {
+    let (_ctx, _proc, endpoint) = ready();
+    for kind in ["cli", "desktop"] {
+        let (mut client, operator) = connected_client(&endpoint, kind).unwrap();
+        let base = operator["principalId"].as_str().unwrap();
+        let fits = 64 - base.len() - 1;
+        for length in [fits, fits + 1, 64, 65] {
+            let session = "s".repeat(length);
+            let result = client
+                .call(
+                    "handshake/request",
+                    json!({
+                        "protocolVersion": "1.0",
+                        "client": {"kind": kind, "name": "test", "sessionId": session},
+                        "requestedScopes": {"actorNamespace": base, "operations": ["*"]},
+                    }),
+                )
+                .unwrap();
+            let credential = &result["credential"];
+            assert_eq!(credential["principalId"], base);
+            if length == fits {
+                assert_eq!(credential["actorNamespace"], format!("{base}/{session}"));
+            } else {
+                assert_eq!(credential["actorNamespace"], base);
+            }
+            assert_github_denied(
+                &mut client,
+                credential,
+                &format!("{kind} {length}-byte session"),
+            );
+        }
+    }
+}

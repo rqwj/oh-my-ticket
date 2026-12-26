@@ -60,8 +60,8 @@ fn every_schema_action_routes_to_a_handler() {
         actions.len(),
         // U5 (R6): +1 for home/declare — bump this LOUDLY whenever the
         // canonical matrix grows so parity additions never slip in silently.
-        26,
-        "canonical matrix size (21 seed + TICKET-0130 additions + U5 declare + home/list-known)"
+        34,
+        "canonical matrix size including local GitHub operators"
     );
 
     let (_ctx, mut proc, endpoint) = ready();
@@ -164,6 +164,54 @@ fn every_schema_action_routes_to_a_handler() {
 
     // (method, classification, params, which client)
     let cases: Vec<(&str, &str, Value, &str)> = vec![
+        (
+            "github/state",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/configure",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/link",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/sync",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/plan",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/discard",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/confirm",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
+        (
+            "github/attempt",
+            "local_operator",
+            json!({ "homeId": agent_cred["homes"][0] }),
+            "agent",
+        ),
         (
             "home/declare",
             "agent_available",

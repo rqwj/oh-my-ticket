@@ -7,6 +7,7 @@
 mod agents;
 mod daemon;
 mod executor;
+mod github;
 mod harness;
 mod quit_dialog;
 mod rpc_bridge;
@@ -366,6 +367,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             rpc_bridge::omt_call,
+            rpc_bridge::github_operator,
             rpc_bridge::daemon_status,
             rpc_bridge::daemon_ensure,
             rpc_bridge::daemon_homes,

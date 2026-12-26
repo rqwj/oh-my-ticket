@@ -209,11 +209,24 @@ impl Fixture {
             // of the authenticated supervisor. A settings save here must not
             // combine the old environment with the new binary/arguments.
             let shell = ctx.dir.path().join("paused-shell");
-            std::fs::write(&shell, format!(
-                "#!/bin/sh\nprintf '{{\"waiting\":true}}' > {}\nwhile [ ! -f {} ]; do sleep .02; done\nexec /bin/sh \"$@\"\n",
-                quote(evidence.join("shell-waiting.json").to_str().unwrap()),
-                quote(evidence.join("shell-release").to_str().unwrap())
-            )).unwrap();
+            // evidence() parses the first readable file. Publish it atomically
+            // so a poll between shell redirection and printf cannot see EOF.
+            let ready = quote(evidence.join("shell-waiting.json").to_str().unwrap());
+            let release = quote(evidence.join("shell-release").to_str().unwrap());
+            std::fs::write(
+                &shell,
+                format!(
+                    r#"#!/bin/sh
+set -e
+ready={ready}
+printf '{{"waiting":true}}' > "$ready.tmp"
+/bin/mv "$ready.tmp" "$ready"
+while [ ! -f {release} ]; do sleep .02; done
+exec /bin/sh "$@"
+"#
+                ),
+            )
+            .unwrap();
             std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::env::set_var("SHELL", shell);
         }

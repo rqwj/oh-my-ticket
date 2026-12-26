@@ -1,5 +1,6 @@
 import { mount } from 'nsh'
 import { Desktop } from '../Desktop'
+import { github, openGitHubSession } from './github'
 import type { Call } from '../bridge'
 
 const node = {
@@ -46,7 +47,10 @@ const call: Call = async <T,>(method: string, params?: object) => {
   const p = params as Record<string, unknown>
   function response() {
     switch (method) {
+      case 'github/operator':
+        return github(p)
       case 'session/open':
+        openGitHubSession()
         return { homes, version: 'test', daemon: { generation: 1, endpoint: 'test', running: true } }
       case 'home/list-known':
         return { homes: [] }

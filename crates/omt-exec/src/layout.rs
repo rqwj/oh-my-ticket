@@ -50,6 +50,10 @@ pub fn bindings_file(runtime_dir: &Path, home_id: &str) -> Result<PathBuf, Strin
     Ok(home_dir(runtime_dir, home_id)?.join("bindings.json"))
 }
 
+// A GitHub agent owns one attempt. Only the temporary work tree is swept.
+pub(crate) const GITHUB_WORK: &str = ".github-work";
+pub(crate) const GITHUB_PATCH: &str = "candidate.patch";
+
 /// 每次执行的伴生文件种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecFile {

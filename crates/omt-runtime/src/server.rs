@@ -576,52 +576,21 @@ fn handle_handshake(
         );
         return;
     };
-    let peer = state.peer;
-    // Session-level principal nesting (TICKET-0130 item 3): a handshake that
-    // presents client/sessionId derives the per-session actor namespace
-    // "<base>/<sessionId>" (base = kind:pid), so concurrent model sessions
-    // of one process are separately attributable at the trust gate while
-    // staying inside the same principal (R12 nesting rule in auth::issue).
-    let mut scopes = request
-        .params
-        .get("requestedScopes")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    if let Some(session_id) = request
-        .params
-        .pointer("/client/sessionId")
-        .and_then(|v| v.as_str())
-    {
-        let valid = !session_id.is_empty()
-            && session_id.len() <= 64
-            && session_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if valid {
-            if !scopes.is_object() {
-                scopes = serde_json::json!({});
-            }
-            let base = format!("{}:{}", kind.as_str(), peer.pid);
-            if let Some(obj) = scopes.as_object_mut() {
-                obj.insert(
-                    "actorNamespace".into(),
-                    serde_json::json!(format!("{base}/{session_id}")),
-                );
-            }
-        }
-    }
     let open_ids = state.homes.open_ids();
-    let (token, credential) =
-        match state
-            .registry
-            .issue(peer, kind, &scopes, &open_ids, &state.clock)
-        {
-            Ok(issued) => issued,
-            Err(problem) => {
-                respond(line_tx, error_response_for_problem(&request.id, problem));
-                return;
-            }
-        };
+    let (token, credential) = match state.registry.issue_with_session(
+        state.peer,
+        kind,
+        &request.params["requestedScopes"],
+        request.params.pointer("/client/sessionId"),
+        &open_ids,
+        &state.clock,
+    ) {
+        Ok(issued) => issued,
+        Err(problem) => {
+            respond(line_tx, error_response_for_problem(&request.id, problem));
+            return;
+        }
+    };
 
     // Handshake result per capabilities.schema.json INCLUDING the formally
     // registered credential block ($defs/CredentialGrant, U5b).
@@ -718,6 +687,21 @@ fn route_method(
                 return;
             }
         }
+        Parity::LocalOperator => {
+            if !credential.local_operator() {
+                respond(
+                    line_tx,
+                    jsonrpc::error_response(
+                        &request.id,
+                        jsonrpc::CODE_SERVER_ERROR,
+                        problem::FORBIDDEN,
+                        serde_json::json!({"reason":"local-operator-required","method":request.method}),
+                        "only a local CLI or desktop operator can use this action",
+                    ),
+                );
+                return;
+            }
+        }
         Parity::HumanAdministrative => {
             if !auth::is_administrator(runtime_dir, credential) {
                 respond(
@@ -740,7 +724,13 @@ fn route_method(
 
     // recent-* are global-home scoped without a homeId.
     let target_home = match request.params.get("homeId").and_then(|v| v.as_str()) {
-        Some(home_id) => homes.by_home_id(home_id),
+        Some(home_id) => match homes.by_home_id(home_id) {
+            Ok(target) => target,
+            Err(problem) => {
+                respond(line_tx, error_response_for_problem(&request.id, problem));
+                return;
+            }
+        },
         None => homes.global().or_else(|| homes.list().first().cloned()),
     };
     let Some(home) = target_home else {

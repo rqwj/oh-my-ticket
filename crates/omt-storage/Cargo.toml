@@ -14,6 +14,4 @@ rusqlite = { workspace = true }
 fs4 = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }

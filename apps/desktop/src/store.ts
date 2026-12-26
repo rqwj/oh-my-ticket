@@ -601,14 +601,18 @@ function presentKnownContractError(text: string): string {
  * exec 的 claimed 判定（KD 定稿）：daemon 对 kind=mcp 的显式 actor 做基
  * 命名空间嵌套，实际授予形如 `mcp:<pid>/exec:<execId>`，MCP 进程重启会换
  * pid——必须 endsWith，不能精确相等。裸 `exec:<execId>`（无命名空间）不算
- * desktop exec 的持有项。
+ * desktop exec 的持有项。GitHub 单票 Run 直接记录完整 exec-gh-… ID。
  */
+export function claimedByExec(actor: string | undefined, execId: string): boolean {
+  if (execId.startsWith('exec-gh-')) return actor === execId
+  return typeof actor === 'string' && actor.endsWith(`/exec:${execId}`)
+}
+
 export function claimedCountForExec(
   items: ReadonlyArray<{ executorActor?: string }>,
   execId: string,
 ): number {
-  const suffix = `/exec:${execId}`
-  return items.filter(i => typeof i.executorActor === 'string' && i.executorActor.endsWith(suffix)).length
+  return items.filter(i => claimedByExec(i.executorActor, execId)).length
 }
 
 /**
@@ -1551,6 +1555,7 @@ export function useTreeStore() {
   const refreshRuns = useCallback(async (home: HomeInfo) => {
     try {
       const result = await omtCall<{ runs?: Array<RunSummary & { runId?: string }> }>('run/list', { homeId: home.homeId })
+      if (activeHomeRef.current?.homeId !== home.homeId) return
       // 线上 RunView 用 runId 键——与 nodeId 同一类边界归一化。
       const runs = (result.runs ?? []).map(wire => ({ ...wire, id: wire.runId ?? wire.id }))
       setState(s => ({ ...s, runs }))
@@ -2307,6 +2312,7 @@ export function useTreeStore() {
     dismissRailNotice,
     refreshHomes,
     refreshNodes,
+    refreshRuns,
     // ── U5：agents / transcript 切片 ─────────────────────────────────────
     refreshAgents,
     selectAgent,

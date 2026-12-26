@@ -292,7 +292,10 @@ fn verify_no_manual_drift(files: &DiskFiles, plan: &PreparedMutation) -> Result<
         else {
             continue;
         };
-        let Some(before) = before_sha else { continue }; // creates may be absent
+        let Some(before) = before_sha else {
+            files.check_create_target(path, Some(after_sha))?;
+            continue;
+        };
         let current = files.hash_current(path)?;
         let Some(current) = current else { continue }; // missing handled by gate
         if current == before.as_str() || current == after_sha.as_str() {
@@ -429,6 +432,18 @@ fn replay_files(
 ) -> Result<()> {
     for index in applied_steps {
         match &plan.files[*index] {
+            FileOp::Write {
+                path,
+                content,
+                before_sha: None,
+                ..
+            } => {
+                let files = storage.files();
+                let tmp = files.stage_write(path, content, &crate::files::entropy_token())?;
+                files.fsync_staged(&tmp)?;
+                files.promote_new(&tmp, path)?;
+                files.fsync_parent_of(path)?;
+            }
             FileOp::Write { path, content, .. } => {
                 let token = crate::files::entropy_token();
                 storage.files_mut().atomic_write(path, content, &token)?;

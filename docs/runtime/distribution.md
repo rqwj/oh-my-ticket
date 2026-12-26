@@ -31,7 +31,7 @@ sh scripts/install.sh --version v0.7.1 --bin-dir "$HOME/.local/bin"
 
 v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-rc.4 中接口可以工作，浏览器仍会等待缺失的配置服务。不要将公开的 0.7.0 插件用于这两个环境。CLI、daemon 和桌面不依赖 DSH Web。
 
-当官方 npm 注册表已提供两个 0.7.1 包时，可用 `dsh plugin --profile web add dsh-oh-my-ticket@0.7.1`，然后重启对应实例。请按实际配置替换 `web`。Apple 芯片 Mac 上，找不到显式指定、PATH 或常用安装目录中的 daemon 时，插件会尝试使用可选平台包里的程序。如果镜像未同步或 [pnpm 的新版本等待期](https://pnpm.io/settings/dependency-resolution#minimumreleaseage)尚未结束，可以使用下方的离线试用步骤，保留现有的安装策略。
+官方 npm 注册表已提供 [DSH 插件](https://www.npmjs.com/package/dsh-oh-my-ticket/v/0.7.1)和 [Apple 芯片平台包](https://www.npmjs.com/package/@oh-my-ticket/darwin-arm64/v/0.7.1)。可用 `dsh plugin --profile web add dsh-oh-my-ticket@0.7.1`，然后重启对应实例。请按实际配置替换 `web`。Apple 芯片 Mac 上，找不到显式指定、PATH 或常用安装目录中的 daemon 时，插件会尝试使用可选平台包里的程序。如果镜像未同步或 [pnpm 的新版本等待期](https://pnpm.io/settings/dependency-resolution#minimumreleaseage)尚未结束，可以使用下方的离线试用步骤，保留现有的安装策略。
 
 下列命令需要 v0.7.1 的插件归档，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。按上文下载同版 CLI 和 daemon。把 `plugin` 改成归档的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
 
@@ -73,5 +73,5 @@ v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-r
 3. PR 检查通过后合并。等 **main 的合并提交** 上 CI 成功，再在该 SHA 创建同版 `vX.Y.Z` 标签并推送。确认没有重名公开版本。不要把 tag 指向 PR 分支或未验证的后续提交。
 4. [Release 工作流](../../.github/workflows/release.yml) 校验 main CI、tag 和包版本，构建 CLI 与 daemon，运行 [assemble-release-archive.sh](../../scripts/assemble-release-archive.sh)。NSH 和 Tauri 使用这一份归档的 sidecar。先创建 GitHub 草稿，上传 CLI 归档、校验清单、NSH 两项、Tauri 两项以及经测试的 DSH 包。
 5. [草稿校验](../../scripts/verify-release-assets.mjs) 要求版本、草稿 ID、七个文件名、上传状态、非空大小及 DSH 包摘要符合预期。通过才公开。失败时检查具体 job 和草稿，保留现有公开版本。若源码需要变更，重新走 PR 和新版本流程。
-6. 从构建归档填充 [darwin-arm64 平台包](../../npm/platform-packages/README.md)。在两个包的 npm 设置中分别启用 [GitHub 可信发布](https://docs.npmjs.com/trusted-publishers/)，仓库填 `rqwj/oh-my-ticket`，工作流填 `release.yml`，允许直接发布，环境名留空。只有两个上传作业请求 OIDC 身份，无需长期令牌。先发布平台包，再发布从 Release 下载的插件原包。两者均核对注册表上的包名、版本和 SHA-512。失败时先核对可信发布配置与公开内容，仅重跑失败的作业。遇到同版不同内容时停止，保留已发布归档。
+6. 从构建归档填充 [darwin-arm64 平台包](../../npm/platform-packages/README.md)。在两个包的 npm 设置中分别启用 [GitHub 可信发布](https://docs.npmjs.com/trusted-publishers/)，仓库填 `rqwj/oh-my-ticket`，工作流填 `release.yml`，允许直接发布，环境名留空。只有两个上传作业请求 OIDC 身份，无需长期令牌。先发布平台包，再发布从 Release 下载的插件原包。两者均核对注册表上的包名、版本和 SHA-512。npm 接受上传后，版本可能仍在处理。v0.7.1 工作流曾在处理期间提前超时。当前源码会立即核查，若返回 404 则每 30 秒重查一次，最多 20 次。轮询只读，不重复上传。超时后先等目标版本可查并比对摘要，再仅重跑失败作业。若上传被拒，先检查可信发布配置。遇到同版不同内容时停止，保留已发布归档。
 7. 在临时目录下载公开资产，复核 SHA-256、签名、`omt --version`、两款桌面的 sidecar 和隔离工单读写。分别查询 npm 两个包的版本和完整性。GitHub 公开状态与 npm 状态分开记录。外部 tap 更新需要独立授权和真实制品摘要。

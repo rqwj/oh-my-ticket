@@ -57,6 +57,26 @@ test('a fresh upload is verified, and only the identical version can be reused',
   assert.equal(uploads, 1)
 })
 
+test('npm can process an accepted upload for minutes without a second publish', async () => {
+  let elapsed = 0
+  let uploads = 0
+  const wait = ms => { elapsed += ms }
+  const upload = () => { uploads++ }
+  const lookup = async () => elapsed >= 180_000 ? Response.json(published) : missing()
+  await publishArchive(release, lookup, upload, wait)
+  assert.equal(uploads, 1)
+  assert.ok(elapsed >= 180_000 && elapsed <= 210_000)
+})
+
+test('an absent receipt stops after ten minutes and never retries the upload', async () => {
+  let elapsed = 0
+  let uploads = 0
+  await assert.rejects(publishArchive(release, missing, () => { uploads++ }, ms => { elapsed += ms }),
+    /not confirmed/)
+  assert.equal(uploads, 1)
+  assert.equal(elapsed, 600_000)
+})
+
 test('registry errors never authorize uploading, and a bad upload receipt fails the job', async () => {
   let uploads = 0
   const upload = () => { uploads++ }

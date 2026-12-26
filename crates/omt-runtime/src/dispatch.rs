@@ -11,6 +11,8 @@
 //! the U4a journal vocabulary has no run-row ops yet (documented
 //! deviation, README).
 
+mod github;
+
 use omt_contracts::{NodeStatus, NodeType, RunItemState, RunStatus};
 use omt_domain::error;
 use omt_domain::types::{NodeRow, RunItemRow};
@@ -35,6 +37,7 @@ pub enum Parity {
     AgentAvailable,
     AdapterOnly,
     HumanAdministrative,
+    LocalOperator,
 }
 
 pub fn parity_of(method: &str) -> Parity {
@@ -42,6 +45,7 @@ pub fn parity_of(method: &str) -> Parity {
         "node/execute" | "ui/filters-get" | "ui/filters-set" | "ui/recent-get"
         | "ui/recent-set" => Parity::AdapterOnly,
         "home/reindex" => Parity::HumanAdministrative,
+        s if s.starts_with("github/") => Parity::LocalOperator,
         _ => Parity::AgentAvailable,
     }
 }
@@ -52,6 +56,14 @@ pub fn parity_of(method: &str) -> Parity {
 /// daemon instead of importing this list.
 #[allow(dead_code)]
 pub const METHODS: &[&str] = &[
+    "github/state",
+    "github/configure",
+    "github/link",
+    "github/sync",
+    "github/plan",
+    "github/discard",
+    "github/confirm",
+    "github/attempt",
     "node/create",
     "node/get",
     "node/list",
@@ -205,6 +217,15 @@ pub fn dispatch_cancellable(
             }
         }
         Parity::HumanAdministrative => {}
+        Parity::LocalOperator => {
+            if !auth_credential.local_operator() {
+                return Err(auth::forbidden(
+                    "local-operator-required",
+                    json!({"method":method}),
+                ));
+            }
+            require_str(&params, "homeId")?;
+        }
     }
     // Operation-family scope.
     if !auth_credential.operation_allowed(method) {
@@ -246,6 +267,31 @@ pub fn dispatch_cancellable(
         }
     }
 
+    // An interrupted GitHub write may already own a file, node or Run ID
+    // whose counter and reservation have yet to commit. Replay before even
+    // the ordinary guards read that state. Only opted-in homes can have
+    // these writes (and have the index for the pending journal scan).
+    let ordinary_write = matches!(
+        method,
+        "node/create"
+            | "node/update"
+            | "node/move"
+            | "node/archive"
+            | "node/execute"
+            | "run/create"
+            | "run/control"
+            | "run/claim"
+            | "run/report"
+            | "run/add-members"
+            | "run/nudge-record"
+            | "run/interrupt"
+    );
+    if method.starts_with("github/")
+        || (ordinary_write && omt_storage::github::enabled(storage.conn())?)
+    {
+        storage.recover_pending()?;
+    }
+
     let ctx = &mut Ctx {
         storage,
         hub,
@@ -259,7 +305,16 @@ pub fn dispatch_cancellable(
         subscribe_key,
     };
 
+    github::guard_standard_actions(ctx.storage, method, &params)?;
     let outcome = match method {
+        "github/state" => github::state(ctx, &params),
+        "github/configure" => github::configure(ctx, &params),
+        "github/link" => github::link(ctx, &params),
+        "github/sync" => github::work::sync(ctx, &params),
+        "github/plan" => github::work::plan(ctx, &params),
+        "github/discard" => github::work::discard(ctx, &params),
+        "github/confirm" => github::work::confirm(ctx, &params),
+        "github/attempt" => github::work::advance(ctx, &params),
         "node/create" => node_create(ctx, &params),
         "node/get" => node_get(ctx, &params),
         "node/list" => node_list(ctx, &params),
@@ -509,6 +564,19 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     // returned above).
     check_idempotency_room(ctx)?;
 
+    let (node, mutation) = plan_node_create(ctx, params, &command, title_raw)?;
+    ctx.execute_node(mutation)?;
+    let node_row = require_node(ctx.storage.conn(), &node.id)?;
+    Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &node_row) }))
+}
+
+// The binding and any dedicated Run must share the node's journal entry.
+fn plan_node_create(
+    ctx: &Ctx,
+    params: &Value,
+    command: &str,
+    title_raw: String,
+) -> Result<(NodeRow, omt_storage::PreparedMutation)> {
     let node_type_text = require_str(params, "type")?;
     let node_type: NodeType = node_type_text.parse().map_err(|_| {
         Problem::with_details(
@@ -574,11 +642,8 @@ fn node_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
 
     let mutation = ctx
         .storage
-        .plan_create(&command, &node, parent.as_ref(), &body, true)?;
-    ctx.execute_node(mutation)?;
-
-    let node_row = require_node(ctx.storage.conn(), &id)?;
-    Ok(json!({ "node": views_node(&home_id, ctx.storage.conn(), &node_row) }))
+        .plan_create(command, &node, parent.as_ref(), &body, true)?;
+    Ok((node, mutation))
 }
 
 fn node_get(ctx: &mut Ctx, params: &Value) -> Result<Value> {
@@ -598,13 +663,20 @@ fn node_get(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let children = store::children_of(conn, &node.id)?;
     let parent = store::parent_of(conn, &node.id)?;
     let runs = holding_runs(conn, &home_id, &node.id)?;
-    Ok(json!({
+    let mut result = json!({
         "node": views_node(&home_id, conn, &node),
         "parent": parent.map(|p| crate::views::node_summary(&home_id, &p)),
         "children": children.iter().map(|c| crate::views::node_summary(&home_id, c)).collect::<Vec<_>>(),
         "body": parsed.body,
         "runs": runs,
-    }))
+    });
+    if omt_storage::github::marked(&file)?
+        || omt_storage::github::protected(conn, &node.id)?
+        || (node.node_type == NodeType::Subticket && github::file_restricted(ctx.storage, &node)?)
+    {
+        result["executionRestricted"] = Value::Bool(true);
+    }
+    Ok(result)
 }
 
 /// Non-terminal runs holding one node (RunLink projection).
@@ -972,7 +1044,7 @@ fn apply_update(
     // Parent managed-children block refresh when title/status moved.
     if title.is_some() || status.is_some() {
         if let Some(parent_node) = &parent {
-            append_children_block_rewrite(ctx.storage, &mut mutation.files, parent_node)?;
+            append_children_block_rewrite(ctx.storage, &mut mutation, parent_node)?;
         }
     }
     ctx.execute_node(mutation)?;
@@ -1020,34 +1092,27 @@ fn activate_ancestors(ctx: &mut Ctx, child_id: &str) -> Result<()> {
 
 /// Rewrite one node's managed children block as an extra journaled file op.
 fn append_children_block_rewrite(
-    storage: &mut Storage,
-    files: &mut Vec<FileOp>,
+    storage: &Storage,
+    plan: &mut omt_storage::PreparedMutation,
     node: &NodeRow,
 ) -> Result<()> {
-    let entries: Vec<omt_domain::markdown::ChildEntry> =
-        store::children_of(storage.conn(), &node.id)?
-            .iter()
-            .map(|child| omt_domain::markdown::ChildEntry {
-                id: child.id.clone(),
-                title: child.title.clone(),
-                dir_name: omt_domain::markdown::node_dir_name(&child.id, &child.title),
-                node_type: child.node_type.to_string(),
-                status: child.status.to_string(),
-            })
-            .collect();
-    let block = omt_domain::markdown::render_children_entries(&entries);
+    let patch = plan.changes.iter().find_map(|change| match change {
+        DbChange::NodePatch { patch } => Some(patch),
+        _ => None,
+    });
+    let block = storage.render_children_block_with_patch(node, patch)?;
     let raw = storage.files().read_optional(&node.path)?.ok_or_else(|| {
         Problem::with_details(error::IO, "parent file missing", |d| {
             d.insert("path".into(), node.path.clone().into());
         })
     })?;
-    let parsed = omt_domain::markdown::parse_node_file(&raw)?;
+    let parsed = omt_storage::github::parse_for_rewrite(storage.conn(), &raw)?;
     let content = omt_domain::store::serialize_from_row(
         node,
-        None,
+        parsed.attrs.parent.as_deref(),
         &omt_domain::markdown::replace_children_block(&parsed.body, &block),
     );
-    files.push(FileOp::Write {
+    plan.push_file(FileOp::Write {
         path: node.path.clone(),
         before_sha: Some(omt_storage::files::sha256_hex(&raw)),
         after_sha: omt_storage::files::sha256_hex(&content),
@@ -1068,6 +1133,10 @@ fn observe_node_status(
     reported: bool,
 ) -> Result<Vec<RunItemRow>> {
     if archived_change != Some(true) && status_change.is_none() {
+        return Ok(vec![]);
+    }
+    // A manual ticket edit cannot serve as a GitHub worker report.
+    if omt_storage::github::protected(ctx.storage.conn(), node_id)? {
         return Ok(vec![]);
     }
     let advanced = std::cell::RefCell::new(Vec::new());
@@ -1361,6 +1430,7 @@ fn node_move(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     omt_domain::hierarchy::check_self_parent(id, new_parent_id)?;
     omt_domain::hierarchy::check_child_type(&new_parent, node.node_type)?;
     check_descendant_cycle(conn, id, new_parent_id)?;
+    github::guard_move(ctx.storage, &node, &new_parent)?;
     check_idempotency_room(ctx)?;
 
     let old_parent = store::parent_of(conn, id)?;
@@ -1472,6 +1542,7 @@ fn node_execute(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let home_id = ctx.home_id()?.to_string();
     let id = require_str(params, "nodeId")?.to_string();
     let node = require_node(ctx.storage.conn(), &id)?;
+    github::standard_member(ctx.storage, &node)?;
     if node.archived {
         return Err(Problem::with_details(
             error::ARCHIVED_READONLY,
@@ -1536,6 +1607,9 @@ fn home_reindex(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         ));
     }
     let _ = params;
+    // Never import a marker or allocate a node from a partially applied
+    // journal. Recovery is itself a write, so it follows the admin check.
+    ctx.storage.recover_pending()?;
     // Dedicated short-lived connection (reindex::execute wants &mut
     // Connection; the daemon owns this home exclusively so no second
     // writer can race the actor's main handle).
@@ -1581,15 +1655,38 @@ fn run_view_full(ctx: &mut Ctx, home_id: &str, run_id: &str) -> Result<Value> {
     let run = store::get_run(conn, run_id)?.ok_or_else(|| error::not_found_run(run_id))?;
     let items = store::list_run_items(conn, run_id)?;
     let counts = state_counts(conn, run_id)?;
-    let mut item_views = Vec::new();
-    for item in &items {
-        let title = store::get_node(conn, &item.node_id)?.map(|n| n.title);
-        item_views.push(crate::views::run_item_view(home_id, item, title.as_deref()));
-    }
-    Ok(json!({
+    let dedicated = github::work::dedicated_run(conn, run_id)?;
+    // A broken checkout cannot authorize execution, but must not hide a Run
+    // or turn a committed ordinary cancellation into a failed response.
+    let restricted = dedicated
+        || omt_storage::github::protected_run(conn, run_id)?
+        || github::run_files_restricted(ctx.storage, run_id).unwrap_or(true);
+    let titles = conn
+        .prepare("SELECT n.id, n.title FROM run_items i JOIN nodes n ON n.id = i.node_id WHERE i.run_id = ?1")
+        .map_err(store_sql("run titles"))?
+        .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(store_sql("run titles"))?
+        .collect::<rusqlite::Result<BTreeMap<String, String>>>()
+        .map_err(store_sql("run titles"))?;
+    let item_views: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let title = titles.get(&item.node_id).map(String::as_str);
+            crate::views::run_item_view(home_id, item, title)
+        })
+        .collect();
+    let mut result = json!({
         "run": crate::views::run_view(home_id, &run, &counts, &items),
         "items": item_views,
-    }))
+    });
+    if restricted {
+        result["executionRestricted"] = Value::Bool(true);
+        result["canCancel"] = json!(
+            !dedicated
+                && omt_domain::types::run_transition_allowed(run.status, RunStatus::Canceled)
+        );
+    }
+    Ok(result)
 }
 
 fn run_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
@@ -1646,6 +1743,7 @@ fn run_create(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 },
             ));
         }
+        github::standard_member(ctx.storage, &node)?;
     }
 
     // Config merge + concurrency validation (domain decision).
@@ -2116,7 +2214,10 @@ fn run_claim(ctx: &mut Ctx, params: &Value) -> Result<Value> {
     let executor = ctx.auth.actor_namespace.clone();
 
     let now_iso = ctx.now_iso();
-    let (claimed, drained) = store::claim_next_run_item(conn, &run_id, &executor, &now_iso)?;
+    let (claimed, drained) =
+        store::claim_next_run_item(conn, &run_id, &executor, &now_iso, |id| {
+            github::standard_member(ctx.storage, &require_node(conn, id)?)
+        })?;
 
     // Durable item events: drained members first, then the claim (ratified
     // decision 3 ordering).
@@ -2560,6 +2661,7 @@ fn run_add_members(ctx: &mut Ctx, params: &Value) -> Result<Value> {
                 },
             ));
         }
+        github::standard_member(ctx.storage, &node)?;
     }
     let start_position = existing.len() as i64;
     let added_items: Vec<RunItemRow> = node_ids

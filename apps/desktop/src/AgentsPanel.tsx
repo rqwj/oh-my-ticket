@@ -6,8 +6,7 @@
  * kill pid」（§3.2）。
  *
  * run item 统计走 run/get 单 run 拉取（§四：不挂 run/list 全量刷新），
- * 按 runId 缓存避免重复拉取；claimed 判定 =
- * executorActor.endsWith('/exec:<execId>')（嵌套命名空间，KD 定稿）。
+ * 按 homeId 和 runId 缓存；普通执行和 GitHub 单票执行共用 claimedByExec。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { omtCall, type ExecStartOutcome, type StopAllOutcome, type TranscriptEvent } from './bridge'
@@ -24,7 +23,8 @@ import type {
 } from './types'
 import type { HarnessEntry } from './store'
 import { harnessList, takeoverUnsupportedReason } from './store'
-import { claimedCountForExec, danglingBindingsOf, nodeTitlesById } from './store'
+import { claimedByExec, claimedCountForExec, danglingBindingsOf, nodeTitlesById } from './store'
+import { reviewableItems } from './runReview'
 import {
   agentDisplayName,
   ConfirmStopAllButton,
@@ -144,18 +144,8 @@ function groupAgents(agents: AgentRecord[]): {
 }
 
 interface RunStat {
-  done: number
-  failed: number
   items: RunItemView[]
-}
-
-function statsOf(detail: RunDetail): RunStat {
-  const items = detail.items ?? []
-  return {
-    done: items.filter(i => i.state === 'done').length,
-    failed: items.filter(i => i.state === 'failed').length,
-    items,
-  }
+  awaitingReview: RunItemView[]
 }
 
 /** F-TERM-161：统计重扫的定时器周期（与 agents 的 5s 静默轮询同节奏；
@@ -546,11 +536,9 @@ export function AgentsPanel({
   const awaitingItems: Array<{ homeId: string; runId: string; nodeId: string; title?: string }> = []
   for (const [key, stat] of Object.entries(stats)) {
     if (!scanInputs.includesRun(key)) continue
-    for (const item of stat.items) {
-      if (item.state === 'awaiting_confirmation') {
-        const { homeId: homeOfRun, runId } = splitStatKey(key)
-        awaitingItems.push({ homeId: homeOfRun, runId, nodeId: item.nodeId, title: item.title })
-      }
+    for (const item of stat.awaitingReview) {
+      const { homeId: homeOfRun, runId } = splitStatKey(key)
+      awaitingItems.push({ homeId: homeOfRun, runId, nodeId: item.nodeId, title: item.title })
     }
   }
 
@@ -571,6 +559,13 @@ export function AgentsPanel({
   const rejectGateItem = async (homeOfRun: string, runId: string, nodeId: string) => {
     setGateError(null)
     try {
+      // node/update 不经过 Run 守卫。打开弹窗后工作区可能已切换到受限版本。
+      const current = await pull(homeOfRun, runId, true)
+      if (!current) {
+        setGateError('无法核对批次，未打回工单。请刷新后重试。')
+        return
+      }
+      if (!current.awaitingReview.some(item => item.nodeId === nodeId)) return
       await omtCall('node/update', { homeId: homeOfRun, nodeId, changes: { status: 'open' } })
       await pull(homeOfRun, runId, true)
     } catch (err) {
@@ -640,21 +635,23 @@ export function AgentsPanel({
   // 同一签名的轮询复用在途请求，慢响应也能落账。裁决后强制刷新，并挡住
   // 先前的迟到响应，避免把已处理的按钮放回来。
   const pendingPulls = useRef(new Map<string, { signature: string }>())
-  const pull = useCallback(async (homeOfRun: string, runId: string, afterDecision = false) => {
+  const pull = useCallback(async (homeOfRun: string, runId: string, force = false) => {
     const key = statKey(homeOfRun, runId)
     const inputs = scanInputsRef.current
     if (!inputs?.includesRun(key)) return
     const token = { signature: statSigsRef.current[key] }
     const pending = pendingPulls.current.get(key)
-    if (!afterDecision && pending && pending.signature === token.signature) return
+    if (!force && pending && pending.signature === token.signature) return
     pendingPulls.current.set(key, token)
     const current = () => pendingPulls.current.get(key) === token && scanInputsRef.current?.includesRun(key)
     try {
       const detail = await inputs.fetchRun(runId, homeOfRun)
       if (!current()) return
       delete statBackoffRef.current[key]
-      statsRef.current = { ...statsRef.current, [key]: statsOf(detail) }
+      const stat = { items: detail.items ?? [], awaitingReview: reviewableItems(detail, homeOfRun, runId) }
+      statsRef.current = { ...statsRef.current, [key]: stat }
       setStats(statsRef.current)
+      return stat
     } catch {
       if (!current()) return
       // F-TERM-158/165：保留旧统计，清除签名并按 5s→10s→20s… 退避重拉。
@@ -1004,9 +1001,7 @@ export function AgentsPanel({
   const selectedClaimed =
     selectedExec && selectedStat ? claimedCountForExec(selectedStat.items, selectedExec.execId) : null
   // U14：选中 agent 的 run 中待信任门裁决的 item 数（流尾提示条）
-  const selectedAwaiting = selectedStat
-    ? selectedStat.items.filter(i => i.state === 'awaiting_confirmation').length
-    : 0
+  const selectedAwaiting = selectedStat?.awaitingReview.length ?? 0
   if (agents.length === 0) {
     return (
       <div className="agents-empty">
@@ -1074,12 +1069,9 @@ export function AgentsPanel({
     // exec 会丢掉前几次续跑完成的项（F-TERM-175）。别的 agent 的项不计入。
     const myItems =
       exec && stat
-        ? stat.items.filter(i => {
-          if (typeof i.executorActor !== 'string') return false
-          return agent.execs.some(
-            e => e.runId === exec.runId && i.executorActor!.endsWith(`/exec:${e.execId}`),
-          )
-        })
+        ? stat.items.filter(i => agent.execs.some(
+          e => e.runId === exec.runId && claimedByExec(i.executorActor, e.execId),
+        ))
         : []
     const myDone = myItems.filter(i => i.state === 'done').length
     const myFailed = myItems.filter(i => i.state === 'failed').length

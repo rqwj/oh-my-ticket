@@ -95,9 +95,10 @@ fn spawn_daemon(bin: &Path, runtime_dir: &Path) -> Result<omt_client::Descriptor
 }
 
 impl DaemonLink {
-    fn enroll(runtime_dir: &Path, kind: &str, timeout: Duration) -> Result<Self, String> {
-        let descriptor =
-            omt_client::live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
+    fn timed_client(
+        descriptor: &omt_client::Descriptor,
+        timeout: Duration,
+    ) -> Result<omt_client::Client, String> {
         // F-EXEC-10：自行 connect 并先在 socket 上装读写超时，再经 omt_client
         // 公开的 from_stream + enroll 组装连接——`connect_and_enroll` 不带
         // 超时，直接用会被 wedged daemon（accept 但永不回复）挂死。超时装在
@@ -112,7 +113,19 @@ impl DaemonLink {
         stream
             .set_write_timeout(Some(timeout))
             .map_err(|err| format!("set write timeout: {err}"))?;
-        let mut client = omt_client::Client::from_stream(stream);
+        Ok(omt_client::Client::from_stream(stream))
+    }
+
+    pub(crate) fn desktop_client(
+        descriptor: &omt_client::Descriptor,
+    ) -> Result<omt_client::Client, String> {
+        Self::timed_client(descriptor, rpc_timeout())
+    }
+
+    fn enroll(runtime_dir: &Path, kind: &str, timeout: Duration) -> Result<Self, String> {
+        let descriptor =
+            omt_client::live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
+        let mut client = Self::timed_client(&descriptor, timeout)?;
         let options = omt_client::EnrollOptions {
             kind: kind.into(),
             name: Some(format!("omt-exec-{kind}")),
@@ -223,8 +236,29 @@ impl DaemonLink {
         })
     }
 
+    /// An ID may appear at multiple paths after a backup has been restored.
+    pub(crate) fn unique_home_id(&self, home_id: &str) -> bool {
+        self.handshake["homes"].as_array().is_some_and(|homes| {
+            homes
+                .iter()
+                .filter(|home| home["homeId"] == home_id)
+                .count()
+                == 1
+        })
+    }
+
     pub fn principal(&self) -> &str {
         &self.principal
+    }
+
+    /// Keep registered codes and transport phases intact for callers that
+    /// expose structured problems. Legacy executor callbacks still use strings.
+    pub(crate) fn call_problem(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> omt_domain::error::Result<serde_json::Value> {
+        self.client.call(method, params)
     }
 
     pub fn call(
@@ -232,8 +266,7 @@ impl DaemonLink {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        self.client
-            .call(method, params)
+        self.call_problem(method, params)
             .map_err(|p| format!("{} ({})", p.message, p.code))
     }
 }
@@ -359,6 +392,23 @@ pub fn served_homes(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn handshake_identifies_ambiguous_ids_without_a_server_round_trip() {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let link = DaemonLink {
+            client: omt_client::Client::from_stream(stream),
+            principal: "cli:fixture".into(),
+            handshake: serde_json::json!({"homes":[
+                {"homeId":"h_original","path":"/original"},
+                {"homeId":"h_original","path":"/restored"},
+                {"homeId":"h_distinct","path":"/other"}
+            ]}),
+        };
+        assert!(!link.unique_home_id("h_original"));
+        assert!(!link.unique_home_id("h_missing"));
+        assert!(link.unique_home_id("h_distinct"));
+    }
 
     /// F-EXEC-10：wedged daemon（accept UDS 连接但永不回复）不得挂死
     /// DaemonLink——socket 必须带读写超时（生产默认 30s；单测经

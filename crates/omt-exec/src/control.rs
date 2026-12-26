@@ -131,16 +131,57 @@ pub fn active_exec_counts(runtime_dir: &Path) -> ActiveExecCounts {
     try_active_exec_counts(runtime_dir).unwrap_or_default()
 }
 
+// A GitHub shim gives each worker and validator its own group. A lost
+// shim can leave that group alive even after startup marks the agent Failed.
+// Count it once, without granting any authority to signal it.
+fn github_orphan_active(agent: &AgentRecord, exec: &ExecRecord) -> bool {
+    if exec.mode != agents::ExecMode::Headless
+        || !(is_active(agent)
+            || agent.attachment == AgentAttachment::Orphan
+            || exec.kill_reason.as_deref() == Some("orphan")
+            || exec.failure_detail.as_deref() == Some(agents::SHIM_LOST_MARKER))
+        || !exec
+            .exec_id
+            .strip_prefix("exec-gh-")
+            .is_some_and(omt_domain::github::dispatch::valid_attempt_id)
+        || agent.id != layout::new_agent_id(&exec.exec_id)
+    {
+        return false;
+    }
+    let (Some(pid), Some(expected)) = (exec.pid, exec.process_start_id.as_deref()) else {
+        return false;
+    };
+    let Ok(group) = i32::try_from(pid) else {
+        return false;
+    };
+    if group <= 1 || expected.is_empty() {
+        return false;
+    }
+    if let Ok(actual) = crate::executor::process_start_identity(pid) {
+        // A reused leader PID is never an orphan from this execution.
+        return actual == expected;
+    }
+    // Only a gone leader can leave a surviving group behind. An unreadable
+    // identity on a still-present process is not evidence of ownership.
+    // SAFETY: signal zero only probes the recorded PID and group.
+    unsafe {
+        libc::kill(group, 0) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && libc::kill(-group, 0) == 0
+    }
+}
+
 fn try_active_exec_counts(runtime_dir: &Path) -> Result<ActiveExecCounts, String> {
     let mut counts = ActiveExecCounts::default();
     for home_id in layout::home_ids(runtime_dir) {
         let (agents, _) = agents::list_agents(runtime_dir, &home_id)
             .map_err(|err| format!("home {home_id}: {err}"))?;
-        for agent in agents.iter().filter(|a| is_active(a)) {
+        for agent in &agents {
             let Some(exec) = latest_exec(agent) else {
                 continue;
             };
-            if !(shim_alive(exec) || within_launch_grace(exec)) {
+            let active = is_active(agent) && (shim_alive(exec) || within_launch_grace(exec));
+            if !active && !github_orphan_active(agent, exec) {
                 continue;
             }
             if exec.mode == crate::agents::ExecMode::Interactive {
@@ -186,7 +227,16 @@ fn signal_shim(pid: u32) -> Result<(), String> {
 
 /// 停止（幂等）：未知 / 已终态 → Ok；shim 存活 → SIGTERM；shim 已死 → 对账收尾。
 pub fn stop_exec(runtime_dir: &Path, exec_id: &str) -> Result<(), String> {
-    stop_exec_signaled(runtime_dir, exec_id).map(|_| ())
+    generic_stop(runtime_dir, exec_id).map(|_| ())
+}
+
+// The GitHub operator must revoke acceptance in the ledger before signalling.
+// Both desktop bridges and their bulk-stop paths share this guard.
+fn generic_stop(runtime_dir: &Path, exec_id: &str) -> Result<bool, String> {
+    if exec_id.starts_with("exec-gh-") {
+        return Err("请在 GitHub 派工记录中核对并确认停止本次派工".into());
+    }
+    stop_exec_signaled(runtime_dir, exec_id)
 }
 
 /// stop_exec 的内芯：Ok(true) = 已向目标的 shim 发出停止（含 ESRCH 竞态——
@@ -231,7 +281,7 @@ pub struct StopAllOutcome {
 /// 显式暴露「记录损坏、无法安全定位进程」的失败。
 pub fn stop_all(runtime_dir: &Path, home_id: &str) -> Result<StopAllOutcome, String> {
     stop_all_with(runtime_dir, home_id, |exec| {
-        stop_exec_signaled(runtime_dir, &exec.exec_id)
+        generic_stop(runtime_dir, &exec.exec_id)
     })
 }
 
@@ -344,8 +394,13 @@ pub fn reconcile_on_startup(runtime_dir: &Path) -> usize {
         let Ok((agents, _)) = agents::list_agents(runtime_dir, &home_id) else {
             continue;
         };
-        for agent in agents.iter().filter(|a| is_active(a)) {
-            if reconcile_agent(runtime_dir, &home_id, agent) {
+        for agent in &agents {
+            // An orphan may outlive the first reconciliation. Retry on
+            // subsequent startups even after its agent is terminal.
+            for exec in &agent.execs {
+                crate::github::candidate::reconcile(runtime_dir, &home_id, &agent.id, exec);
+            }
+            if is_active(agent) && reconcile_agent(runtime_dir, &home_id, agent) {
                 changed += 1;
             }
         }
@@ -439,6 +494,112 @@ mod tests {
             e.started_at = "1000000000000".into();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn github_capacity_tracks_verified_orphan_through_group_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let exec = "exec-gh-0123456789abcdef01234567";
+        let agent = reg(rt, exec);
+        backdate(rt, &agent, exec);
+        let mut leader = Command::new("/bin/sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        let mut sibling = Command::new("/bin/sleep")
+            .arg("10")
+            .process_group(pid as i32)
+            .spawn()
+            .unwrap();
+        let record = |identity| {
+            update_exec(rt, "h_t", &agent, exec, |e| {
+                e.pid = Some(pid);
+                e.process_start_id = identity;
+            })
+            .unwrap();
+        };
+        record(None);
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
+        record(Some("reused".into()));
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
+        record(Some(crate::executor::process_start_identity(pid).unwrap()));
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        assert_eq!(reconcile_on_startup(rt), 1);
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        sibling.kill().unwrap();
+        sibling.wait().unwrap();
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
+    }
+
+    #[test]
+    fn reconcile_retries_private_github_work_after_orphan_exit() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let exec = "exec-gh-0123456789abcdef01234567";
+        let agent = reg(rt, exec);
+        let dir = layout::agent_dir(rt, "h_t", &agent).unwrap();
+        let work = dir.join(".github-work");
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let mut shim = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let id = crate::executor::process_start_identity(shim.id()).unwrap();
+        let marker = dir.join(format!("{exec}-{}.lock", shim.id()));
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o400)
+            .open(&marker)
+            .unwrap();
+        fs::write(work.join("private"), "candidate").unwrap();
+        fs::write(dir.join("candidate.patch"), "patch").unwrap();
+        update_exec(rt, "h_t", &agent, exec, |e| {
+            e.shim_pid = Some(shim.id());
+            e.shim_start_id = Some(id);
+            e.pid = Some(std::process::id());
+            e.process_start_id =
+                Some(crate::executor::process_start_identity(std::process::id()).unwrap());
+        })
+        .unwrap();
+        shim.kill().unwrap();
+        shim.wait().unwrap();
+        assert_eq!(reconcile_on_startup(rt), 1);
+        assert!(work.join("private").exists(), "the child is still alive");
+        update_exec(rt, "h_t", &agent, exec, |e| {
+            e.pid = Some(shim.id());
+            e.process_start_id = e.shim_start_id.clone();
+        })
+        .unwrap();
+        let held = fs::File::open(&marker).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(work.exists(), "a new child may not be registered yet");
+        drop(held);
+        let elsewhere = dir.join("elsewhere");
+        fs::rename(&work, &elsewhere).unwrap();
+        symlink(&elsewhere, &work).unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(work.is_symlink() && elsewhere.join("private").exists());
+        fs::remove_file(&work).unwrap();
+        fs::rename(&elsewhere, &work).unwrap();
+        assert_eq!(reconcile_on_startup(rt), 0);
+        assert!(
+            !work.exists(),
+            "retry cleanup even after agent reached Failed"
+        );
+        assert_eq!(fs::read(dir.join("candidate.patch")).unwrap(), b"patch");
     }
 
     /// F-EXEC-17：shim 已死、无 exit 行的 exec 被就地落成 Failed（SHIM_LOST），
@@ -588,6 +749,19 @@ mod tests {
             AgentRecordStatus::Starting,
             "可能有别的进程正在拉起，跳过"
         );
+    }
+
+    #[test]
+    fn generic_stop_cannot_signal_a_github_attempt_before_ledger_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let id = "exec-gh-00112233445566778899aabb";
+        reg(rt, id);
+        assert!(stop_exec(rt, id).unwrap_err().contains("GitHub"));
+        let result = stop_all(rt, "h_t").unwrap();
+        assert_eq!(result.signaled_count, 0);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("GitHub"));
     }
 
     #[test]

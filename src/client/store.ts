@@ -112,7 +112,9 @@ export interface RunSummary {
   readonly homeId: string
   readonly title?: string
   readonly status: RunStatus
-  /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
+  readonly executionRestricted?: boolean
+  readonly canCancel?: boolean
+  /** 加入-run picker eligibility (TICKET-0067): unrestricted pending/running/paused. */
   readonly active: boolean
   /** Folds into the 历史 group (TICKET-0068); interrupted stays in the main list. */
   readonly history: boolean

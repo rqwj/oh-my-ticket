@@ -28,6 +28,7 @@
 
 pub mod core;
 pub mod error;
+pub mod github;
 pub mod hierarchy;
 pub mod janitor;
 pub mod markdown;

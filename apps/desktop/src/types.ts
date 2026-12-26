@@ -85,6 +85,8 @@ export interface RunItemView {
 }
 
 export interface RunDetail {
+  executionRestricted?: boolean
+  canCancel?: boolean
   run: RunSummary
   items: RunItemView[]
 }

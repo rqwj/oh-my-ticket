@@ -85,7 +85,7 @@ function RelationChip({ node, onSelect, t }: { node: NodeSummary; onSelect: (id:
 
 /** Run link chip (TICKET-0068): one per non-terminal run holding this ticket. */
 function RunLinkChip({ link, onOpen, t, blockedReason }: { link: DocRunLink; blockedReason?: string; onOpen: (id: string) => void; t: Translate }) {
-  const awaiting = link.itemState === 'awaiting_confirmation'
+  const awaiting = blockedReason === undefined && link.itemState === 'awaiting_confirmation'
   return (
     <button
       type="button"

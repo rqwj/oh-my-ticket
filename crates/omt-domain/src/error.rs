@@ -89,6 +89,18 @@ pub const REINDEX_REQUIRED: &str = "REINDEX_REQUIRED";
 
 // ── structured-details constructors mirroring core.ts throw sites ───────
 
+/// A restored workspace retains its original ID. Neither copy can be
+/// selected by that ID while both are open.
+pub fn ambiguous_home_id() -> Problem {
+    Problem::with_details(
+        CONFLICT,
+        "多个工作区使用相同 ID，请只打开目标工作区后重试",
+        |d| {
+            d.insert("rule".into(), "ambiguous-home-id".into());
+        },
+    )
+}
+
 /// `NOT_FOUND` for one referent: `kind` ∈ node | run | run-item.
 pub fn not_found_node(id: &str) -> Problem {
     Problem::with_details(NOT_FOUND, format!("unknown node: {id}"), |d| {

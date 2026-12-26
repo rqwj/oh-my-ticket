@@ -1,7 +1,7 @@
 /**
  * U1（嵌入式终端计划）app shell：最左侧工作区图标栏 + 内容列。ticket 树
  * 常驻内容列左侧，顶部显示当前工作区的显示名、路径与「⚙ 工作区设置」
- * （R1、R5）；中间区域标签为「详情 | Agents | Runs | 工作区」（R6、R8）。
+ * （R1、R5）；中间区域标签为「详情 | Agents | Runs | GitHub | 工作区」（R6、R8）。
  * 顶栏与右上角的切换弹窗已移除——全局设置从图标栏底部的 ⚙ 进入，占满整
  * 个内容区（R8）。KD4：仅领域概念与状态色语义与 DSH 表面对齐。
  *
@@ -20,6 +20,7 @@ import type { WorkspaceSessionCount } from './bridge'
 import { TreePanel } from './TreePanel'
 import { DetailPanel } from './DetailPanel'
 import { RunsPanel } from './RunsPanel'
+import { GitHubPanel } from './GitHubPanel'
 import { SettingsPanel } from './SettingsPanel'
 import { AgentsPanel } from './AgentsPanel'
 import { LeaseNoticeBanner } from './agentUi'
@@ -27,7 +28,7 @@ import { ExecutionDialog } from './ExecutionDialog'
 import type { ExecStartOutcome } from './bridge'
 import './styles.css'
 
-type TicketTab = 'detail' | 'agents' | 'runs' | 'workspace'
+type TicketTab = 'detail' | 'agents' | 'runs' | 'github' | 'workspace'
 
 const TREE_WIDTH_KEY = 'omt-desktop-tree-width'
 // 无绑定的稳定空表：每渲染新建 `{}` 会击穿下游 views memo（U7 评审修复）
@@ -49,6 +50,11 @@ export function App() {
   const store = useTreeStore()
   const { state } = store
   const [ticketTab, setTicketTab] = useState<TicketTab>('detail')
+  const [githubEntry, setGitHubEntry] = useState<'links' | 'history'>()
+  function openGitHub(entry?: 'links' | 'history') {
+    setGitHubEntry(entry)
+    setTicketTab('github')
+  }
   // U1/R8：全局设置由图标栏底部 ⚙ 进入，占满内容区（关闭回到原标签）
   const [settingsOpen, setSettingsOpen] = useState(false)
   // 添加弹窗由 App 托管：图标栏「＋」与空状态的「添加工作区」共用入口
@@ -334,6 +340,12 @@ export function App() {
                 >
                   Runs
                 </button>
+                {state.activeHome && <button
+                  className={`inner-tab${ticketTab === 'github' ? ' active' : ''}`}
+                  onClick={() => openGitHub()}
+                >
+                  GitHub
+                </button>}
                 <button
                   className={`inner-tab${ticketTab === 'workspace' ? ' active' : ''}`}
                   onClick={openWorkspaceSettings}
@@ -351,6 +363,7 @@ export function App() {
                       onSelect={store.selectNode}
                       onChanged={() => state.activeHome && void store.refreshNodes(state.activeHome)}
                       onDispatch={openDispatch}
+                      onGitHub={() => openGitHub('links')}
                     />
                   )}
                   {!state.selectedId && <p className="empty-hint">从左侧选择一个 ticket</p>}
@@ -410,8 +423,24 @@ export function App() {
                   />
                 </>
               )}
+              {ticketTab === 'github' && state.activeHome && (
+                <GitHubPanel
+                  home={state.activeHome}
+                  openAt={githubEntry}
+                  selectedId={state.selectedId ?? undefined}
+                  onChanged={() => {
+                    if (!state.activeHome) return
+                    void store.refreshNodes(state.activeHome)
+                    void store.refreshRuns(state.activeHome)
+                    void store.refreshAgents()
+                  }}
+                  openTicket={id => { store.selectNode(id); setTicketTab('detail') }}
+                />
+              )}
               {ticketTab === 'runs' && state.activeHome && (
                 <RunsPanel
+                  key={state.activeHome.homeId}
+                  onGitHub={() => openGitHub('history')}
                   home={state.activeHome}
                   runs={state.runs}
                   fetchRun={store.fetchRun}

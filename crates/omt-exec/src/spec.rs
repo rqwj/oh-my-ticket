@@ -20,6 +20,8 @@ pub const SPEC_SCHEMA_VERSION: u32 = 2;
 pub enum LaunchMode {
     #[default]
     Headless,
+    /// Dedicated one-shot dispatch. Requires a proof over the launch pipe.
+    GitHub,
     Interactive {
         cols: u16,
         rows: u16,
@@ -30,7 +32,7 @@ impl LaunchMode {
     /// ExecRecord 的记录形态（不带尺寸）。
     pub fn exec_mode(self) -> crate::agents::ExecMode {
         match self {
-            LaunchMode::Headless => crate::agents::ExecMode::Headless,
+            LaunchMode::Headless | LaunchMode::GitHub => crate::agents::ExecMode::Headless,
             LaunchMode::Interactive { .. } => crate::agents::ExecMode::Interactive,
         }
     }

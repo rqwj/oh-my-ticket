@@ -7,16 +7,17 @@ import { Agents, Launch, Runs } from './Activity'
 import { Icon, type IconName } from './Icon'
 import { Settings } from './Settings'
 import { Tickets } from './Tickets'
+import { GitHub } from './GitHub'
 import { createStore, homeName, type Page, type Store } from './store'
 import { Button, caption, Empty, Field, ink, muted, row, rule, title } from './ui'
 
-const pages: Page[] = ['工单', '运行批次', 'Agents', '设置']
-const icons: Record<Page, IconName> = {
-  工单: 'tickets',
-  运行批次: 'runs',
-  Agents: 'agents',
-  设置: 'settings',
-}
+const pages: { page: Page; icon: IconName; testID: string }[] = [
+  { page: '工单', icon: 'tickets', testID: 'nav-0' },
+  { page: '运行批次', icon: 'runs', testID: 'nav-1' },
+  { page: 'Agents', icon: 'agents', testID: 'nav-2' },
+  { page: 'GitHub', icon: 'branch', testID: 'nav-github' },
+  { page: '设置', icon: 'settings', testID: 'nav-3' },
+]
 
 function Sidebar(props: { s: Store }) {
   const s = props.s
@@ -28,10 +29,10 @@ function Sidebar(props: { s: Store }) {
         <Image testID="app-logo" src={logo} style={{ width: 36, height: 36 }} />
         <Text style={{ fontSize: 16, fontWeight: 700, color: '#ffffff' }}>Oh My Ticket</Text>
       </View>
-      {pages.map((page, i) => (
+      {pages.map(({ page, icon, testID }) => (
         <View
           role="button"
-          testID={'nav-' + i}
+          testID={testID}
           onPress={() => s.act(() => s.navigate(page))}
           style={{
             ...row,
@@ -44,7 +45,7 @@ function Sidebar(props: { s: Store }) {
           }}
           hoverStyle={{ backgroundColor: '#263c4d' }}
         >
-          <Icon name={icons[page]} size={20} color={s.page() === page ? theme().bright : '#a1b5c6'} />
+          <Icon name={icon} size={20} color={s.page() === page ? theme().bright : '#a1b5c6'} />
           <Text style={{ color: s.page() === page ? '#ffffff' : '#c0cdd9', fontWeight: 600, fontSize: 14 }}>
             {page}
           </Text>
@@ -167,11 +168,11 @@ export function Desktop(p: { call: Call }) {
             <Text style={{ ...caption, color: theme().accent }}>临时演示 · Pi 为模拟工具</Text>
           )}
           {s.busy() && <Text style={{ ...caption, color: theme().accent }}>处理中…</Text>}
-          <Button
+          {s.page() !== 'GitHub' && <Button
             label="刷新"
             disabled={s.busy() || !!s.editor() || !!s.terminal()}
             on={() => s.act(s.home() ? s.refresh : () => s.connect())}
-          />
+          />}
           {s.page() === '工单' && (
             <Button
               label="＋ 新建"
@@ -250,6 +251,8 @@ export function Desktop(p: { call: Call }) {
           <Runs s={s} />
         ) : s.page() === 'Agents' ? (
           <Agents s={s} />
+        ) : s.page() === 'GitHub' ? (
+          <GitHub s={s} call={p.call} />
         ) : s.settings() ? (
           <Settings s={s} />
         ) : (

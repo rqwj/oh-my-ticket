@@ -867,6 +867,7 @@ pub fn claim_next_run_item(
     run_id: &str,
     executor_session_id: &str,
     now: &str,
+    validate_member: impl FnOnce(&str) -> Result<()>,
 ) -> Result<(Option<RunItemRow>, Vec<RunItemRow>)> {
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(sql_err("claim begin"))?;
@@ -904,6 +905,7 @@ pub fn claim_next_run_item(
         let claimed = match next {
             None => None,
             Some(node_id) => {
+                validate_member(&node_id)?;
                 conn.execute(
                     "UPDATE run_items SET state = 'running', executor_session_id = ?1, started_at = COALESCE(started_at, ?2)
                      WHERE run_id = ?3 AND node_id = ?4 AND state = 'pending'",
@@ -949,7 +951,8 @@ pub fn rebuild(
         }
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         reset_counters(conn, &ids)?;
-        set_meta(conn, "schema_version", &KNOWN_SCHEMA_VERSION.to_string())?;
+        let version = get_user_version(conn)?.max(KNOWN_SCHEMA_VERSION);
+        set_meta(conn, "schema_version", &version.to_string())?;
         let _ = now_iso;
         Ok(())
     })();

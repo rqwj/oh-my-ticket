@@ -42,6 +42,11 @@ beforeEach(() => {
   })
 })
 
+const homes = [
+  { homeId: 'h1', kind: 'workspace', path: '/tmp/alpha/.omt' },
+  { homeId: 'h2', kind: 'workspace', path: '/tmp/beta/.omt' },
+]
+
 describe('U1：图标栏布局与全局设置', () => {
   it('切换工作区后旧的信任门弹窗消失，迟到的外部 run 也不能恢复裁决入口', async () => {
     const { App } = await import('../src/App')
@@ -54,12 +59,7 @@ describe('U1：图标栏布局与全局设置', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: {
       method?: string; params?: { homeId?: string; runId?: string }
     }) => {
-      if (cmd === 'daemon_homes') return {
-        homes: [
-          { homeId: 'h1', kind: 'workspace', path: '/tmp/alpha/.omt' },
-          { homeId: 'h2', kind: 'workspace', path: '/tmp/beta/.omt' },
-        ],
-      }
+      if (cmd === 'daemon_homes') return { homes }
       if (args?.method === 'run/list' && args.params?.homeId === 'h1') {
         return { runs: ['first', 'late'].map(runId => ({ runId, status: 'running' })) }
       }
@@ -78,6 +78,65 @@ describe('U1：图标栏布局与全局设置', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
     await act(async () => { resolveLate(approval('late')) })
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('工作区使用相同 run 编号时，切换后清除旧 GitHub 详情，迟到的详情也不能恢复派工入口', async () => {
+    const { App } = await import('../src/App')
+    let resolveLate!: (detail: unknown) => void
+    const late = new Promise(resolve => { resolveLate = resolve })
+    const run = { runId: 'RUN-1', status: 'running' }
+    const detail = (title: string, executionRestricted: boolean) => ({
+      run, executionRestricted,
+      items: [{ nodeId: 'T-1', title, state: 'running', attempts: 1 }],
+    })
+    const alphaDetail = vi.fn().mockResolvedValueOnce(detail('甲的私有工单', true)).mockReturnValue(late)
+    invokeMock.mockImplementation(async (cmd: string, args?: { method?: string; params?: { homeId?: string } }) => {
+      if (cmd === 'daemon_homes') return { homes }
+      const alpha = args?.params?.homeId === 'h1'
+      if (args?.method === 'run/list') return { runs: [{ ...run, title: alpha ? '批次甲' : '批次乙' }] }
+      if (args?.method === 'run/get') {
+        return alpha ? alphaDetail() : detail('乙的普通工单', false)
+      }
+      return {}
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByText('Runs'))
+    fireEvent.click(await screen.findByText('批次甲'))
+    await screen.findByText('甲的私有工单')
+    expect(screen.getByText('查看 GitHub 派工记录')).toBeTruthy()
+    fireEvent.click(screen.getByText('批次甲'))
+    expect(alphaDetail).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'beta' }))
+    const betaRun = await screen.findByText('批次乙')
+    expect.soft(screen.queryByText('甲的私有工单')).toBeNull()
+    expect.soft(screen.queryByText('查看 GitHub 派工记录')).toBeNull()
+    fireEvent.click(betaRun)
+    await screen.findByText('乙的普通工单')
+    await act(async () => { resolveLate(detail('甲的迟到工单', true)) })
+    expect.soft(screen.queryByText('乙的普通工单')).toBeTruthy()
+    expect.soft(screen.queryByText('甲的迟到工单')).toBeNull()
+    expect.soft(screen.queryByText('查看 GitHub 派工记录')).toBeNull()
+  })
+
+  it('切换到没有 run 的工作区后，旧工作区迟到的 run/list 不得显示旧批次', async () => {
+    const { App } = await import('../src/App')
+    let resolveList!: (response: unknown) => void
+    const late = new Promise(resolve => { resolveList = resolve })
+    invokeMock.mockImplementation(async (cmd: string, args?: { method?: string; params?: { homeId?: string } }) => {
+      if (cmd === 'daemon_homes') return { homes }
+      if (args?.method === 'run/list') return args.params?.homeId === 'h1' ? late : { runs: [] }
+      return {}
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByText('Runs'))
+    const beta = await screen.findByRole('button', { name: 'beta' })
+    expect(invokeMock).toHaveBeenCalledWith('omt_call', { method: 'run/list', params: { homeId: 'h1' } })
+    fireEvent.click(beta)
+    await waitFor(() => expect(beta.getAttribute('aria-current')).toBe('true'))
+    await act(async () => { resolveList({ runs: [{ runId: 'RUN-1', title: '批次甲', status: 'running' }] }) })
+    expect(screen.queryByText('批次甲')).toBeNull()
+    expect(screen.getByText('当前 home 无 run')).toBeTruthy()
   })
 
   it('树与 splitter 在详情/Agents/Runs/工作区各标签下常驻；⚙ 全局设置占满内容区，关闭恢复', async () => {

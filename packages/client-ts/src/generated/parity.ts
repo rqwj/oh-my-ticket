@@ -9,9 +9,9 @@ export type ActionName = string;
 export interface ActionParityEntry {
   action: ActionName;
   /**
-   * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop.
+   * Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop. Local operator actions require an explicit home and a top-level CLI or desktop principal.
    */
-  classification: "agent_available" | "adapter_only" | "human_administrative";
+  classification: "agent_available" | "adapter_only" | "human_administrative" | "local_operator";
   summary: string;
   /**
    * Protocol version that introduced the action.
@@ -33,11 +33,20 @@ export interface ActionParityMatrix {
 }
 
 export interface SeedActionParityMatrix {
-  revision: 1;
+  revision: 3;
   /**
-   * @minItems 24
+   * @minItems 33
    */
   entries: [
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
+    ActionParityEntry,
     ActionParityEntry,
     ActionParityEntry,
     ActionParityEntry,

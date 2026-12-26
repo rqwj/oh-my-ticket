@@ -365,6 +365,11 @@ pub enum DbChange {
         key: String,
         value: String,
     },
+    GithubBinding {
+        node_id: String,
+        previous: Option<String>,
+        binding: Option<Box<crate::github::Binding>>,
+    },
     CounterBump {
         prefix: String,
     },
@@ -715,6 +720,20 @@ impl Storage {
             return Err(canceled_problem(&mutation.command_id, "before-journal"));
         }
 
+        // An unindexed checkout can occupy a freshly allocated path even
+        // before GitHub support has been enabled on this home.
+        for op in &mutation.files {
+            if let FileOp::Write {
+                path,
+                before_sha: None,
+                ..
+            } = op
+            {
+                self.files.check_create_target(path, None)?;
+            }
+        }
+        let prepared = crate::github::prepare(self, mutation)?;
+        let mutation = prepared.as_ref();
         // Phase PREPARED — durable BEFORE any file is touched.
         self.journal_insert(mutation)?;
 
@@ -818,7 +837,11 @@ impl Storage {
                         index,
                         phase: crate::fault::FilePhase::RenameOver,
                     })?;
-                    self.files.promote_staged(&tmp, path)?;
+                    if before_sha.is_none() {
+                        self.files.promote_new(&tmp, path)?;
+                    } else {
+                        self.files.promote_staged(&tmp, path)?;
+                    }
                     self.gun.check(Step::FileOp {
                         index,
                         phase: crate::fault::FilePhase::FsyncParentDir,
@@ -1028,6 +1051,13 @@ pub(crate) fn apply_db_changes(tx: &Connection, changes: &[DbChange]) -> Result<
             DbChange::MetaSet { key, value } => {
                 store::set_meta(tx, key, value)?;
             }
+            DbChange::GithubBinding {
+                node_id,
+                previous,
+                binding,
+            } => {
+                crate::github::apply_change(tx, node_id, previous.as_deref(), binding.as_deref())?;
+            }
             DbChange::CounterBump { prefix } => {
                 store::bump_counter(tx, prefix)?;
             }
@@ -1156,7 +1186,19 @@ impl Storage {
         });
 
         if let Some(parent_node) = parent {
-            let block = self.render_children_block_for(parent_node)?;
+            // The new edge is not visible until finalize. Append after the
+            // highest ordinal, including when earlier siblings moved away.
+            let ord = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(ord) + 1, 0) FROM edges WHERE parent_id = ?1",
+                    [&parent_node.id],
+                    |row| row.get(0),
+                )
+                .map_err(store::sql_err("create child order"))?;
+            let mut children = store::children_of(&self.conn, &parent_node.id)?;
+            children.push(node.clone());
+            let block = Self::render_children(children, None);
             let Some(existing) = self.files.read_optional(&parent_node.path)? else {
                 return Err(Problem::with_details(
                     error::IO,
@@ -1166,16 +1208,16 @@ impl Storage {
                     },
                 ));
             };
-            let parsed = markdown::parse_node_file(&existing)?;
+            let parsed = crate::github::parse_for_rewrite(&self.conn, &existing)?;
             let new_body = markdown::replace_children_block(&parsed.body, &block);
-            let parent_content = serialize_from_row(parent_node, None, &new_body);
+            let parent_content =
+                serialize_from_row(parent_node, parsed.attrs.parent.as_deref(), &new_body);
             plan.push_file(FileOp::Write {
                 path: parent_node.path.clone(),
                 before_sha: Some(crate::files::sha256_hex(&existing)),
                 after_sha: crate::files::sha256_hex(&parent_content),
                 content: parent_content,
             });
-            let ord = store::children_of(&self.conn, &parent_node.id)?.len() as i64;
             plan.push_change(DbChange::EdgeInsert {
                 parent_id: parent_node.id.clone(),
                 child_id: node.id.clone(),
@@ -1251,7 +1293,7 @@ impl Storage {
                 },
             ));
         };
-        let parsed = markdown::parse_node_file(raw_existing)?;
+        let parsed = crate::github::parse_for_rewrite(&self.conn, raw_existing)?;
         let mut body = parsed.body;
         if let Some(replacement) = &replace_body {
             body = replacement.clone();
@@ -1356,7 +1398,7 @@ impl Storage {
                 },
             ));
         };
-        let parsed = markdown::parse_node_file(raw_existing)?;
+        let parsed = crate::github::parse_for_rewrite(&self.conn, raw_existing)?;
         let mut root_after = moved_before.clone();
         root_after.path = new_path.clone();
         root_after.updated_at = now.clone();
@@ -1385,7 +1427,7 @@ impl Storage {
                             },
                         )
                     })?;
-                let parsed_old = markdown::parse_node_file(&raw)?;
+                let parsed_old = crate::github::parse_for_rewrite(&self.conn, &raw)?;
                 let content = serialize_from_row(
                     old_parent_node,
                     None,
@@ -1406,7 +1448,7 @@ impl Storage {
                     d.insert("path".into(), new_parent.path.clone().into());
                 })
             })?;
-            let parsed_new = markdown::parse_node_file(&raw)?;
+            let parsed_new = crate::github::parse_for_rewrite(&self.conn, &raw)?;
             let content = serialize_from_row(
                 new_parent,
                 None,
@@ -1569,19 +1611,46 @@ impl Storage {
     }
 
     /// Render the managed children block of one node from live edges.
-    fn render_children_block_for(&self, node: &NodeRow) -> Result<String> {
+    pub fn render_children_block_for(&self, node: &NodeRow) -> Result<String> {
+        self.render_children_block_with_patch(node, None)
+    }
+
+    /// A parent rewrite is staged before its child's row update commits.
+    /// Overlay the pending label and status, keeping the actual directory.
+    pub fn render_children_block_with_patch(
+        &self,
+        node: &NodeRow,
+        patch: Option<&NodePatch>,
+    ) -> Result<String> {
         let children = store::children_of(&self.conn, &node.id)?;
+        Ok(Self::render_children(children, patch))
+    }
+
+    fn render_children(children: Vec<NodeRow>, patch: Option<&NodePatch>) -> String {
         let entries: Vec<markdown::ChildEntry> = children
-            .iter()
-            .map(|child| markdown::ChildEntry {
-                id: child.id.clone(),
-                title: child.title.clone(),
-                dir_name: markdown::node_dir_name(&child.id, &child.title),
-                node_type: child.node_type.to_string(),
-                status: child.status.to_string(),
+            .into_iter()
+            .map(|child| {
+                let pending = patch.filter(|p| p.id == child.id);
+                let dir_name = child
+                    .path
+                    .rsplit('/')
+                    .nth(1)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| markdown::node_dir_name(&child.id, &child.title));
+                markdown::ChildEntry {
+                    id: child.id,
+                    title: pending
+                        .and_then(|p| p.set_title.clone())
+                        .unwrap_or(child.title),
+                    dir_name,
+                    node_type: child.node_type.to_string(),
+                    status: pending
+                        .and_then(|p| p.set_status.clone())
+                        .unwrap_or_else(|| child.status.to_string()),
+                }
             })
             .collect();
-        Ok(markdown::render_children_entries(&entries))
+        markdown::render_children_entries(&entries)
     }
 }
 

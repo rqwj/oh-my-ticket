@@ -559,6 +559,226 @@ fn run_control_retry_requires_node_id_at_schema_level() {
     );
 }
 
+// ── GitHub operation-specific request fields ──────────────────────────────
+
+fn issue_source() -> Value {
+    json!({
+        "repositoryId": "12", "issueId": "34", "repository": "org/repo", "number": 7,
+        "open": true, "ready": true, "private": false, "contentHash": "a".repeat(64)
+    })
+}
+
+fn assert_required_fields(
+    validator: &jsonschema::Validator,
+    request: &Value,
+    label: &str,
+    fields: &[&str],
+) {
+    assert_valid(validator, request, label);
+    for field in fields {
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(*field).unwrap();
+        assert_invalid(validator, &missing, &format!("{label} without {field}"));
+    }
+}
+
+#[test]
+fn github_link_requires_source_and_reviewed_ticket_fields() {
+    let link = validator_for(&registry(), "commands.schema.json#/$defs/GitHubLinkParams");
+    let create = json!({
+        "homeId": HOME, "action": "create", "projectRevision": "rev", "source": issue_source()
+    });
+    assert_required_fields(&link, &create, "create", &["source", "projectRevision"]);
+    serde_json::from_value::<omt_contracts::GitHubLinkParams>(create.clone()).unwrap();
+    let mut missing = create.clone();
+    missing.as_object_mut().unwrap().remove("source");
+    assert!(serde_json::from_value::<omt_contracts::GitHubLinkParams>(missing).is_err());
+
+    let mut localize = create.clone();
+    localize["nodeId"] = json!("TICKET-0002");
+    assert_invalid(&link, &localize, "create targeting an existing ticket");
+    localize["expectedRevision"] = json!(2);
+    localize["action"] = json!("localize");
+    localize["title"] = json!("New task");
+    localize["body"] = json!("New instructions");
+    localize["expectedFileSha256"] = json!("d".repeat(64));
+    assert_required_fields(
+        &link,
+        &localize,
+        "localize",
+        &[
+            "source",
+            "nodeId",
+            "expectedRevision",
+            "title",
+            "body",
+            "expectedFileSha256",
+        ],
+    );
+    for (key, value) in [
+        ("expectedRevision", json!(-1)),
+        ("expectedFileSha256", json!("d".repeat(63))),
+        ("title", json!("  ")),
+        ("body", json!("\n\t")),
+    ] {
+        let mut bad = localize.clone();
+        bad[key] = value;
+        assert_invalid(&link, &bad, &format!("invalid localize {key}"));
+    }
+
+    for action in ["create", "attach", "accept", "unlink"] {
+        let mut request = create.clone();
+        request["action"] = json!(action);
+        if action == "create" {
+            request["parentId"] = json!("STORY-0001");
+            assert_valid(&link, &request, "create under selected parent");
+        } else {
+            request["nodeId"] = localize["nodeId"].clone();
+            request["expectedRevision"] = localize["expectedRevision"].clone();
+            assert_required_fields(
+                &link,
+                &request,
+                action,
+                &["source", "nodeId", "expectedRevision"],
+            );
+        }
+        for key in ["title", "body", "expectedFileSha256"] {
+            let mut unexpected = request.clone();
+            unexpected[key] = localize[key].clone();
+            assert_invalid(&link, &unexpected, &format!("{action} with {key}"));
+        }
+    }
+}
+
+#[test]
+fn github_sync_distinguishes_empty_snapshot_from_missing_observations() {
+    let sync = validator_for(&registry(), "commands.schema.json#/$defs/GitHubSyncParams");
+    let mut request = json!({
+        "homeId": HOME, "repositoryId": "12", "projectRevision": "rev", "mode": "unavailable"
+    });
+    assert_valid(&sync, &request, "supervisor unavailable");
+    request["sources"] = json!([]);
+    assert_valid(&sync, &request, "operator unavailable");
+    request["mode"] = json!("complete");
+    assert_required_fields(&sync, &request, "empty snapshot", &["sources"]);
+    request["mode"] = json!("observe");
+    assert_invalid(&sync, &request, "empty observation");
+    request["sources"] = json!([issue_source()]);
+    assert_required_fields(&sync, &request, "observe", &["sources", "projectRevision"]);
+    request["sources"] = Value::Array(vec![issue_source(); 10_001]);
+    assert!(!sync.is_valid(&request), "too many observations");
+}
+
+#[test]
+fn github_plan_requires_target_for_ticket_entry() {
+    let plan = validator_for(&registry(), "commands.schema.json#/$defs/GitHubPlanParams");
+    let mut request = json!({
+        "homeId": HOME, "projectRevision": "rev", "entry": "inbox", "source": issue_source(),
+        "spec": {"goal": "Fix typo", "paths": ["text.md"], "check": "test.sh", "maxDurationSec": 60},
+        "base": "b".repeat(40), "policyHash": "c".repeat(64)
+    });
+    assert_valid(&plan, &request, "inbox entry");
+    request["nodeId"] = json!("TICKET-0002");
+    assert_valid(&plan, &request, "linked inbox entry");
+    request["entry"] = json!("ticket");
+    assert_required_fields(
+        &plan,
+        &request,
+        "ticket entry",
+        &["nodeId", "projectRevision"],
+    );
+}
+
+#[test]
+fn github_attempt_distinguishes_operator_actions_and_protected_receipts() {
+    let attempt = validator_for(
+        &registry(),
+        "commands.schema.json#/$defs/GitHubAttemptParams",
+    );
+    let mut request = json!({"homeId": HOME, "attemptId": "a".repeat(24)});
+    for action in ["stop", "unknown"] {
+        request["action"] = json!(action);
+        assert_required_fields(&attempt, &request, action, &["attemptId"]);
+    }
+    request["proof"] = json!("d".repeat(64));
+    for action in ["check", "stopped", "failed"] {
+        request["action"] = json!(action);
+        assert_required_fields(&attempt, &request, action, &["proof", "attemptId"]);
+    }
+    request["action"] = json!("failed");
+    request["reason"] = json!("launchFailed");
+    assert_required_fields(&attempt, &request, "desktop launch failure", &["proof"]);
+    request["proof"] = json!("d".repeat(63));
+    assert_invalid(&attempt, &request, "truncated failure proof");
+}
+
+#[test]
+fn github_attempt_requires_freshness_and_action_specific_evidence() {
+    let attempt = validator_for(
+        &registry(),
+        "commands.schema.json#/$defs/GitHubAttemptParams",
+    );
+    for action in ["claim", "report", "verify"] {
+        let mut request = json!({
+            "homeId": HOME, "attemptId": "a".repeat(24), "action": action, "proof": "d".repeat(64),
+            "source": issue_source(), "base": "b".repeat(40), "policyHash": "c".repeat(64)
+        });
+        if action == "report" {
+            request["candidateHash"] = json!("e".repeat(64));
+            assert_required_fields(&attempt, &request, action, &["candidateHash"]);
+        } else if action == "verify" {
+            request["evidence"] = json!({
+                "attemptId": request["attemptId"], "base": request["base"],
+                "candidateHash": "e".repeat(64), "check": "test.sh", "exitCode": 1
+            });
+            assert_required_fields(&attempt, &request, action, &["evidence"]);
+        }
+        assert_required_fields(
+            &attempt,
+            &request,
+            action,
+            &["attemptId", "proof", "source", "base", "policyHash"],
+        );
+        for pointer in ["/policyHash", "/candidateHash", "/evidence/candidateHash"] {
+            let mut bad = request.clone();
+            if let Some(digest) = bad.pointer_mut(pointer) {
+                *digest = json!("c".repeat(40));
+                assert_invalid(&attempt, &bad, &format!("short {action} digest {pointer}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn github_targeted_lookup_requires_preview_identity_alone() {
+    let state = validator_for(&registry(), "commands.schema.json#/$defs/GitHubStateParams");
+    let mut request = json!({"homeId": HOME, "previewId": "a".repeat(24), "lookupOnly": true});
+    assert_required_fields(&state, &request, "targeted lookup", &["previewId"]);
+    request["source"] = issue_source();
+    assert_invalid(&state, &request, "targeted lookup with source");
+    request["lookupOnly"] = json!(false);
+    assert_valid(&state, &request, "full state with source");
+}
+
+#[test]
+fn github_link_lookup_keeps_reference_and_attempt_queries_separate() {
+    let state = validator_for(&registry(), "commands.schema.json#/$defs/GitHubStateParams");
+    let mut request = json!({"homeId": HOME, "linkLookup": {
+        "reference": {"repository":"acme/app","number":42}, "nodeId":"TICKET-0001"
+    }});
+    assert_valid(&state, &request, "preview by reference and selected node");
+    request["linkLookup"]["reference"]["number"] = json!(0);
+    assert_invalid(&state, &request, "invalid issue number");
+    request["linkLookup"] = json!({});
+    request["source"] = issue_source();
+    assert_valid(&state, &request, "match by source");
+    request["previewId"] = json!("a".repeat(24));
+    assert_invalid(&state, &request, "link lookup with preview ID");
+    request.as_object_mut().unwrap().remove("previewId");
+    request["lookupOnly"] = json!(false);
+    assert_invalid(&state, &request, "multiple lookup modes");
+}
+
 // ── handshake + capabilities ──────────────────────────────────────────────
 
 #[test]
@@ -678,6 +898,16 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     ];
     let expected_human: &[&str] = &["home/reindex"];
 
+    let expected_operator: &[&str] = &[
+        "github/state",
+        "github/configure",
+        "github/link",
+        "github/sync",
+        "github/plan",
+        "github/discard",
+        "github/confirm",
+        "github/attempt",
+    ];
     let mut seen = BTreeMap::new();
     for entry in entries {
         let action = entry["action"].as_str().expect("action name");
@@ -685,14 +915,14 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
         assert!(
             matches!(
                 class,
-                "agent_available" | "adapter_only" | "human_administrative"
+                "agent_available" | "adapter_only" | "human_administrative" | "local_operator"
             ),
             "classification outside the R22 enum: {class}"
         );
         assert_eq!(entry["since"], "v1", "seed entries all land in v1");
         seen.insert(action.to_string(), class.to_string());
     }
-    assert_eq!(entries.len(), 26, "seed matrix covers all v1 methods");
+    assert_eq!(entries.len(), 34, "seed matrix covers all v1 methods");
 
     for action in expected_agent {
         assert_eq!(seen[*action], "agent_available", "{action}");
@@ -700,16 +930,20 @@ fn parity_matrix_seed_covers_whole_vocabulary() {
     for action in expected_adapter {
         assert_eq!(seen[*action], "adapter_only", "{action}");
     }
+    for action in expected_operator {
+        assert_eq!(seen[*action], "local_operator", "{action}");
+    }
     for action in expected_human {
         assert_eq!(seen[*action], "human_administrative", "{action}");
     }
-    assert_eq!(seen.len(), 26, "no duplicate actions in the matrix");
+    assert_eq!(seen.len(), 34, "no duplicate actions in the matrix");
 
-    // The classification enum itself is the R22 three-way split.
+    // GitHub actions remain disjoint from administrative and agent actions.
     let reg = registry();
     let parity = validator_for(&reg, "common.schema.json#/$defs/ActionParity");
     assert_valid(&parity, &json!("agent_available"), "enum value 1");
-    assert_invalid(&parity, &json!("sometimes"), "no fourth class");
+    assert_valid(&parity, &json!("local_operator"), "local operator");
+    assert_invalid(&parity, &json!("sometimes"), "unknown class");
 }
 
 // ── local tool family (subproject 2, Q-11) ───────────────────────────────
@@ -748,6 +982,30 @@ fn local_tool_matrix_is_disjoint_from_daemon_actions() {
 #[test]
 fn every_documented_method_has_params_and_result_defs() {
     let methods: &[(&str, &str, &str)] = &[
+        ("github/state", "GitHubStateParams", "GitHubStateResult"),
+        (
+            "github/configure",
+            "GitHubConfigureParams",
+            "GitHubConfigureResult",
+        ),
+        ("github/link", "GitHubLinkParams", "GitHubLinkResult"),
+        ("github/sync", "GitHubSyncParams", "GitHubSyncResult"),
+        ("github/plan", "GitHubPlanParams", "GitHubPlanResult"),
+        (
+            "github/discard",
+            "GitHubDiscardParams",
+            "GitHubDiscardResult",
+        ),
+        (
+            "github/confirm",
+            "GitHubConfirmParams",
+            "GitHubConfirmResult",
+        ),
+        (
+            "github/attempt",
+            "GitHubAttemptParams",
+            "GitHubAttemptResult",
+        ),
         ("node/create", "CreateNodeParams", "CreateNodeResult"),
         ("node/get", "GetNodeParams", "GetNodeResult"),
         ("node/list", "ListNodeParams", "ListNodeResult"),

@@ -1,5 +1,5 @@
 //! Private stdin/stdout bridge for the NSH desktop. One process per window,
-//! one ordered session. Read-only model listings may reply out of order.
+//! one ordered daemon session. Model and GitHub replies use request IDs.
 //! No listening socket or credentials in the UI.
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -15,12 +15,36 @@ use serde_json::{json, Value};
 #[path = "../../../apps/desktop/src-tauri/src/daemon.rs"]
 pub mod daemon;
 mod execution;
+#[path = "../../../apps/desktop/src-tauri/src/github.rs"]
+mod github;
 mod preferences;
 mod terminal;
 mod transcript;
 
 type Reply = Result<Value, String>;
 type ModelRequest = (u64, &'static str);
+type GitHubRequest = (u64, github::Request);
+
+struct GitHubQueues {
+    network: mpsc::SyncSender<GitHubRequest>,
+    control: mpsc::SyncSender<GitHubRequest>,
+}
+impl GitHubQueues {
+    fn enqueue(&self, id: u64, homes: &Value, params: Value) -> Result<(), String> {
+        if std::env::var_os("OMT_NSH_SAMPLE").is_some() {
+            return Err("演示模式不接入 GitHub".into());
+        }
+        let request = github::Request::for_home(homes, params)?;
+        let queue = if request.local() {
+            &self.control
+        } else {
+            &self.network
+        };
+        queue
+            .try_send((id, request))
+            .map_err(|_| "GitHub 请求繁忙，请稍后重试".into())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,12 +314,22 @@ impl Bridge {
         }
     }
 
-    fn handle(&mut self, line: &str, models: &mpsc::SyncSender<ModelRequest>) -> Option<Value> {
+    fn handle(
+        &mut self,
+        line: &str,
+        models: &mpsc::SyncSender<ModelRequest>,
+        github: &GitHubQueues,
+    ) -> Option<Value> {
         let Ok(req) = serde_json::from_str::<Request>(line) else {
             return Some(json!({"id":null,"error":"请求格式无效"}));
         };
         let reply = if !req.params.is_object() {
             Err("参数必须是对象".into())
+        } else if req.method == "github/operator" {
+            match github.enqueue(req.id, &self.session.homes, req.params) {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
         } else if req.method == "harness/models" {
             match field(&req.params, "harness").and_then(|id| model_provider(&self.dir, id)) {
                 Ok(id) if models.try_send((req.id, id)).is_ok() => return None,
@@ -317,7 +351,8 @@ fn node_detail(mut detail: Value) -> Reply {
     let raw = detail["body"].as_str().unwrap_or_default();
     detail["displayBody"] = json!(omt_domain::markdown::strip_children_block(raw));
     detail["allowedChildTypes"] = json!(hierarchy_children(kind));
-    detail["canCreateRun"] = json!(is_run_member_node_type(kind));
+    detail["canCreateRun"] =
+        json!(detail["executionRestricted"] != true && is_run_member_node_type(kind));
     Ok(detail)
 }
 
@@ -337,17 +372,24 @@ fn run_detail(mut detail: Value) -> Reply {
     if run_transition_allowed(status, RunStatus::Canceled) {
         controls.push(RunControlAction::Cancel);
     }
+    let restricted = detail["executionRestricted"] == true;
+    if restricted {
+        controls
+            .retain(|action| *action == RunControlAction::Cancel && detail["canCancel"] == true);
+    }
     detail["allowedControls"] = json!(controls);
     for item in detail["items"].as_array_mut().ok_or("缺少批次成员")? {
         let state: RunItemState = field(item, "state")?
             .parse()
             .map_err(|_| "未知批次成员状态")?;
         item["canReview"] = json!(
-            matches!(status, RunStatus::Running | RunStatus::Paused)
+            !restricted
+                && matches!(status, RunStatus::Running | RunStatus::Paused)
                 && state == RunItemState::AwaitingConfirmation
         );
         item["canRetry"] = json!(
-            !matches!(status, RunStatus::Completed | RunStatus::Canceled)
+            !restricted
+                && !matches!(status, RunStatus::Completed | RunStatus::Canceled)
                 && matches!(state, RunItemState::Failed | RunItemState::Interrupted)
         );
     }
@@ -405,9 +447,23 @@ fn serve(
             }
             Ok(())
         });
+        // Never put stop/disable behind remote HTTP or a slow model probe.
+        // Queue worker requests are bounded, typed, and validated before send.
+        let (network, remote_rx) = mpsc::sync_channel::<GitHubRequest>(1);
+        let (control, local_rx) = mpsc::sync_channel::<GitHubRequest>(4);
+        let github = GitHubQueues { network, control };
+        let workers = [remote_rx, local_rx].map(|rx| {
+            let dir = bridge.dir.clone();
+            scope.spawn(move || -> io::Result<()> {
+                for (id, request) in rx {
+                    send(response(id, request.execute(&dir)))?;
+                }
+                Ok(())
+            })
+        });
         let mut started = false;
         for line in input.lines() {
-            if let Some(reply) = bridge.handle(&line?, &tx) {
+            if let Some(reply) = bridge.handle(&line?, &tx, &github) {
                 send(reply)?;
             }
             if !started && bridge.session.connection.is_some() {
@@ -423,6 +479,12 @@ fn serve(
             }
         }
         drop(tx);
+        drop(github);
+        for handle in workers {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("GitHub 操作线程已退出"))??;
+        }
         worker
             .join()
             .map_err(|_| io::Error::other("模型列表线程已退出"))?
@@ -444,6 +506,39 @@ mod tests {
     }
 
     #[test]
+    fn github_only_members_are_not_presented_for_generic_actions() {
+        let ticket =
+            node_detail(json!({"node":{"type":"ticket"},"executionRestricted":true})).unwrap();
+        assert_eq!(ticket["canCreateRun"], false);
+        let run=run_detail(json!({"run":{"status":"running"},"executionRestricted":true,"items":[{"state":"failed"},{"state":"awaiting_confirmation"}]})).unwrap();
+        assert_eq!(run["allowedControls"], json!([]));
+        assert_eq!(run["items"][0]["canRetry"], false);
+        assert_eq!(run["items"][1]["canReview"], false);
+        for status in ["pending", "running", "paused", "interrupted"] {
+            let restricted = run_detail(json!({"run":{"status":status},"executionRestricted":true,
+                "canCancel":true,"items":[{"state":"failed"},{"state":"awaiting_confirmation"}]}))
+            .unwrap();
+            assert_eq!(restricted["allowedControls"], json!(["cancel"]));
+            assert_eq!(restricted["items"][0]["canRetry"], false);
+            assert_eq!(restricted["items"][1]["canReview"], false);
+        }
+    }
+
+    #[test]
+    fn github_queue_is_bounded_and_never_delays_stop() {
+        let homes = json!([{"homeId":"h_test"}]);
+        let (network, remote) = mpsc::sync_channel(1);
+        let (control, local) = mpsc::sync_channel(1);
+        let queue = GitHubQueues { network, control };
+        let read = json!({"homeId":"h_test","action":"inbox","repository":"acme/app"});
+        queue.enqueue(1, &homes, read.clone()).unwrap();
+        assert!(queue.enqueue(2, &homes, read).is_err());
+        queue.enqueue(3,&homes,json!({"homeId":"h_test","action":"stop","previewId":"1".repeat(24),"confirm":true})).unwrap();
+        assert_eq!(local.try_recv().unwrap().0, 3);
+        assert_eq!(remote.try_recv().unwrap().0, 1);
+    }
+
+    #[test]
     fn malformed_requests_and_renderer_pid_never_authorize_control() {
         let dir = tempfile::tempdir().unwrap();
         let mut bridge = Bridge {
@@ -459,6 +554,10 @@ mod tests {
                 .handle(
                     r#"{"id":1,"method":"node/tree","params":[]}"#,
                     &mpsc::sync_channel(1).0,
+                    &GitHubQueues {
+                        network: mpsc::sync_channel(1).0,
+                        control: mpsc::sync_channel(1).0
+                    },
                 )
                 .unwrap()["error"],
             "参数必须是对象"

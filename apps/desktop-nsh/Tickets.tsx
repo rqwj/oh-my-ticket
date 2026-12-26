@@ -78,7 +78,11 @@ function Detail(props: { s: Store }) {
           <Button label="恢复归档" on={() => s.act(() => s.update({ archived: false }))} />
         ) : (
           <View style={wrap}>
-            <Button primary label="执行" on={() => s.act(s.openWorker)} />
+            {d().executionRestricted ? (
+              <Button primary label="GitHub 派工" on={() => s.act(() => s.navigate('GitHub', 'links'))} />
+            ) : (
+              <Button primary label="执行" on={() => s.act(s.openWorker)} />
+            )}
             <Button label="编辑" on={() => s.editor.set({ type: n().type, edit: d() })} />
             {!!d().allowedChildTypes.length && (
               <Button

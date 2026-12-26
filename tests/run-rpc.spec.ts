@@ -13,7 +13,9 @@
  *  - The interrupted fixtures use the daemon's own observation-interrupt
  *    path (claim then bare-done gating + reopen) instead of janitorSweep.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import type { ChangeHub, OmtChangeEvent, OmtService } from '../src/host/service.ts'
 import { RunningRegistry } from '../src/host/running.ts'
@@ -376,6 +378,49 @@ describe('run-confirm', () => {
     expect(snapshot.items[0]?.state).toBe('awaiting_confirmation')
     return { runId: created.run.id, ticket: tickets[0]! }
   }
+
+  it('rechecks a newly restricted run before either review decision and preserves ordinary cancellation', async () => {
+    const { runId, ticket } = await awaitingFixture()
+    const target = { id: runId, expectedHomeId: fixture.globalHome.homeId }
+    const old = await handler('run-show', target)
+    expect(old.value.run.executionRestricted).not.toBe(true)
+    // Simulate a checkout after the ordinary review buttons were shown.
+    const path = join(fixture.globalHome.path, ticket.path)
+    const original = await readFile(path, 'utf8')
+    const marker = `---\ngithubIssue: v1:linked:${'0a'.repeat(32)}:${'0b'.repeat(32)}\n`
+    const marked = original.replace('---\n', marker)
+    await writeFile(path, marked)
+    const update = vi.spyOn(service, 'updateNodeIn')
+    const report = vi.spyOn(service, 'reportItem')
+    for (const decision of ['reject', 'confirm']) {
+      const response = await handler('run-confirm', { ...target, nodeId: ticket.id, decision })
+      expect(response.ok).toBe(false)
+      expect(response.error.message).toContain('CONFLICT')
+    }
+    expect(update).not.toHaveBeenCalled()
+    expect(report).not.toHaveBeenCalled()
+    expect(await readFile(path, 'utf8')).toBe(marked)
+    const restricted = { id: runId, executionRestricted: true, canCancel: true, active: false }
+    expect((await handler('run-list', {})).value.runs).toMatchObject([restricted])
+    expect((await handler('run-show', target)).value.run).toMatchObject(restricted)
+    const canceled = await handler('run-control', { ...target, action: 'cancel' })
+    expect(canceled.value.run).toMatchObject({ ...restricted, status: 'canceled', canCancel: false })
+    // A second checkout clears the restriction, but cancellation leaves the
+    // item awaiting confirmation. Stale buttons must not reopen the ticket.
+    await writeFile(path, original)
+    const restored = await service.fetchRun(fixture.globalHome, runId)
+    expect(restored.executionRestricted).not.toBe(true)
+    expect(restored.run.status).toBe('canceled')
+    expect(restored.items[0]?.state).toBe('awaiting_confirmation')
+    for (const decision of ['reject', 'confirm']) {
+      const result = await handler('run-confirm', { ...target, nodeId: ticket.id, decision })
+      expect(result.ok).toBe(false)
+      expect(result.error.message).toContain('CONFLICT')
+    }
+    expect(update).not.toHaveBeenCalled()
+    expect(report).not.toHaveBeenCalled()
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
 
   it('rejects only the owning Run ticket when the workspace has a namesake but no Run', async () => {
     const { runId, ticket } = await awaitingFixture()

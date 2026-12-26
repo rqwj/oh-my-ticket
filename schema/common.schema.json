@@ -97,8 +97,8 @@
     },
     "ActionParity": {
       "type": "string",
-      "enum": ["agent_available", "adapter_only", "human_administrative"],
-      "description": "Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop."
+      "enum": ["agent_available", "adapter_only", "human_administrative", "local_operator"],
+      "description": "Action-parity classification (R22): agent_available actions expose identical qualified context on every consumer including MCP; adapter_only actions exist for a specific adapter channel (e.g. DSH UI bags); human_administrative actions are maintenance/administration reserved for humans via CLI/desktop. Local operator actions require an explicit home and a top-level CLI or desktop principal."
     },
     "ProblemCode": {
       "type": "string",

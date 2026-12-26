@@ -206,6 +206,13 @@ describe('RunsView list (TICKET-0068)', () => {
     expect(spies.calls).toContainEqual({ name: 'runControl', args: ['RUN-2', 'resume', undefined, 's1', 'run-home'] })
   })
 
+  it('does not offer resume for an interrupted restricted run', () => {
+    const entry = { ...run('RUN-1', 'interrupted'), executionRestricted: true, canCancel: true }
+    const { bindings } = makeBindings({ runs: { status: 'ready', homeId: 'run-home', runs: [entry] } })
+    const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+    expect(byText(container, zh['run.action.resume'])).toBeUndefined()
+  })
+
   it('renders the empty hint when no runs exist', () => {
     const { bindings } = makeBindings({ runs: { status: 'ready', homeId: 'run-home', runs: [] } })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
@@ -278,13 +285,49 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
     expect(container.textContent).toContain(zh['run.itemState.skipped'])
   })
 
-  it('awaiting_confirmation items expose 确认完成/打回 (run-confirm)', () => {
-    const { bindings, spies } = makeBindings({ runDetail: detailReady })
+  it.each(['pending', 'canceled', 'interrupted', 'completed', 'completed_with_failures'] as const)(
+    'hides confirmation and rejection for a stale awaiting item in a %s Run', status => {
+      const runDetail = {
+        ...detailReady,
+        data: { ...detailReady.data, run: { ...detailReady.data.run, status } },
+      }
+      const { bindings } = makeBindings({ runDetail })
+      const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+      expect(byText(container, zh['run.action.confirmDone'])).toBeUndefined()
+      expect(byText(container, zh['run.action.reject'])).toBeUndefined()
+    },
+  )
+
+  it.each(['running', 'paused'] as const)('awaiting_confirmation items expose 确认完成/打回 in a %s Run', status => {
+    const runDetail = {
+      ...detailReady,
+      data: { ...detailReady.data, run: { ...detailReady.data.run, status } },
+    }
+    const { bindings, spies } = makeBindings({ runDetail })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     click(byText(container, zh['run.action.confirmDone']) as HTMLElement)
     expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'confirm', 's1', 'run-home'] })
     click(byText(container, zh['run.action.reject']) as HTMLElement)
     expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'reject', 's1', 'run-home'] })
+  })
+
+  it.each([true, false, undefined])('suppresses ordinary review and controls on a restricted run (canCancel=%s)', canCancel => {
+    const detail = {
+      ...detailReady,
+      data: { ...detailReady.data, run: { ...detailReady.data.run, executionRestricted: true, canCancel } },
+    }
+    const { bindings, spies } = makeBindings({ runDetail: detail })
+    const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+    expect(container.textContent).toContain(zh['run.executionRestricted'])
+    for (const key of ['run.itemState.awaiting', 'run.action.confirmDone', 'run.action.reject', 'run.action.pause',
+      'run.action.retry', 'run.action.remove', 'run.item.interruptedBadge'] as const) {
+      expect(byText(container, zh[key])).toBeUndefined()
+    }
+    const cancel = byText(container, zh['run.action.cancel'])
+    if (canCancel) {
+      click(cancel!)
+      expect(spies.calls).toEqual([{ name: 'runControl', args: ['RUN-1', 'cancel', undefined, 's1', 'run-home'] }])
+    } else expect(cancel).toBeUndefined()
   })
 
   it('retry covers failed/interrupted/stalled-pending; remove skips in-flight items', () => {
@@ -859,6 +902,12 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     expect(container.textContent).toContain('批次 RUN-1 1/3')
     expect(container.textContent).toContain('批次 RUN-2 4/5')
     expect(container.textContent).toContain(zh['run.itemState.awaiting'])
+  })
+
+  it('a GitHub ticket link never presents verification as a pending manual decision', () => {
+    const { container } = renderDoc(docData({ executionRestricted: true }))
+    expect(container.textContent).toContain('批次 RUN-2 4/5')
+    expect(container.textContent).not.toContain(zh['run.itemState.awaiting'])
   })
 
   it('run links deep-open the run detail in the panel', () => {
