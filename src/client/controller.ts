@@ -5,12 +5,14 @@
  * by index.ts through attachDetailsShadow (dynamic register/dispose).
  */
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { HANDOFF_WINDOW_MS, type ExecutionReceipt } from '../execute-handoff.ts'
 import { parseTicketRef, type RpcCaller } from './trigger/source.ts'
 import type { FloatPos, FloatSize } from './float-geometry.ts'
 import type { RunControlCommand } from './run-view.ts'
 import { DEFAULT_SAVED_FILTERS, type SavedFilters } from './saved-filters.ts'
 import type {
   ActiveInfo,
+  CreateNodeInput,
   DocData,
   DocState,
   NodeSummary,
@@ -538,29 +540,80 @@ export class OmtController {
     }
   }
 
-  /** Only an acknowledged claim for the still-visible document can trigger a send. */
-  executeTicket = async (id: string, sessionId?: string, expectedHomeId?: string): Promise<boolean> => {
+  // Keep the request id across a close or session switch. Once the synchronous
+  // submit returned, retries can only confirm that attempt, never submit again.
+  private readonly handoffs = new Map<string, { attemptId: string; revision: number; submitted?: number; busy: boolean; expiresAt: number }>()
+
+  executeTicket = async (id: string, sessionId: string, expectedHomeId: string | undefined, submit: () => boolean): Promise<boolean> => {
     const doc = this.doc.getSnapshot()
     if (!sessionId || !this.isStaged(sessionId) || doc.status !== 'ready' || doc.sessionId !== sessionId
-      || doc.data.node.id !== id || doc.data.scope === 'global' || doc.data.executionRestricted
+      || doc.data.node.id !== id || doc.data.scope !== 'workspace' || doc.data.executionRestricted
       || doc.data.node.archived || doc.data.running || !doc.data.home
-      || (expectedHomeId !== undefined && expectedHomeId !== doc.data.homeId)) return false
+      || !expectedHomeId || expectedHomeId !== doc.data.homeId || doc.data.node.revision === undefined) return false
 
     const session = this.sessionRevision
     const selection = this.selectRevision
-    const result = await this.rpc.call('/omt', 'execute', { sessionId, id, expectedHome: doc.data.home, expectedHomeId: doc.data.homeId })
-      .catch(() => undefined)
-    if (!result?.ok || (result.value as NodeSummary | undefined)?.id !== id) return false
-
-    // The claim itself may have refreshed the running mark through SSE.
-    const current = this.doc.getSnapshot()
-    if (session !== this.sessionRevision || selection !== this.selectRevision
-      || current.status !== 'ready' || current.sessionId !== sessionId || !sameDocument(doc.data, current.data)
-      || current.data.executionRestricted || current.data.node.archived
-      || (current.data.running && current.data.running.sessionId !== sessionId)) return false
-    void this.refreshTree(sessionId)
-    void this.refreshDocument()
-    return true
+    const key = JSON.stringify([sessionId, expectedHomeId, doc.data.home, id])
+    const attempt = this.handoffs.get(key) ?? {
+      attemptId: crypto.getRandomValues(new Uint32Array(4)).join('-'), revision: doc.data.node.revision,
+      expiresAt: Date.now() + HANDOFF_WINDOW_MS, busy: false,
+    }
+    if (attempt.busy) return false
+    if (Date.now() >= attempt.expiresAt || (attempt.submitted !== undefined && doc.data.node.revision > attempt.submitted)) {
+      this.handoffs.delete(key)
+      void this.refreshDocument()
+      return false
+    }
+    attempt.busy = true
+    this.handoffs.set(key, attempt)
+    const payload = { id, sessionId, expectedHome: doc.data.home, expectedHomeId, attemptId: attempt.attemptId }
+    const current = () => {
+      const view = this.doc.getSnapshot()
+      if (session === this.sessionRevision && selection === this.selectRevision
+        && view.status === 'ready' && view.sessionId === sessionId && sameDocument(doc.data, view.data)
+        && !view.data.executionRestricted && !view.data.node.archived) return view.data
+    }
+    const request = async (method: 'execute' | 'execute-confirm', expectedRevision: number) => {
+      const result = await this.rpc.call('/omt', method, { ...payload, expectedRevision }, AbortSignal.timeout(HANDOFF_WINDOW_MS))
+      if (!result.ok) {
+        // SSE may already show our own claim when the network loses its reply.
+        if (method === 'execute' && 'code' in result.error && result.error.code === 'execution-stale') this.handoffs.delete(key)
+        if (current()) void this.refreshDocument()
+        return
+      }
+      const receipt = result.value as ExecutionReceipt
+      if (receipt?.id === id && receipt.sessionId === sessionId && receipt.homeId === expectedHomeId
+        && receipt.attemptId === attempt.attemptId && Number.isSafeInteger(receipt.revision)) return receipt
+    }
+    try {
+      if (attempt.submitted === undefined) {
+        const claim = await request('execute', attempt.revision)
+        const visible = current()
+        if (!claim || !visible || visible.running || Date.now() >= attempt.expiresAt || claim.revision < attempt.revision
+          || (visible.node.revision !== attempt.revision && visible.node.revision !== claim.revision)
+          || !submit()) return false
+        attempt.submitted = claim.revision
+      }
+      const result = await request('execute-confirm', attempt.submitted)
+      if (result?.revision !== attempt.submitted || result.running?.sessionId !== sessionId) return false
+      this.handoffs.delete(key)
+      const visible = current()
+      if (visible && (visible.node.revision ?? 0) <= result.revision) {
+        // Latch the running mark before releasing the button. A read started
+        // before confirmation cannot clear it while the next refresh is slow.
+        this.documentRead = undefined
+        this.showDocument({ ...visible, running: result.running, node: {
+          ...visible.node, status: 'in_progress', revision: result.revision,
+        } }, sessionId)
+        void this.refreshTree(sessionId)
+        void this.refreshDocument()
+      }
+      return true
+    } catch {
+      return false
+    } finally {
+      attempt.busy = false
+    }
   }
 
   rename = async (id: string, title: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
@@ -591,10 +644,7 @@ export class OmtController {
     await this.updateDocument(id, { body, expectedRevision }, sessionId, scope, expectedHomeId)
   }
 
-  createNode = async (
-    input: { type: OmtTreeNode['type']; title: string; parentId?: string; body?: string; scope?: 'workspace' | 'global' },
-    sessionId?: string,
-  ): Promise<string | undefined> => {
+  createNode = async (input: CreateNodeInput, sessionId?: string): Promise<string | undefined> => {
     const result = await this.rpc.call('/omt', 'create', { sessionId, ...input })
     if (!result.ok) throw new Error(result.error.message)
     const created = result.value as { id: string }

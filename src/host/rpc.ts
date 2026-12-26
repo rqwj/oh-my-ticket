@@ -8,11 +8,12 @@
  * refs) into these pre-daemon shapes.
  *
  * Endpoints (mutations bump the change hub so SSE clients refetch):
- *   tree        { rootId? }                        → OmtTreeNode[] (full forest or subtree)
+ *   tree        { rootId? }                        → (OmtTreeNode & { homeId })[] (one owner for the forest)
  *   search      { query?, limit? }                 → (NodeSummary & { homeId })[] (@-trigger candidates)
  *   get         { id, scope?, expectedHomeId? }    → { homeId, node, parent?, children, body, runs }
  *   update      { id, scope?, expectedHomeId?, ...changes } → NodeSummary
- *   execute     { id, sessionId, expectedHome?, expectedHomeId? } → NodeSummary (claim + running mark)
+ *   execute     { id, sessionId, expectedHome?, expectedHomeId? } → NodeSummary (direct)
+ *   execute / execute-confirm  with attemptId + expectedRevision → composer claim / running receipt
  *   recent      { sessionId }                      → NodeSummary[]
  *   reindex     {}                                 → { nodes, edges, skipped }
  *   run-list    {}                                 → { homeId, runs: RunSummary[] } (progress/stalled/grouping flags)
@@ -29,6 +30,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionRpcResult as RpcResult } from '@deepseek-ai/dsh-client-connection'
 import type { AgentsLike } from './agents-like.ts'
+import { HANDOFF_WINDOW_MS } from '../execute-handoff.ts'
 import { pluginUserMessage } from './messages.ts'
 import {
   coerceSavedFilters,
@@ -40,6 +42,7 @@ import type { RecentRegistry } from './recent.ts'
 import { endsExecution, lineageOfHeader, type RunningRegistry } from './running.ts'
 import { describeBoundCatalog, type SkillCatalogEntry } from './prompt-settings.ts'
 import {
+  ID_PATTERN,
   isRunActive,
   isRunHistory,
   isRunItemStalled,
@@ -97,10 +100,16 @@ const executePayloadSchema = z.object({
   expectedHome: z.string().min(1).optional(),
   expectedHomeId: z.string().min(1).optional(),
 }).strict()
+const composerPayloadSchema = executePayloadSchema.required().extend({
+  attemptId: z.string().min(1).max(128),
+  expectedRevision: z.number().int().nonnegative(),
+})
+const dispatchPayloadSchema = z.union([executePayloadSchema, composerPayloadSchema])
 const createPayloadSchema = z.object({
   type: z.enum(['epic', 'story', 'substory', 'ticket', 'subticket']),
   title: z.string().min(1),
   parentId: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   body: z.string().optional(),
   scope: z.enum(['workspace', 'global']).optional(),
   ...sessionField,
@@ -401,6 +410,78 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
     return ancestors
   }
 
+  // The daemon commits in_progress before the Web composer can submit. These
+  // receipts confer no running mark, executor attribution or tool permissions.
+  const dispatching = new Set<string>()
+  const pending = new Map<string, { sessionId: string; attemptId: string; revision: number; original: number; expiresAt: number }>()
+  const confirmed = new WeakMap<object, string>()
+
+  const dispatch = async (request: z.infer<typeof dispatchPayloadSchema>, confirm: boolean) => {
+    const { id, sessionId, expectedHome, expectedHomeId } = request
+    const composer = 'attemptId' in request ? request : undefined
+    const cwd = cwdOf(sessionId)
+    const { home, node, executionRestricted } = await service.showNode(id, cwd)
+    checkTicketHome(home, expectedHomeId)
+    const { homeId } = home
+    const key = JSON.stringify([homeId, id])
+    const stale = (): RpcResult<unknown> => ({
+      ok: false, error: { code: 'execution-stale', message: 'Execution changed. Refresh the ticket and check the session.', details: {} },
+    })
+    if (dispatching.has(key)) return failure('Execution in progress')
+    if ((expectedHome !== undefined && home.path !== expectedHome)
+      || (composer && (!running || home.kind !== 'workspace' || node.archived || executionRestricted))) return stale()
+    requireLiveSession(sessionId)
+    const active = running?.get(id, homeId)
+    for (const [ticket, old] of pending) {
+      if (old.expiresAt > Date.now()) continue
+      pending.delete(ticket)
+      if (ticket === key && old.attemptId === composer?.attemptId) return stale()
+    }
+    const receipt = pending.get(key)
+    const claim = composer && receipt?.sessionId === sessionId && receipt.attemptId === composer.attemptId
+    const value = { id, homeId, sessionId, attemptId: composer?.attemptId, revision: node.revision }
+    if (active) {
+      // A lost confirmation response may be retried, never a second send.
+      return confirm && composer && active.sessionId === sessionId && confirmed.get(active) === composer.attemptId
+        && node.revision === composer.expectedRevision ? ok({ ...value, running: active }) : stale()
+    }
+    if (receipt && (receipt.revision !== node.revision || node.status !== 'in_progress' || node.archived)) {
+      // A competing read started before the claim must not evict a newer receipt.
+      if (node.revision !== undefined && node.revision > receipt.revision) pending.delete(key)
+      return stale()
+    }
+    if (receipt && !claim) return stale()
+    if (confirm && (!claim || composer?.expectedRevision !== receipt?.revision)) return stale()
+    if (!confirm && claim) return composer.expectedRevision === receipt.original ? ok(value) : stale()
+    if (!confirm && composer && composer.expectedRevision !== node.revision) return stale()
+
+    dispatching.add(key)
+    try {
+      const result = confirm ? node : (await service.executeNode(id, {
+        cwd, expectedHome, expectedHomeId: homeId, sessionId: composer ? undefined : sessionId,
+      })).node
+      if (!confirm && composer) {
+        if (result.revision === undefined || result.status !== 'in_progress' || running?.get(id, homeId)) return stale()
+        pending.set(key, { sessionId, attemptId: composer.attemptId, revision: result.revision,
+          original: composer.expectedRevision, expiresAt: Date.now() + HANDOFF_WINDOW_MS })
+        return ok({ ...value, revision: result.revision })
+      }
+      if (composer) {
+        pending.delete(key)
+        service.noteExecutor(homeId, id, sessionId)
+      }
+      running?.start(id, sessionId, sessionLabelOf(sessionId), lineageOfHeader(agents?.get(sessionId)?.session.header), homeId)
+      recent?.touch(sessionId, id)
+      if (!composer) return ok(summarize(result))
+      const mark = running!.get(id, homeId)!
+      confirmed.set(mark, composer.attemptId)
+      changes?.bump(homeId)
+      return ok({ ...value, running: mark })
+    } finally {
+      dispatching.delete(key)
+    }
+  }
+
   return async (endpoint: string, payload: unknown): Promise<RpcResult<unknown>> => {
     try {
       // Identity gate FIRST: every sessionId-bearing endpoint funnels the
@@ -413,7 +494,8 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const parsed = treePayloadSchema.safeParse(payload ?? {})
           if (!parsed.success) return badRequest('invalid tree payload', parsed.error.issues)
           const home = await homeFor(parsed.data.sessionId)
-          return ok(await service.tree(home, parsed.data.rootId))
+          const trees = await service.tree(home, parsed.data.rootId)
+          return ok(trees.map(root => ({ ...root, homeId: home.homeId })))
         }
         case 'search': {
           const parsed = searchPayloadSchema.safeParse(payload ?? {})
@@ -421,7 +503,14 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const { query, limit } = parsed.data
           const home = await homeFor(parsed.data.sessionId)
           // Empty query backs the just-typed-'@' candidate list: latest nodes first.
-          const nodes = await service.search(home, query.trim(), limit)
+          let nodes = await service.search(home, query.trim(), limit)
+          // Text search covers titles and bodies. A pasted @ID should offer
+          // that ticket first, even if a different ticket mentions it.
+          const id = query.trim().toUpperCase()
+          if (ID_PATTERN.test(id)) {
+            const exact = nodes.find(node => node.id === id) ?? await service.getNodeIn(home, id)
+            if (exact) nodes = [summarize(exact), ...nodes.filter(node => node.id !== id)].slice(0, limit)
+          }
           return ok(nodes.map(node => ({ ...node, homeId: home.homeId })))
         }
         case 'get': {
@@ -502,6 +591,9 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           if (parsed.data.parentId !== undefined && parsed.data.scope !== undefined) {
             return badRequest('scope is only valid when creating a root Epic', [])
           }
+          if (parsed.data.parentId === undefined && parsed.data.expectedHomeId !== undefined) {
+            return badRequest('a parent is required when constraining its home', [])
+          }
           const cwd = cwdOf(parsed.data.sessionId)
           if (parsed.data.scope === 'workspace' && cwd === undefined) {
             return badRequest('workspace scope requires a live session with a cwd', [])
@@ -509,6 +601,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const home = parsed.data.parentId !== undefined
             ? (await service.resolveNodeHome(parsed.data.parentId, cwd)).home
             : await service.homeForScope(cwd, parsed.data.scope!, 'create')
+          checkTicketHome(home, parsed.data.expectedHomeId)
           const node = await service.createNode(home, {
             type: parsed.data.type,
             title: parsed.data.title,
@@ -518,29 +611,11 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           recent?.touch(parsed.data.sessionId, node.id)
           return ok(summarize(node))
         }
-        case 'execute': {
-          const parsed = executePayloadSchema.safeParse(payload)
+        case 'execute':
+        case 'execute-confirm': {
+          const parsed = dispatchPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid execute payload', parsed.error.issues)
-          // Executing un-archives nothing and starts work: in_progress + running mark.
-          // Passive observation (TICKET-0061) rides on the daemon update: the
-          // execute button dispatches the pending item of every active run
-          // holding this ticket, with this session as the recorded executor.
-          const { node, home } = await service.executeNode(parsed.data.id, {
-            cwd: cwdOf(parsed.data.sessionId),
-            expectedHome: parsed.data.expectedHome,
-            expectedHomeId: parsed.data.expectedHomeId,
-            sessionId: parsed.data.sessionId,
-          })
-          running?.start(
-            parsed.data.id,
-            parsed.data.sessionId,
-            sessionLabelOf(parsed.data.sessionId),
-            // Executor lineage snapshot (TICKET-0066) from the session header.
-            lineageOfHeader(agents?.get(parsed.data.sessionId)?.session.header),
-            home.homeId,
-          )
-          recent?.touch(parsed.data.sessionId, parsed.data.id)
-          return ok(summarize(node))
+          return await dispatch(parsed.data, endpoint === 'execute-confirm')
         }
         case 'recent': {
           const parsed = recentPayloadSchema.safeParse(payload)

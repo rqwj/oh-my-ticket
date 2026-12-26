@@ -3,13 +3,15 @@ import { mainSession } from '../src/client/main-session.ts'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
 
-type Payload = { id?: string; sessionId?: string; scope?: string; expectedHomeId?: string }
+type Payload = { id?: string; sessionId?: string; scope?: string; expectedHomeId?: string; attemptId?: string }
 const id = 'TICKET-0001'
 const run = 'RUN-0001'
 const ok = (value: unknown): RpcResultLike => ({ ok: true, value })
 const doc = (title: string, scope = 'workspace') => ok({
   home: '/sample', scope, body: title, node: { id, title, status: 'open', priority: 1 },
 })
+const composerDoc = () => ok({ home: '/sample', homeId: 'original', scope: 'workspace', node: { id, revision: 1 } })
+const receipt = (attemptId: string | undefined) => ({ id, attemptId, sessionId: 'A', homeId: 'original', revision: 2 })
 function deferred() {
   let resolve!: (result: RpcResultLike) => void
   const result = new Promise<RpcResultLike>(done => { resolve = done })
@@ -90,30 +92,39 @@ describe('DSH Web workspace changes', () => {
     expect(calls.filter(c => c.method === 'get').slice(1).every(c => c.args.expectedHomeId === homeId)).toBe(true)
     await controller.joinRun(id, 'A', homeId)
     expect(calls.some(c => c.method === 'run-create')).toBe(false)
-    const result = controller.executeTicket(id, 'A')
+    const submit = vi.fn(() => true)
+    const result = controller.executeTicket(id, 'A', homeId, submit)
     expect(calls.at(-1)?.args).toMatchObject({ id, expectedHome: '/same', expectedHomeId: homeId })
     const current = controller.doc.getSnapshot()
     if (current.status !== 'ready') throw new Error('document not ready')
     controller.doc.set({ ...current, data: { ...current.data, homeId: 'replacement' } })
-    ack.resolve(ok({ id }))
+    ack.resolve(ok(receipt(calls.at(-1)?.args.attemptId)))
     expect(await result).toBe(false)
-    expect(await controller.executeTicket(id, 'A', homeId)).toBe(false)
+    expect(await controller.executeTicket(id, 'A', homeId, submit)).toBe(false)
+    expect(submit).not.toHaveBeenCalled()
     expect(calls.filter(c => c.method === 'execute')).toHaveLength(1)
     controller.dispose()
   })
 
-  it.each(['accepted', 'denied', 'offline', 'same-id', 'session', 'closed', 'disposed', 'wrong-id'])(
+  it.each(['accepted', 'denied', 'offline', 'same-id', 'session', 'closed', 'disposed', 'wrong-id', 'wrong-attempt', 'wrong-home'])(
     'only hands a confirmed execution for the current document to the composer (%s)', async outcome => {
       const ack = deferred()
-      const { controller, calls } = setup(method => {
+      const { controller, calls } = setup((method, args) => {
+        if (method === 'get') return Promise.resolve(composerDoc())
+        if (method === 'execute-confirm') return Promise.resolve(ok({ ...receipt(args.attemptId), running: { sessionId: 'A' } }))
         if (method !== 'execute') return
         if (outcome === 'offline') return Promise.reject(new Error('transport detail'))
         return ack.result
       })
       controller.noteSession('A')
       await controller.select(id, 'A', 'workspace')
-      const result = controller.executeTicket(id, 'A')
-      expect(calls.at(-1)).toEqual({ method: 'execute', args: { id, sessionId: 'A', expectedHome: '/sample' } })
+      const submit = vi.fn(() => true)
+      const result = controller.executeTicket(id, 'A', 'original', submit)
+      expect(calls.at(-1)).toMatchObject({ method: 'execute', args: { id, sessionId: 'A', expectedHome: '/sample', expectedHomeId: 'original', expectedRevision: 1 } })
+      const claim = receipt(calls.at(-1)?.args.attemptId)
+      if (outcome === 'wrong-id') claim.id = 'TICKET-9999'
+      if (outcome === 'wrong-attempt') claim.attemptId = 'wrong'
+      if (outcome === 'wrong-home') claim.homeId = 'other'
       if (outcome === 'session') {
         controller.noteSession('B')
         controller.noteSession('A')
@@ -123,33 +134,34 @@ describe('DSH Web workspace changes', () => {
       if (outcome === 'disposed') controller.dispose()
       ack.resolve(outcome === 'denied'
         ? { ok: false, error: { message: 'denied' } }
-        : ok({ id: outcome === 'wrong-id' ? 'TICKET-9999' : id }))
+        : ok(claim))
       expect(await result).toBe(outcome === 'accepted')
+      expect(submit).toHaveBeenCalledTimes(outcome === 'accepted' ? 1 : 0)
       controller.dispose()
     },
   )
 
   it('discards an ordinary execution reply if a restriction arrives while waiting', async () => {
     const ack = deferred()
-    const { controller } = setup(method => method === 'execute' ? ack.result : undefined)
+    const { controller, calls } = setup(method => method === 'execute' ? ack.result : method === 'get' ? Promise.resolve(composerDoc()) : undefined)
     controller.noteSession('A')
     await controller.select(id, 'A', 'workspace')
-    const result = controller.executeTicket(id, 'A')
+    const result = controller.executeTicket(id, 'A', 'original', () => true)
     const current = controller.doc.getSnapshot()
     if (current.status !== 'ready') throw new Error('document not ready')
     controller.doc.set({ ...current, data: { ...current.data, executionRestricted: true } })
-    ack.resolve(ok({ id }))
+    ack.resolve(ok(receipt(calls.at(-1)?.args.attemptId)))
     expect(await result).toBe(false)
     controller.dispose()
   })
 
   it('does not request execution of a restricted document even with a composer', async () => {
     const { controller, calls } = setup(method => method === 'get'
-      ? Promise.resolve(ok({ home: '/sample', scope: 'workspace', node: { id }, executionRestricted: true }))
+      ? Promise.resolve(ok({ home: '/sample', homeId: 'original', scope: 'workspace', node: { id, revision: 1 }, executionRestricted: true }))
       : undefined)
     controller.noteSession('A')
     await controller.select(id, 'A', 'workspace')
-    expect(await controller.executeTicket(id, 'A')).toBe(false)
+    expect(await controller.executeTicket(id, 'A', 'original', () => true)).toBe(false)
     expect(calls.some(call => call.method === 'execute')).toBe(false)
     controller.dispose()
   })

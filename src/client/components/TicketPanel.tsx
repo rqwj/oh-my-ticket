@@ -8,7 +8,7 @@
  * panel fills whatever box it is given (flex column, min-height 0).
  */
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
-import type { ActiveInfo, OmtTreeNode, TreeState } from '../store.ts'
+import type { ActiveInfo, CreateNodeInput, OmtTreeNode, TreeState } from '../store.ts'
 import { filterForest, sortForest, type TreeFilter, type TreeSortOrder } from '../tree-filter.ts'
 import { ancestorIdsOf, CHILD_TYPES, flattenVisible, navigateVisible } from '../tree-nav.ts'
 import { DEFAULT_SAVED_FILTERS, type SavedFilters } from '../saved-filters.ts'
@@ -40,9 +40,9 @@ export interface TicketPanelProps {
   readonly loadFilters: (sessionId?: string) => Promise<SavedFilters>
   /** Persist a full filter bag; called debounced on change, immediate on reset. */
   readonly saveFilters: (sessionId: string | undefined, filters: SavedFilters) => Promise<void>
-  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly archive: (id: string, sessionId?: string) => void
-  readonly createNode: (input: { type: OmtTreeNode['type']; title: string; parentId?: string; body?: string; scope?: 'workspace' | 'global' }, sessionId?: string) => Promise<string | undefined>
+  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly archive: (id: string, sessionId?: string, expectedHomeId?: string) => void
+  readonly createNode: (input: CreateNodeInput, sessionId?: string) => Promise<string | undefined>
   readonly expandIds: (ids: readonly string[]) => void
   /** Run 区块 bindings (STORY-0013): section nav, RunsView, picker, notice. */
   readonly runView: RunBindings
@@ -205,8 +205,9 @@ export function TicketPanel(props: TicketPanelProps) {
   const t = props.t
   const tree = props.useTree(snapshot => snapshot)
   const pin = props.useActive(snapshot => snapshot)
-  const active = pin?.sessionId === props.sessionId && !(pin?.scope === 'global' && props.sessionId !== undefined)
-    ? pin : undefined
+  const owner = tree.status === 'ready' ? tree.forest[0]?.homeId : undefined
+  const sameHome = owner !== undefined ? owner === pin?.homeId : !(pin?.scope === 'global' && props.sessionId !== undefined)
+  const active = pin?.sessionId === props.sessionId && sameHome ? pin : undefined
   const collapsed = props.useCollapsed(snapshot => snapshot)
   const section = props.runView.usePanelSection(snapshot => snapshot)
   // Viewing-only filter state (search keyword + archived + type/status chips).
@@ -219,7 +220,7 @@ export function TicketPanel(props: TicketPanelProps) {
   const [sortOrder, setSortOrder] = useState<TreeSortOrder>('none')
   const [focusedId, setFocusedId] = useState<string | undefined>(undefined)
   const [flashId, setFlashId] = useState<string | undefined>(undefined)
-  const [creating, setCreating] = useState<{ type: OmtTreeNode['type']; parentId?: string; scope?: 'workspace' | 'global' } | undefined>(undefined)
+  const [creating, setCreating] = useState<Omit<CreateNodeInput, 'title' | 'body'>>()
   const [createTitle, setCreateTitle] = useState('')
   const [createBody, setCreateBody] = useState('')
   const [createPending, setCreatePending] = useState(false)
@@ -484,7 +485,7 @@ export function TicketPanel(props: TicketPanelProps) {
               setFocusedId(result.focusId)
               if (result.expandId !== undefined && collapsed[result.expandId] === true) props.toggleCollapsed(result.expandId)
               if (result.collapseId !== undefined && collapsed[result.collapseId] !== true) props.toggleCollapsed(result.collapseId)
-              if (result.openId !== undefined) props.select(result.openId, sessionId)
+              if (result.openId !== undefined) props.select(result.openId, sessionId, undefined, owner)
             }
             return visible.length === 0 ? (
               <div className={css.placeholder}>{t('drawer.noMatch')}</div>
@@ -497,10 +498,10 @@ export function TicketPanel(props: TicketPanelProps) {
                     depth={0}
                     activeId={active?.id}
                     focusedId={flashId ?? focusedId}
-                    onSelect={id => props.select(id, sessionId)}
-                    onArchive={id => props.archive(id, sessionId)}
-                    onCreateChild={parent => setCreating({ type: CHILD_TYPES[parent.type][0]!, parentId: parent.id })}
-                    onJoinRun={id => props.runView.joinRun(id, sessionId)}
+                    onSelect={id => props.select(id, sessionId, undefined, owner)}
+                    onArchive={id => props.archive(id, sessionId, owner)}
+                    onCreateChild={parent => setCreating({ type: CHILD_TYPES[parent.type][0]!, parentId: parent.id, expectedHomeId: owner })}
+                    onJoinRun={id => props.runView.joinRun(id, sessionId, owner)}
                     useCollapsed={props.useCollapsed}
                     onToggleCollapsed={props.toggleCollapsed}
                     showId={showId}
@@ -527,18 +528,16 @@ export function TicketPanel(props: TicketPanelProps) {
             void (async () => {
               try {
                 const id = await props.createNode({
-                  type: creating.type,
+                  ...creating,
                   title,
-                  parentId: creating.parentId,
                   body: createBody.trim() || undefined,
-                  scope: creating.scope,
                 }, sessionId)
                 if (requestId !== createRequestRef.current || id === undefined) return
                 setCreating(undefined)
                 setCreateTitle('')
                 setCreateBody('')
                 props.refreshTree(sessionId)
-                props.select(id, sessionId, creating.scope)
+                props.select(id, sessionId, creating.scope, creating.expectedHomeId)
                 setFocusedId(id)
               } catch (error) {
                 if (requestId === createRequestRef.current) setCreateError(error instanceof Error ? error.message : String(error))

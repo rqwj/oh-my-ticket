@@ -1094,6 +1094,7 @@ export class OmtService {
     try {
       const result = await this.rpc<{ node: NodeView }>('node/execute', { homeId: home.homeId, nodeId: id })
       if (context.sessionId !== undefined) this.noteExecutor(home.homeId, id, context.sessionId)
+      else this.executors.delete(executorKey(home.homeId, id))
       return { node: nodeOf(result.node), home }
     } catch (error) {
       throw wrap(error)
@@ -1441,7 +1442,8 @@ export class OmtService {
     return item.executor_session_id
   }
 
-  private noteExecutor(homeId: string, nodeId: string, sessionId: string): void {
+  // A composer claim defers attribution to the matching submission receipt.
+  noteExecutor(homeId: string, nodeId: string, sessionId: string): void {
     this.executors.set(executorKey(homeId, nodeId), sessionId)
   }
 

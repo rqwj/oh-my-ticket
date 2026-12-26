@@ -6,6 +6,8 @@
 
 /** One tree node as delivered by the /omt tree endpoint. */
 export interface OmtTreeNode {
+  /** Present on each root. All descendants belong to this same library. */
+  readonly homeId?: string
   readonly id: string
   readonly type: 'epic' | 'story' | 'substory' | 'ticket' | 'subticket'
   readonly title: string
@@ -19,6 +21,16 @@ export interface OmtTreeNode {
   readonly created_at: string
   readonly updated_at: string
   readonly children: readonly OmtTreeNode[]
+}
+
+export interface CreateNodeInput {
+  type: OmtTreeNode['type']
+  title: string
+  body?: string
+  /** Root creation chooses a scope. Children retain their displayed parent's owner. */
+  scope?: 'workspace' | 'global'
+  parentId?: string
+  expectedHomeId?: string
 }
 
 export interface NodeSummary {

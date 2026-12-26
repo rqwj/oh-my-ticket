@@ -30,8 +30,8 @@ export interface DocPanelProps extends RunBindings {
   readonly sessionId?: string
   /** Composer actions from the session kit (used by the Execute button). */
   readonly inputActions?: InputActionsLike
-  /** Execute RPC: in_progress + running mark + broadcast (instant refresh). */
-  readonly executeTicket: (id: string, sessionId?: string, expectedHomeId?: string) => Promise<boolean>
+  /** The controller calls submit synchronously only for an acknowledged, current claim. */
+  readonly executeTicket: (id: string, sessionId: string, expectedHomeId: string | undefined, submit: () => boolean) => Promise<boolean>
   readonly useDoc: Selector<DocState>
   readonly closeDoc: () => void
   readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
@@ -326,15 +326,14 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
             claim.current = request
             setExecution('pending')
             try {
-              const accepted = await props.executeTicket(node.id, sessionId, doc.data.homeId)
-              if (claim.current !== request) return
-              if (!accepted) {
-                setExecution('failed')
-                return
-              }
-              inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
-              inputActions.submit()
-              setExecution('idle')
+              const accepted = await props.executeTicket(node.id, sessionId, doc.data.homeId, () => {
+                if (claim.current !== request) return false
+                inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
+                if (claim.current !== request) return false
+                inputActions.submit()
+                return true
+              })
+              if (claim.current === request) setExecution(accepted ? 'idle' : 'failed')
             } catch {
               if (claim.current === request) setExecution('failed')
             } finally {

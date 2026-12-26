@@ -46,7 +46,8 @@ it('initializes an absent .omt only for explicit workspace Epic creation', async
   const scope = 'workspace'
   const id = 'EPIC-0001'
   const expectedHomeId = fixture.globalHome.homeId
-  expect((await call('tree', { sessionId })).ok).toBe(true)
+  const originalTree = await call('tree', { sessionId })
+  expect(originalTree).toMatchObject({ ok: true, value: [{ id, homeId: expectedHomeId }] })
   expect(await call('search', { sessionId })).toMatchObject({ ok: true, value: expect.arrayContaining([
     expect.objectContaining({ id, homeId: expectedHomeId }),
   ]) })
@@ -62,6 +63,14 @@ it('initializes an absent .omt only for explicit workspace Epic creation', async
   expect((await call('update', { id, sessionId, expectedHomeId, title: 'Wrong' })).ok).toBe(false)
   expect(recent.list(sessionId)[0]).toBe('OTHER')
   const workspaceHomeId = (await service.homeFor(cwd)).homeId
+  const child = { sessionId, parentId: id, type: 'story', title: 'Only local' }
+  expect((await call('create', { ...child, expectedHomeId })).ok).toBe(false)
+  expect(await call('create', { ...child, expectedHomeId: workspaceHomeId })).toMatchObject({
+    ok: true, value: { id: 'STORY-0001' },
+  })
+  expect(await call('search', { sessionId, query: id })).toMatchObject({
+    ok: true, value: [{ id, homeId: workspaceHomeId, title: 'Local' }],
+  })
   expect(await call('get', { id, sessionId })).toMatchObject({
     ok: true, value: { scope, home: path, homeId: workspaceHomeId, node: { title: 'Local' } },
   })
@@ -98,6 +107,17 @@ it('search returns summaries for keyword and empty queries', async () => {
 
   const all = await handler('search', { query: '', limit: 20 })
   expect(all.value).toHaveLength(3)
+})
+
+it('offers the exact @ ticket before text matches, without duplicates or another home', async () => {
+  const id = 'TICKET-0001'
+  await service.createNode(fixture.globalHome, { type: 'epic', title: 'See TICKET-0001' })
+  const result = await handler('search', { query: ' ticket-0001 ', limit: 1 })
+  expect(result.value).toMatchObject([{ id, title: '登录接口', homeId: fixture.globalHome.homeId }])
+  await service.updateNode({ id, append: 'See TICKET-0001' })
+  const all = await handler('search', { query: id })
+  expect(all.value.map((row: { id: string }) => row.id)).toEqual([id, 'EPIC-0002'])
+  expect((await handler('search', { query: 'TICKET-9999' })).value).toEqual([])
 })
 
 it('get returns node detail with parent and body', async () => {

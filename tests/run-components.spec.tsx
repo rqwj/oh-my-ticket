@@ -401,7 +401,8 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
   interface PanelSpies {
     readonly saved: { filters: any; sessionId: string | undefined }[]
     readonly created: { input: any; sessionId: string | undefined }[]
-    readonly selected: { id: string; sessionId: string | undefined; scope: string | undefined }[]
+    readonly selected: { id: string; sessionId: string | undefined; scope: string | undefined; homeId?: string }[]
+    readonly archive: ReturnType<typeof vi.fn>
     loadFilters: (sessionId?: string) => Promise<any>
   }
   function renderPanel(
@@ -424,6 +425,7 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
       saved: [],
       created: [],
       selected: [],
+      archive: vi.fn(),
       loadFilters: () => Promise.resolve(saved ?? {
         query: '', showArchived: false, types: [], statuses: [], priorities: [], showId: false, sortOrder: 'none',
       }),
@@ -442,8 +444,8 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
           panelSpies.saved.push({ sessionId: targetSessionId, filters })
           return Promise.resolve()
         },
-        select: (id, targetSessionId, scope) => { panelSpies.selected.push({ id, sessionId: targetSessionId, scope }) },
-        archive: () => {},
+        select: (id, targetSessionId, scope, homeId) => { panelSpies.selected.push({ id, sessionId: targetSessionId, scope, homeId }) },
+        archive: panelSpies.archive,
         createNode: async (input, targetSessionId) => {
           panelSpies.created.push({ input, sessionId: targetSessionId })
           return await createNode(input, targetSessionId)
@@ -456,7 +458,7 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
     }
     const mounted = render(createElement(PanelHarness))
     const panelStores: Record<string, SnapshotStore<any>> = { ...stores, session }
-    return { container: mounted, spies, stores: panelStores, panelSpies }
+    return { container: mounted, spies, stores: panelStores, panelSpies, tree }
   }
 
   const flush = async (): Promise<void> => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) }) }
@@ -535,6 +537,26 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
     click(container.querySelector(`button[title="${zh['drawer.addChild']}"]`) as HTMLElement)
     const typeSelect = container.querySelector('form select[name="type"]') as HTMLSelectElement
     expect(Array.from(typeSelect.options).map(option => option.value)).toEqual(['substory', 'ticket'])
+  })
+
+  it('uses the original tree owner even when another library appears during child creation', async () => {
+    const row = treeNode('TICKET-0001', 'open')
+    const owner = (homeId: string) => ({ ...treeNode('STORY-0001', 'open', [row], 'story'), homeId })
+    const { container, panelSpies, spies, tree } = renderPanel({ status: 'ready', forest: [owner('first')] })
+    await settle()
+    const child = container.querySelector('[data-omt-id="TICKET-0001"]') as HTMLElement
+    click(child)
+    expect(panelSpies.selected).toMatchObject([{ id: row.id, homeId: 'first' }])
+    click(child.querySelector(`button[title="${zh['run.joinTitle']}"]`) as HTMLElement)
+    expect(spies.calls).toContainEqual({ name: 'joinRun', args: [row.id, 's1', 'first'] })
+    click(Array.from(child.querySelectorAll('button')).find(b => b.textContent?.trim() === '⛁')!)
+    expect(panelSpies.archive).toHaveBeenCalledWith(row.id, 's1', 'first')
+    click(container.querySelector(`button[title="${zh['drawer.addChild']}"]`) as HTMLElement)
+    const form = container.querySelector('form')!
+    setValue(form.querySelector('input')!, 'New item')
+    act(() => tree.set({ status: 'ready', forest: [owner('second')] }))
+    await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    expect(panelSpies.created).toMatchObject([{ input: { parentId: 'STORY-0001', expectedHomeId: 'first' } }])
   })
 
   it('requires an explicit home scope when creating a root Epic', async () => {
@@ -662,7 +684,7 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
   function renderDoc(
     data?: DocData,
     saveBodyOverride?: DocPanelProps['saveBody'],
-    composer?: Pick<DocPanelProps, 'executeTicket' | 'inputActions'>,
+    composer?: Pick<DocPanelProps, 'executeTicket' | 'inputActions'> & Partial<Pick<DocPanelProps, 'useDoc'>>,
   ) {
     const { bindings, spies } = makeBindings()
     const doc = createSnapshotStore({ status: 'ready', sessionId: 's1', data: data ?? docData() } as any)
@@ -675,8 +697,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     const container = render(createElement(DocOverlay, {
       useSessions: useStore(sessions),
       executeTicket: async () => true,
-      ...composer,
       useDoc: useStore(doc),
+      ...composer,
       closeDoc: () => {},
       setStatus: () => {},
       setArchived: () => {},
@@ -700,7 +722,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     let answer!: (accepted: boolean) => void
     const reply = new Promise<boolean>(resolve => { answer = resolve })
     const inputActions = { setDraft: vi.fn(), submit: vi.fn() }
-    const executeTicket = vi.fn(() => reply)
+    const executeTicket = vi.fn<DocPanelProps['executeTicket']>(async (_id, _session, _home, submit) =>
+      (await reply) && submit())
     const { container, doc } = renderDoc(data, undefined, { inputActions, executeTicket })
     const execute = byText(container, zh['doc.execute']) as HTMLButtonElement
     return { container, doc, execute, executeTicket, inputActions, answer }
@@ -716,6 +739,40 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     await act(async () => answer(true))
     expect(inputActions.setDraft).toHaveBeenCalledWith('@TICKET-0001 ' + zh['doc.executeDraft'])
     expect(inputActions.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Execute disabled between confirmation and a delayed document refresh', async () => {
+    const data = docData({ scope: 'workspace', home: '/project', homeId: 'project',
+      node: { ...treeNode('TICKET-0001', 'open'), revision: 1 } })
+    const running = { sessionId: 's1', sessionLabel: 'S1', since: new Date().toISOString() }
+    const inputActions = { setDraft: vi.fn(), submit: vi.fn() }
+    let finish!: () => void
+    let reads = 0
+    const controller = new OmtController({
+      async call(_channel, method, payload) {
+        if (method === 'get') {
+          if (++reads === 1) return { ok: true, value: data }
+          await new Promise<void>(resolve => { finish = resolve })
+          return { ok: true, value: { ...data, running } }
+        }
+        if (method === 'tree') return { ok: true, value: [] }
+        return { ok: true, value: { ...payload as object, homeId: 'project', revision: 2,
+          ...(method === 'execute-confirm' ? { running } : {}) } }
+      },
+    })
+    await controller.select(data.node.id, 's1', 'workspace')
+    const { container } = renderDoc(data, undefined, {
+      executeTicket: controller.executeTicket, useDoc: useStore(controller.doc), inputActions,
+    })
+    const execute = byText(container, zh['doc.execute']) as HTMLButtonElement
+    await act(async () => execute.click())
+    expect(reads).toBe(2)
+    expect(execute.disabled).toBe(true)
+    click(execute)
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(execute.disabled).toBe(true)
+    act(() => controller.dispose())
   })
 
   it.each(['denied', 'closed', 'same-id-other-home', 'same-path-new-owner'])('drops an execution reply when %s', async reason => {
