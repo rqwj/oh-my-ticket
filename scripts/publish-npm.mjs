@@ -7,7 +7,7 @@ import { createReadStream } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-export async function publishArchive(expected, lookup, upload) {
+export async function publishArchive(expected, lookup, upload, wait = delay) {
   const check = async () => {
     const response = await lookup()
     if (!response.ok) {
@@ -21,8 +21,10 @@ export async function publishArchive(expected, lookup, upload) {
   }
   if (await check()) return
   await upload()
-  for (const wait of [0, 1000, 3000, 6000, 12000, 24000]) {
-    if (wait) await delay(wait)
+  // A successful publish can precede registry visibility by several minutes.
+  // Check immediately, then poll for up to ten minutes. Never repeat the PUT.
+  for (let attempt = 0; attempt <= 20; attempt++) {
+    if (attempt) await wait(30_000)
     if (await check()) return
   }
   throw new Error('npm registry has not confirmed this version. Check before retrying.')
