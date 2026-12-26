@@ -23,6 +23,19 @@ use std::time::{Duration, Instant};
 
 type Outcome<T> = Result<T, &'static str>;
 const LOST: &str = "receiptLost";
+const RETRY_DELAYS_MS: [u64; 4] = [50, 200, 500, 1_000];
+const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+
+// A connector or RPC has its own socket deadline. Do not multiply a slow
+// timeout by the retry count when it has already consumed the recovery window.
+fn wait_for_retry(start: Instant, delay_ms: u64) -> Outcome<()> {
+    let delay = Duration::from_millis(delay_ms);
+    if start.elapsed().saturating_add(delay) >= RECOVERY_WINDOW {
+        return Err(LOST);
+    }
+    std::thread::sleep(delay);
+    Ok(())
+}
 
 struct Guard<'a> {
     rt: &'a Path,
@@ -47,14 +60,15 @@ impl Guard<'_> {
             LOST
         })
     }
-    fn lookup(&mut self) -> Outcome<Attempt> {
-        let state = self.call(
-            "github/state",
-            json!({"previewId":self.id,"lookupOnly":true}),
-        )?;
+    fn checked_attempt(&self, state: &Value, original: Option<&Attempt>) -> Outcome<Attempt> {
         let a: Attempt = serde_json::from_value(state["attempt"].clone()).map_err(|_| LOST)?;
         if !matches_attempt(&a, &self.spec.home_id)
             || a.attempt_id != self.id
+            || original.is_some_and(|first| {
+                first.preview != a.preview
+                    || first.created_at_ms != a.created_at_ms
+                    || first.approved_by != a.approved_by
+            })
             || self.spec.harness != WRITER
             || self.spec.role != ExecRole::Worker
             || self.spec.agent_id != a.agent_id
@@ -69,6 +83,13 @@ impl Guard<'_> {
             return Err(LOST);
         }
         Ok(a)
+    }
+    fn lookup(&mut self, original: Option<&Attempt>) -> Outcome<Attempt> {
+        let state = self.call(
+            "github/state",
+            json!({"previewId":self.id,"lookupOnly":true}),
+        )?;
+        self.checked_attempt(&state, original)
     }
     fn advance(&mut self, action: &str, mut params: Value) -> Outcome<Attempt> {
         params["action"] = json!(action);
@@ -92,7 +113,7 @@ impl Guard<'_> {
     }
     fn check(&mut self, a: &Attempt) -> Outcome<()> {
         self.interrupt(a)?;
-        // Only the read-only heartbeat can be retried after reconnect.
+        // Never retry claim, report or verify after an ambiguous reply.
         let refreshed = self
             .advance("check", json!({}))
             .or_else(|_| self.advance("check", json!({})))?;
@@ -102,6 +123,56 @@ impl Guard<'_> {
             _ => Err(LOST),
         }
     }
+
+    fn unavailable(&mut self, a: &Attempt, retry_at: Option<i64>) -> Outcome<()> {
+        let p = &a.preview;
+        let repo = &p.source.repository_id;
+        let mut obs =
+            json!({"mode":"unavailable","repositoryId":repo,"projectRevision":p.project_revision});
+        if let Some(at) = retry_at {
+            obs["retryAtMs"] = json!(at);
+        }
+        if self.call("github/sync", obs.clone()).is_ok() {
+            return Ok(());
+        }
+        // Never repeat the GitHub GET or recompute its absolute deadline.
+        // A missing reply can also mean this observation already committed.
+        let start = Instant::now();
+        for delay in RETRY_DELAYS_MS {
+            wait_for_retry(start, delay)?;
+            let Ok(state) = self.call("github/state", json!({"previewId":self.id})) else {
+                continue;
+            };
+            let current = self.checked_attempt(&state, Some(a))?;
+            let project = state["projects"]
+                .as_array()
+                .ok_or(LOST)?
+                .iter()
+                .find(|project| project["repository"]["repositoryId"] == *repo)
+                .ok_or(LOST)?;
+            if project["enabled"] != true || project["revision"] != p.project_revision {
+                return Err(LOST);
+            }
+            if state["inboxes"].as_array().ok_or(LOST)?.iter().any(|i| {
+                i["repositoryId"] == *repo
+                    && i["available"] == false
+                    && i["retryAtMs"].as_i64() >= retry_at
+            }) {
+                return Ok(());
+            }
+            if current.state.terminal()
+                || retry_at.is_some_and(|at| at <= remote::now_ms())
+                || start.elapsed() >= RECOVERY_WINDOW
+            {
+                return Err(LOST);
+            }
+            if self.call("github/sync", obs.clone()).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(LOST)
+    }
+
     fn source(&mut self, a: &Attempt) -> Outcome<Value> {
         self.interrupt(a)?;
         let p = &a.preview;
@@ -111,32 +182,29 @@ impl Guard<'_> {
             repository_id: source.repository_id.clone(),
             private: source.private,
         };
-        let result = remote::issue(&repo, source.number);
-        let mut obs =
-            json!({"repositoryId":source.repository_id,"projectRevision":p.project_revision});
-        let reason = match result {
+        match remote::issue(&repo, source.number) {
             Ok(issue) if p.source_matches(&issue.source) => {
                 self.interrupt(a)?;
-                return Ok(json!(issue.source));
+                Ok(json!(issue.source))
             }
             Ok(issue) if issue.source.private == source.private => {
-                obs["mode"] = json!("observe");
-                obs["sources"] = json!([issue.source]);
-                "sourceChanged"
+                self.call(
+                    "github/sync",
+                    json!({
+                        "repositoryId":source.repository_id, "projectRevision":p.project_revision,
+                        "mode":"observe", "sources":[issue.source]
+                    }),
+                )?;
+                Err("sourceChanged")
             }
             unavailable => {
-                obs["mode"] = json!("unavailable");
-                if let Some(at) = unavailable
+                let retry_at = unavailable
                     .err()
-                    .and_then(|err| err.retry_at_ms(remote::now_ms()))
-                {
-                    obs["retryAtMs"] = json!(at);
-                }
-                "sourceUnavailable"
+                    .and_then(|err| err.retry_at_ms(remote::now_ms()));
+                self.unavailable(a, retry_at)?;
+                Err("sourceUnavailable")
             }
-        };
-        let _ = self.call("github/sync", obs);
-        Err(reason)
+        }
     }
 
     fn submit(
@@ -162,13 +230,62 @@ impl Guard<'_> {
         self.advance(action, params)
     }
 
-    fn perform(&mut self) -> Outcome<Attempt> {
-        let a = self.lookup()?;
+    // A lost reply may hide a committed verification or terminal receipt.
+    // Re-read the ledger and local shim identity before each redelivery.
+    // The daemon still requires the original principal and proof.
+    fn settle(&mut self, mut original: Option<Attempt>, reason: &'static str) -> Outcome<Attempt> {
+        let action = match reason {
+            "stopped" | "sourceChanged" | "sourceUnavailable" | "baselineChanged"
+            | "policyChanged" => "stopped",
+            _ => "failed",
+        };
+        let start = Instant::now();
+        for delay in [0].into_iter().chain(RETRY_DELAYS_MS) {
+            if delay != 0 || reason == LOST || original.is_none() {
+                wait_for_retry(start, delay)?;
+                match self.lookup(original.as_ref()) {
+                    Ok(current) if current.state.terminal() => return Ok(current),
+                    Ok(current) => original = Some(current),
+                    Err(_) if self.rpc.is_none() => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            if start.elapsed() >= RECOVERY_WINDOW {
+                return Err(LOST);
+            }
+            if let Ok(receipt) = self.advance(action, json!({"reason":reason})) {
+                return Ok(receipt);
+            }
+        }
+        // Even the last response could have been lost after commit.
+        if start.elapsed() >= RECOVERY_WINDOW {
+            return Err(LOST);
+        }
+        self.lookup(original.as_ref())
+            .and_then(|current| current.state.terminal().then_some(current).ok_or(LOST))
+    }
+
+    fn execute(&mut self) -> Outcome<Attempt> {
+        let a = match self.lookup(None) {
+            Ok(a) => a,
+            // A broken initial connection grants no permission to start.
+            // Recover only to close the original attempt with its proof.
+            Err(_) if self.rpc.is_none() => return self.settle(None, LOST),
+            Err(error) => return Err(error),
+        };
+        if a.state.terminal() {
+            return Ok(a);
+        }
+        self.perform(&a)
+            .or_else(|reason| self.settle(Some(a), reason))
+    }
+
+    fn perform(&mut self, a: &Attempt) -> Outcome<Attempt> {
         if a.state != Phase::Queued {
             return Err("stopped");
         }
         let p = &a.preview;
-        self.interrupt(&a)?;
+        self.interrupt(a)?;
         let home = self
             .spec
             .home_path
@@ -179,7 +296,7 @@ impl Guard<'_> {
             .filter(|r| workspace_matches(&home, r))
             .ok_or("workspaceUnavailable")?;
         let mut workspace =
-            Workspace::for_attempt(self.rt, repo, &a).map_err(|_| "baselineChanged")?;
+            Workspace::for_attempt(self.rt, repo, a).map_err(|_| "baselineChanged")?;
         let prompt = workspace.prompt().map_err(|_| "workspaceUnavailable")?;
         let launch = rules(self.rt, repo, &p.spec).map_err(|_| "policyChanged")?;
         if launch.hash != p.policy_hash {
@@ -202,26 +319,26 @@ impl Guard<'_> {
         if let Some(model) = &p.spec.model {
             worker.args(["--model", model]);
         }
-        let claimed = self.submit(&a, repo, "claim", json!({}))?;
+        let claimed = self.submit(a, repo, "claim", json!({}))?;
         if claimed.state != Phase::Running {
             return Err(LOST);
         }
-        let (code, output) = self.process(&a, worker, Some(prompt))?;
+        let (code, output) = self.process(a, worker, Some(prompt))?;
         if code != 0 {
             return Err("workerFailed");
         }
-        self.check(&a)?;
+        self.check(a)?;
         let bytes = workspace.apply(&output).map_err(|_| "proposalRejected")?;
-        let path = patch_path(self.rt, &a, true).ok_or("workspaceUnavailable")?;
+        let path = patch_path(self.rt, a, true).ok_or("workspaceUnavailable")?;
         let patch = std::str::from_utf8(&bytes).map_err(|_| "proposalRejected")?;
         omt_harness::atomic_json::write_atomic(&path, patch).map_err(|_| "workspaceUnavailable")?;
         let candidate_hash = sha256_hex(&bytes);
-        let reported = self.submit(&a, repo, "report", json!({"candidateHash":candidate_hash}))?;
+        let reported = self.submit(a, repo, "report", json!({"candidateHash":candidate_hash}))?;
         if reported.state != Phase::Reported || verified_path(self.rt, &reported).is_none() {
             return Err("proposalRejected");
         }
         let validator = workspace.validator().map_err(|_| "validatorFailed")?;
-        let (exit_code, _) = self.process(&a, validator, None)?;
+        let (exit_code, _) = self.process(a, validator, None)?;
         let evidence = Evidence {
             attempt_id: a.attempt_id.clone(),
             base: p.base.clone(),
@@ -232,7 +349,7 @@ impl Guard<'_> {
         if verified_path(self.rt, &reported).is_none() {
             return Err("proposalRejected");
         }
-        self.submit(&a, repo, "verify", json!({"evidence":evidence}))
+        self.submit(a, repo, "verify", json!({"evidence":evidence}))
     }
 
     fn process(
@@ -433,32 +550,16 @@ pub(crate) fn run(
         connect,
         rpc: None,
     };
-    let result = match guard.perform() {
-        Ok(a) => Ok(a),
-        Err(reason) => {
-            let action = if matches!(
-                reason,
-                "stopped"
-                    | "sourceChanged"
-                    | "sourceUnavailable"
-                    | "baselineChanged"
-                    | "policyChanged"
-            ) {
-                "stopped"
-            } else {
-                "failed"
-            };
-            guard
-                .advance(action, json!({"reason":reason}))
-                .or_else(|_| guard.lookup())
-        }
-    };
+    let result = guard.execute();
     let (phase, detail) = match &result {
         Ok(a) if a.state.terminal() => (a.state, a.reason.as_deref().unwrap_or("finished")),
         _ => (Phase::Unknown, LOST),
     };
     finish(rt, spec, phase, detail).map_err(|_| "无法保存派工终态".to_string())
 }
+
+#[cfg(test)]
+mod receipts;
 
 #[cfg(test)]
 mod tests {

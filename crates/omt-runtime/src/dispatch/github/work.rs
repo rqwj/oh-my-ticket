@@ -42,6 +42,9 @@ impl Record {
             a.preview.spec.goal = "原派工内容已隐藏".into();
             a.preview.spec.paths = vec!["[hidden]".into()];
             a.preview.spec.check = "[hidden]".into();
+            if let Some(evidence) = &mut a.evidence {
+                evidence.check.clone_from(&a.preview.spec.check);
+            }
             a.preview.spec.model = None;
             if matches!(a.state, Phase::Queued | Phase::Running | Phase::Reported) {
                 a.state = Phase::Stopping;
@@ -164,16 +167,30 @@ pub(super) fn add_inboxes(
 
 pub(super) fn add_state(ctx: &Ctx, params: &Value, result: &mut Value) -> Result<()> {
     let conn = ctx.storage.conn();
-    let mut stmt=conn.prepare("SELECT value FROM meta WHERE key GLOB 'github.attempt.*' ORDER BY rowid DESC LIMIT 100")
+    let mut stmt = conn
+        .prepare("SELECT value FROM meta WHERE key GLOB 'github.attempt.*' ORDER BY rowid DESC LIMIT 100")
         .map_err(store_sql("github history"))?;
     let mut attempts = vec![];
+    let mut seen = BTreeSet::new();
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(store_sql("github history query"))?;
     for row in rows {
         let data = row.map_err(store_sql("github history read"))?;
         let item: Record = serde_json::from_str(&data).map_err(|_| conflict("无法读取派工历史"))?;
-        attempts.push(item.checked().attempt);
+        if seen.insert(item.attempt.attempt_id.clone()) {
+            attempts.push(item.checked().attempt);
+        }
+    }
+    // Updating a lost receipt does not change its rowid. Keep older unresolved
+    // attempts reachable for status and stop, even before a shim has claimed them.
+    for id in active(ctx)?.into_iter().rev() {
+        if seen.insert(id.clone()) {
+            let attempt = required_record(ctx, &id)?.attempt;
+            if !attempt.state.terminal() {
+                attempts.push(attempt);
+            }
+        }
     }
     result["attempts"] = json!(attempts);
     if let Some(id) = opt_str(params, "previewId") {

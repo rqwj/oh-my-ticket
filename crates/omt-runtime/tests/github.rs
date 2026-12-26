@@ -796,6 +796,54 @@ fn legacy_attempt_with_credentials_is_redacted_but_can_still_be_stopped() {
     }
 }
 
+#[test]
+fn legacy_check_is_hidden_in_both_the_spec_and_verification_evidence() {
+    use omt_storage::store;
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c, _, p) = setup(&ctx);
+    c.sync(&p, &[issue()]);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    let synthetic = format!("github_pat_{}", "Example0".repeat(6));
+    for (exit, state) in [(1, "verificationFailed"), (0, "verified")] {
+        let preview = c.plan(&p, &issue(), None);
+        let a = c.approve(&preview);
+        c.advance(step(&a, "claim"), "running");
+        c.advance(report(&a), "reported");
+        let verified = c.advance(verify(&a, exit), state);
+        assert_eq!(verified["evidence"]["check"], preview["spec"]["check"]);
+
+        let key = format!("github.attempt.{}", a["attemptId"].as_str().unwrap());
+        let mut record: Value =
+            serde_json::from_str(&store::get_meta(&conn, &key).unwrap().unwrap()).unwrap();
+        let check = json!(format!("ci/{synthetic}.sh"));
+        record["attempt"]["preview"]["spec"]["check"] = check.clone();
+        record["attempt"]["evidence"]["check"] = check;
+        store::set_meta(&conn, &key, &record.to_string()).unwrap();
+
+        let history = c.call("github/state", json!({}));
+        let lookup = c.call(
+            "github/state",
+            json!({"previewId":a["attemptId"],"lookupOnly":true}),
+        );
+        let replay = c.call("github/confirm", confirm(&preview));
+        assert_eq!(replay["created"], false);
+        for result in [&history, &lookup, &replay] {
+            assert!(!result.to_string().contains(&synthetic));
+        }
+        for item in [
+            &history["attempts"][0],
+            &lookup["attempt"],
+            &replay["attempt"],
+        ] {
+            assert_eq!(item["attemptId"], a["attemptId"]);
+            assert_eq!(item["state"], state);
+            assert_eq!(item["preview"]["spec"]["check"], "[hidden]");
+            assert_eq!(item["evidence"]["check"], "[hidden]");
+            assert_eq!(item["evidence"]["exitCode"], exit);
+        }
+    }
+}
+
 fn sync(project: &Value, mode: &str, sources: &[Value]) -> Value {
     json!({"mode":mode,"repositoryId":project["repository"]["repositoryId"],"projectRevision":project["revision"],"sources":sources})
 }
@@ -1103,6 +1151,46 @@ fn approval_has_one_consumer_and_one_managed_item_across_clients() {
     assert!(c.call("github/state", stale.clone())["preview"].is_null());
     assert_eq!(c.call("github/discard", stale)["discarded"], false);
     assert_eq!(c.lookup(&a3), a3);
+}
+
+#[test]
+fn unclaimed_attempt_remains_recoverable_beyond_the_recent_history_limit() {
+    let ctx = TestCtx::spawn();
+    let (_proc, endpoint, mut c, _, p) = setup(&ctx);
+    let mut other = issue();
+    other["issueId"] = "883".into();
+    other["number"] = 43.into();
+    c.sync(&p, &[issue(), other.clone()]);
+    let preview = c.plan(&p, &issue(), None);
+    let lost = c.approve(&preview);
+    for _ in 0..100 {
+        let plan = c.plan(&p, &other, None);
+        let attempt = c.approve(&plan);
+        c.advance(step(&attempt, "stop"), "stopped");
+    }
+    let plan = c.plan(&p, &other, None);
+    let latest = c.approve(&plan);
+    c.advance(step(&lost, "unknown"), "unknown");
+
+    // A new operator has no saved preview ID and no shim registration.
+    let mut desktop = Client::new(&endpoint, "desktop");
+    let state = desktop.call("github/state", json!({}));
+    let attempts = state["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 101);
+    assert_eq!(attempts[0], latest);
+    let recovered = &attempts[100];
+    assert_eq!(recovered["attemptId"], lost["attemptId"]);
+    assert_eq!(recovered["state"], "unknown");
+    desktop.advance(
+        json!({"action":"stop","attemptId":recovered["attemptId"]}),
+        "stopped",
+    );
+    let state = desktop.call("github/state", json!({}));
+    let attempts = state["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 100);
+    assert!(!attempts.iter().any(|a| a["attemptId"] == lost["attemptId"]));
+    let retry = desktop.plan(&p, &issue(), None);
+    assert_eq!(retry["previousAttemptId"], lost["attemptId"]);
 }
 
 #[test]
