@@ -5,6 +5,7 @@
  * mirrored: src/host/core.ts (startRun/pauseRun/resumeRun/cancelRun/
  * retryItem/removeRunItem) — keep the two sides aligned.
  */
+import { canReviewRun } from '../run-review.ts'
 import type { RunItemState, RunSummary } from './store.ts'
 
 /**
@@ -69,6 +70,6 @@ export function canRemoveItem(item: ItemLike): boolean {
 }
 
 /** 确认入口 (TICKET-0070): only awaiting_confirmation items confirm/reject. */
-export function canConfirmItem(item: ItemLike): boolean {
-  return item.state === 'awaiting_confirmation'
+export function canConfirmItem(item: ItemLike, run: Pick<RunSummary, 'status' | 'executionRestricted'>): boolean {
+  return item.state === 'awaiting_confirmation' && canReviewRun(run.status, run.executionRestricted)
 }

@@ -28,6 +28,7 @@
  * 被包容（warn），绝不抛出。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { canReviewRun } from '../run-review.ts'
 import type { AgentsLike } from './agents-like.ts'
 import { pluginUserMessage } from './messages.ts'
 import type { OmtRunEvent, OmtService } from './service.ts'
@@ -175,7 +176,7 @@ export function createOmtRunNotifier(ctx: Context): {
         }
         return
       }
-      if (!event.executionRestricted && item.state === 'awaiting_confirmation') {
+      if (item.state === 'awaiting_confirmation' && canReviewRun(event.run.status, event.executionRestricted)) {
         enqueue(item.executor_session_id, [awaitingLine(event.run, item)], false)
       }
       return

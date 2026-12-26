@@ -31,6 +31,7 @@ import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionRpcResult as RpcResult } from '@deepseek-ai/dsh-client-connection'
 import type { AgentsLike } from './agents-like.ts'
 import { HANDOFF_WINDOW_MS } from '../execute-handoff.ts'
+import { canReviewRun } from '../run-review.ts'
 import { pluginUserMessage } from './messages.ts'
 import {
   coerceSavedFilters,
@@ -767,8 +768,10 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           // Reject reopens the ticket via node/update, outside the daemon's
           // run/control guard. Never infer permission from item state alone.
           const snapshot = await service.fetchRun(home, id)
-          if (snapshot.executionRestricted) {
-            throw new OmtError('CONFLICT', `run ${id} 限制普通执行，不能在此确认或打回。请核对 GitHub 派工记录和父项。`)
+          if (!canReviewRun(snapshot.run.status, snapshot.executionRestricted)) {
+            throw new OmtError('CONFLICT', snapshot.executionRestricted
+              ? `run ${id} 限制普通执行，不能在此确认或打回。请核对 GitHub 派工记录和父项。`
+              : `run ${id} 当前状态为 ${snapshot.run.status}，仅在运行或暂停时可确认或打回。`)
           }
           const current = snapshot.items.find(item => item.node_id === nodeId)
           if (current === undefined) throw new OmtError('NOT_FOUND', `run ${id} has no item for node: ${nodeId}`)

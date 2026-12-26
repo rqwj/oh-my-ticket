@@ -405,6 +405,21 @@ describe('run-confirm', () => {
     expect((await handler('run-show', target)).value.run).toMatchObject(restricted)
     const canceled = await handler('run-control', { ...target, action: 'cancel' })
     expect(canceled.value.run).toMatchObject({ ...restricted, status: 'canceled', canCancel: false })
+    // A second checkout clears the restriction, but cancellation leaves the
+    // item awaiting confirmation. Stale buttons must not reopen the ticket.
+    await writeFile(path, original)
+    const restored = await service.fetchRun(fixture.globalHome, runId)
+    expect(restored.executionRestricted).not.toBe(true)
+    expect(restored.run.status).toBe('canceled')
+    expect(restored.items[0]?.state).toBe('awaiting_confirmation')
+    for (const decision of ['reject', 'confirm']) {
+      const result = await handler('run-confirm', { ...target, nodeId: ticket.id, decision })
+      expect(result.ok).toBe(false)
+      expect(result.error.message).toContain('CONFLICT')
+    }
+    expect(update).not.toHaveBeenCalled()
+    expect(report).not.toHaveBeenCalled()
+    expect(await readFile(path, 'utf8')).toBe(original)
   })
 
   it('rejects only the owning Run ticket when the workspace has a namesake but no Run', async () => {

@@ -285,8 +285,25 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
     expect(container.textContent).toContain(zh['run.itemState.skipped'])
   })
 
-  it('awaiting_confirmation items expose 确认完成/打回 (run-confirm)', () => {
-    const { bindings, spies } = makeBindings({ runDetail: detailReady })
+  it.each(['pending', 'canceled', 'interrupted', 'completed', 'completed_with_failures'] as const)(
+    'hides confirmation and rejection for a stale awaiting item in a %s Run', status => {
+      const runDetail = {
+        ...detailReady,
+        data: { ...detailReady.data, run: { ...detailReady.data.run, status } },
+      }
+      const { bindings } = makeBindings({ runDetail })
+      const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+      expect(byText(container, zh['run.action.confirmDone'])).toBeUndefined()
+      expect(byText(container, zh['run.action.reject'])).toBeUndefined()
+    },
+  )
+
+  it.each(['running', 'paused'] as const)('awaiting_confirmation items expose 确认完成/打回 in a %s Run', status => {
+    const runDetail = {
+      ...detailReady,
+      data: { ...detailReady.data, run: { ...detailReady.data.run, status } },
+    }
+    const { bindings, spies } = makeBindings({ runDetail })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     click(byText(container, zh['run.action.confirmDone']) as HTMLElement)
     expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'confirm', 's1', 'run-home'] })

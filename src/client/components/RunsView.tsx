@@ -182,7 +182,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
       )}
       {item.last_error !== undefined && <div className={css.itemError} title={item.last_error}>{item.last_error}</div>}
       <div className={css.itemActions}>
-        {!restricted && canConfirmItem(item) && (
+        {canConfirmItem(item, run) && (
           <>
             <button
               type="button"
