@@ -2,7 +2,9 @@
 // permissions, eligibility, identity matching, and all wire mutations.
 import type {
   GitHubAttempt as Attempt,
+  GitHubBinding as Binding,
   GitHubConfirmResult as ConfirmResult,
+  GitHubDiscardResult as DiscardResult,
   GitHubInbox as Inbox,
   GitHubIssueSource as Source,
   GitHubPreview as Plan,
@@ -123,11 +125,19 @@ const reasons: Record<string, string> = {
   interrupted: '执行中断',
 }
 const ref = (s: Source) => s.repository + '#' + s.number
+const sameIssue = (a: Source, b: Source) => a.repositoryId === b.repositoryId && a.issueId === b.issueId
 const titleKey = (s: Source) => [s.repositoryId, s.issueId, s.contentHash].join(':')
-const date = (ms?: number) =>
-  ms ? new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC' : '尚未读取'
+function date(ms?: number) {
+  if (ms == null || ms === 0) return '尚未读取'
+  const time = new Date(ms)
+  if (!Number.isFinite(time.getTime())) return '时间无效'
+  return time.toISOString().slice(0, 19).replace('T', ' ') + ' UTC'
+}
 const lines = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join('\n')
 const active = (a: Attempt) => ['queued', 'running', 'reported', 'stopping'].includes(a.state)
+// Reconnecting the native bridge recreates the panel. Keep only unresolved
+// IDs in this process, scoped to their home, until checked or dismissed.
+const unresolved = new Map<string, Set<string>>()
 export const plain = (text: string) =>
   text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '�')
 function sourceRows(issue: Issue, summary = false): GitHubRow[] {
@@ -181,7 +191,12 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
   })
   let draft: Record<string, string> = initial()
   let data: State | undefined
-  let tab: Section = 'import'
+  const pending = () => unresolved.get(home.homeId)
+  function clearReminder(id: string) {
+    const ids = pending()
+    if (ids?.delete(id) && !ids.size) unresolved.delete(home.homeId)
+  }
+  let tab: Section = pending()?.size ? 'history' : 'import'
   let mode: Mode = { kind: 'list' }
   let error = '',
     message = '',
@@ -299,6 +314,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
   }
   function setState(next: State) {
     data = next
+    for (const a of next.attempts ?? []) if (a.homeId === home.homeId) clearReminder(a.attemptId)
     if (!titles.size) return
     const visible = new Set(next.inboxes?.flatMap((box) => box.sources.map(titleKey)))
     for (const key of titles.keys()) if (!visible.has(key)) titles.delete(key)
@@ -314,7 +330,8 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     }
     setState(next)
     if (first) {
-      if (!next.projects.length) list('config')
+      if (pending()?.size) list('history')
+      else if (!next.projects.length) list('config')
       else if (openAt) list(openAt)
       else if (selectedId && next.bindings.some((b) => b.nodeId === selectedId)) list('links')
     }
@@ -322,9 +339,25 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     // newer draft, attempt or stop confirmation.
     if (writeVersion !== undefined && writeVersion !== version && mode.kind === 'list') publish()
   }
-  async function reloadAfterWrite(at = version) {
+  async function reloadAfterWrite(at: number) {
+    if (!update) return
     onChanged()
     await load(false, at)
+  }
+  async function confirmWrite<T>(
+    action: ReviewAction | Link['action'],
+    params: Params,
+    next: Section,
+    notice: (result: T) => string,
+  ) {
+    const at = version
+    const result = await request<T>(action, params)
+    if (at === version) {
+      draft = initial()
+      list(next)
+      message = notice(result)
+    }
+    await reloadAfterWrite(at)
   }
   async function review(action: ReviewAction, params: Params) {
     const { warning, project, receipt } = await ask<{ warning: string; project?: Project; receipt: string }>(
@@ -338,35 +371,53 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     const link = await ask<Link>('preview', params)
     change({ kind: 'link', link, params })
   }
-  async function finishLink({ link, params }: Extract<Mode, { kind: 'link' }>) {
-    const payload = link.action === 'accept' ? { nodeId: link.nodeId } : params
-    const r = await ask<{ nodeId: string }>(link.action, { ...payload, confirm: link.receipt })
-    list('links')
-    draft = initial()
-    message = r.nodeId + ' 已关联。未启动 Agent。'
-    await reloadAfterWrite()
+  function finishLink({ link, params }: Extract<Mode, { kind: 'link' }>) {
+    const { reference, parentId } = params
+    const payload = {
+      create: { reference, ...(parentId ? { parentId } : {}) },
+      attach: { reference, nodeId: link.nodeId },
+      accept: { nodeId: link.nodeId },
+    }[link.action]
+    return confirmWrite<{ nodeId: string }>(
+      link.action,
+      { ...payload, confirm: link.receipt },
+      'links',
+      (r) => r.nodeId + ' 已关联。未启动 Agent。',
+    )
   }
   async function refreshInbox(p: Project) {
     const at = version
+    let r: { inbox: Inbox; issues: { source: Source; title: string }[] }
     try {
-      const r = await ask<{ inbox: Inbox; issues: { source: Source; title: string }[] }>('inbox', {
-        repository: p.repository.fullName,
-      })
-      for (const row of r.issues) titles.set(titleKey(row.source), plain(row.title))
-      if (data)
-        setState({
-          ...data,
-          inboxes: [...(data.inboxes ?? []).filter((i) => i.repositoryId !== r.inbox.repositoryId), r.inbox],
-        })
-      offset = 0
-      message = p.repository.fullName + ' 已读取，' + r.inbox.sources.length + ' 个候选'
+      r = await request('inbox', { repository: p.repository.fullName })
     } catch (e) {
-      if (update && at === version) await load(false)
+      if (update) await load(false, at)
       throw e
     }
+    if (!update) return
+    for (const row of r.issues) titles.set(titleKey(row.source), plain(row.title))
+    // A sync can revoke attempts as well as change the inbox.
+    await load(false, at)
+    if (at !== version) return
+    offset = 0
+    message = p.repository.fullName + ' 已读取，' + r.inbox.sources.length + ' 个候选'
   }
-  async function compose(target: Target, previous?: Spec) {
-    const { issue } = await ask<Link>('preview', target)
+  function canPlan(b: Binding, source?: Source) {
+    return (
+      !global && b.canPlan && !b.missing && !b.detached && b.source && (!source || sameIssue(b.source, source))
+    )
+  }
+  function canRedraft(a: Attempt) {
+    return data?.bindings.some((b) => b.nodeId === a.nodeId && canPlan(b, a.preview.source))
+  }
+  async function compose(target: Target, attempt?: Attempt) {
+    const { issue, nodeId } = await ask<Link>('preview', target)
+    if (
+      attempt &&
+      (!canRedraft(attempt) || nodeId !== attempt.nodeId || !sameIssue(attempt.preview.source, issue.source))
+    )
+      throw new Error('工单或 Issue 关联已变化，请刷新关联票后重新拟定')
+    const previous = attempt?.preview.spec
     Object.assign(draft, {
       goal: previous?.goal ?? '',
       paths: previous?.paths.join('\n') ?? '',
@@ -397,10 +448,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
       discardAbandoned(result.preview)
       return
     }
-    if (
-      issue.source.contentHash !== result.issue.source.contentHash ||
-      issue.source.issueId !== result.issue.source.issueId
-    ) {
+    if (issue.source.contentHash !== result.issue.source.contentHash || !sameIssue(issue.source, result.issue.source)) {
       change({ kind: 'draft', target, issue: result.issue })
       await ask('discard', { previewId: result.preview.previewId })
       throw new Error('拟定期间 Issue 内容或身份已变化，请核对下方原文并重新预览')
@@ -414,18 +462,35 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
       warning: result.warning,
     })
   }
-  async function status(previewId: string) {
-    const at = version
-    const result = await ask<Status>('status', { previewId })
-    if (at !== version) return
+  async function lookup(previewId: string) {
+    const result = await ask<Status | { preview: Plan }>('status', { previewId })
+    if (!('preview' in result)) return result
+    if (result.preview.previewId !== previewId || result.preview.homeId !== home.homeId)
+      throw new Error('派工预览与当前工作区或编号不匹配')
+    clearReminder(previewId)
+    message = '预览 ' + previewId + ' 尚未确认，未查到对应派工。'
+  }
+  function showStatus(previewId: string, result: Status) {
     if (!result.attempt) throw new Error('尚无已确认的派工，请刷新记录核对')
     if (result.attempt.attemptId !== previewId || result.attempt.homeId !== home.homeId)
       throw new Error('派工记录与当前工作区或编号不匹配')
+    clearReminder(previewId)
+    if (data?.attempts) {
+      data = { ...data, attempts: data.attempts.map((a) => (a.attemptId === previewId ? result.attempt : a)) }
+    }
     // A heartbeat should not move the stop button out of reach on a small screen.
     if (mode.kind === 'status' && !mode.stopping && mode.result.attempt.attemptId === previewId)
       mode = { kind: 'status', result }
     else change({ kind: 'status', result })
-    if (!active(result.attempt)) await load(false)
+  }
+  async function status(previewId: string) {
+    const at = version
+    const result = await lookup(previewId)
+    if (!result || at !== version) return
+    const recovering = pending()?.has(previewId)
+    showStatus(previewId, result)
+    if (recovering) await reloadAfterWrite(at)
+    else if (!active(result.attempt)) await load(false)
   }
   async function run(previewId: string) {
     // Once sent, only query status on an ambiguous response. Never resubmit.
@@ -435,15 +500,23 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     try {
       r = await request<ConfirmResult>('run', { previewId, confirm: true })
     } catch (e) {
+      unresolved.set(home.homeId, (pending() ?? new Set<string>()).add(previewId))
       if (!update) return
-      await load(false, at)
-      if (!update) return
-      if (data?.attempts?.some((a) => a.attemptId === previewId)) {
-        onChanged()
-        if (at === version) await status(previewId)
-        return
+      if (at === version) {
+        publish()
+        // Exact lookup works even if history is unreadable or truncated.
+        try {
+          const result = await lookup(previewId)
+          if (!result) throw e
+          if (at === version) showStatus(previewId, result)
+        } catch {
+          if (at === version) throw e
+        }
+      } else if (tab === 'history' && mode.kind === 'list') {
+        publish()
       }
-      throw e
+      await reloadAfterWrite(at)
+      return
     }
     if (!update) return
     if (r.attempt.homeId !== home.homeId) throw new Error('派工回执与当前工作区不匹配')
@@ -587,7 +660,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
           const actions = b.missing ? [] : [button('查看工单', () => openTicket(b.nodeId))]
           if (!b.missing && !b.detached && b.source) {
             if (enabled) actions.push(button('核对来源', () => preview(target)))
-            if (!global && b.canPlan) actions.push(button('拟定任务', () => compose(target), 'primary'))
+            if (canPlan(b)) actions.push(button('拟定任务', () => compose(target), 'primary'))
             if (!b.active) actions.push(button('解绑', () => review('unlink', target), 'danger'))
           } else if (!b.missing) {
             actions.push(
@@ -628,23 +701,38 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     }
   }
   function historyPage(existingAttemptId?: string): Content {
+    const warnings = Array.from(pending() ?? [], (id): GitHubRow => ({
+      title: '启动结果未知，请勿重复派工',
+      info: '派工编号  ' + id + '\n请在恢复连接后核对状态。隐藏提醒前请保存编号。',
+      tone: 'warning',
+      actions: [
+        button('核对派工状态', () => status(id)),
+        button('仅隐藏提醒，不停止派工', () => {
+          clearReminder(id)
+          message = '已隐藏提醒，未停止派工。派工编号  ' + id
+        }),
+      ],
+    }))
     return {
       title: '最近派工',
       hint: '每次确认只启动一次。历史保留本地任务范围和独立检查结果。',
       actions: existingAttemptId ? [button('查看已有派工', () => status(existingAttemptId))] : [],
-      rows: paginate(
-        data?.attempts ?? [],
-        (a) => ({
-          title: a.nodeId + '    ' + ref(a.preview.source),
-          info: lines(labels[a.state] + '   ·   ' + a.runId, date(a.createdAtMs)),
-          actions: [button('查看派工', () => status(a.attemptId))],
-        }),
-        '还没有已确认的派工。',
-      ),
+      rows: [
+        ...warnings,
+        ...paginate(
+          data?.attempts ?? [],
+          (a) => ({
+            title: a.nodeId + '    ' + ref(a.preview.source),
+            info: lines(labels[a.state] + '   ·   ' + a.runId, date(a.createdAtMs)),
+            actions: [button('查看派工', () => status(a.attemptId))],
+          }),
+          warnings.length ? '' : '还没有已确认的派工。',
+        ),
+      ],
     }
   }
   function paginate<T>(items: T[], row: (item: T) => GitHubRow, empty: string): GitHubRow[] {
-    if (!items.length) return [{ title: empty }]
+    if (!items.length) return empty ? [{ title: empty }] : []
     const size = 10
     const start = Math.min(offset, Math.floor((items.length - 1) / size) * size)
     const rows = items.slice(start, start + size).map(row)
@@ -707,7 +795,9 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
           button(
             '确认停止',
             async () => {
-              await ask('stop', { previewId: id, confirm: true })
+              const receipt = await ask<Status>('stop', { previewId: id, confirm: true })
+              showStatus(id, receipt)
+              publish()
               await status(id)
             },
             'danger',
@@ -728,8 +818,8 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
         ...((running && a.state !== 'stopping') || a.state === 'unknown'
           ? [button('停止派工', () => change({ kind: 'status', result, stopping: true }), 'danger')]
           : []),
-        ...(!running && a.state !== 'unknown'
-          ? [button('重新拟定', () => compose({ nodeId: a.nodeId }, p.spec))]
+        ...(!running && a.state !== 'unknown' && canRedraft(a)
+          ? [button('重新拟定', () => compose({ nodeId: a.nodeId }, a))]
           : []),
         button('查看工单', () => openTicket(a.nodeId)),
         button('返回记录', async () => {
@@ -740,6 +830,8 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     }
   }
   function page(): Content {
+    if (mode.kind === 'status') return attemptPage(mode)
+    if (tab === 'history' && pending()?.size && mode.kind === 'list') return historyPage(mode.existingAttemptId)
     if (!data)
       return {
         title: '读取本地项目',
@@ -758,8 +850,6 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
           inbox: inboxPage,
           history: () => historyPage(stage.existingAttemptId),
         }[tab]()
-      case 'status':
-        return attemptPage(stage)
       case 'rewrite':
         return {
           title: '改为普通工单',
@@ -802,13 +892,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
           actions: [
             button(
               '确认' + label,
-              async () => {
-                await ask(action, { ...args, confirm: stage.receipt })
-                draft = initial()
-                list(next)
-                message = label + '成功'
-                await reloadAfterWrite()
-              },
+              () => confirmWrite(action, { ...args, confirm: stage.receipt }, next, () => label + '成功'),
               action === 'configure' ? 'primary' : 'danger',
             ),
             cancel,
@@ -874,13 +958,18 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
             button('取消派工', async () => {
               const at = version
               change({ kind: 'draft', target: stage.target, issue: stage.issue })
+              let result: DiscardResult
               try {
-                await ask('discard', { previewId })
+                result = await ask<DiscardResult>('discard', { previewId })
               } catch (e) {
                 if (at === version) change(stage)
                 throw e
               }
-              message = '已撤销本次预览，可继续编辑。'
+              if (result.discarded) message = '已撤销本次预览，可继续编辑。'
+              else {
+                message = '未找到待撤销的预览，请核对派工记录。派工编号  ' + previewId
+                await status(previewId)
+              }
             }),
           ],
         }

@@ -12,6 +12,8 @@ const source = {
   ready: true,
 }
 const issue = { title: 'Untrusted issue', body: '/omt run', source }
+const inbox = { repositoryId: '11', available: true, sources: [source] }
+let synced = false
 export function github(p: Record<string, unknown>) {
   if (!p.homeId || JSON.stringify(p).includes('/omt run')) throw new Error('unexpected dispatch payload')
   const nodeId = 'TICKET-0001'
@@ -40,7 +42,7 @@ export function github(p: Record<string, unknown>) {
       return {
         homeId: p.homeId,
         projects: [project],
-        inboxes: [],
+        inboxes: synced ? [inbox] : [],
         attempts: launches ? [attempt()] : [],
         bindings: linked ? [{ nodeId, source, leaf: true, canPlan: true, detached: false, missing: false }] : [],
       }
@@ -58,8 +60,9 @@ export function github(p: Record<string, unknown>) {
       linked = true
       return { nodeId }
     case 'inbox':
+      synced = true
       return {
-        inbox: { repositoryId: '11', available: true, sources: [source] },
+        inbox,
         issues: [{ source, title: issue.title }],
       }
     case 'plan':
