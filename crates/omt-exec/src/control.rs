@@ -186,7 +186,16 @@ fn signal_shim(pid: u32) -> Result<(), String> {
 
 /// 停止（幂等）：未知 / 已终态 → Ok；shim 存活 → SIGTERM；shim 已死 → 对账收尾。
 pub fn stop_exec(runtime_dir: &Path, exec_id: &str) -> Result<(), String> {
-    stop_exec_signaled(runtime_dir, exec_id).map(|_| ())
+    generic_stop(runtime_dir, exec_id).map(|_| ())
+}
+
+// The GitHub operator must revoke acceptance in the ledger before signalling.
+// Both desktop bridges and their bulk-stop paths share this guard.
+fn generic_stop(runtime_dir: &Path, exec_id: &str) -> Result<bool, String> {
+    if exec_id.starts_with("exec-gh-") {
+        return Err("请在 GitHub 派工记录中核对并确认停止本次派工".into());
+    }
+    stop_exec_signaled(runtime_dir, exec_id)
 }
 
 /// stop_exec 的内芯：Ok(true) = 已向目标的 shim 发出停止（含 ESRCH 竞态——
@@ -231,7 +240,7 @@ pub struct StopAllOutcome {
 /// 显式暴露「记录损坏、无法安全定位进程」的失败。
 pub fn stop_all(runtime_dir: &Path, home_id: &str) -> Result<StopAllOutcome, String> {
     stop_all_with(runtime_dir, home_id, |exec| {
-        stop_exec_signaled(runtime_dir, &exec.exec_id)
+        generic_stop(runtime_dir, &exec.exec_id)
     })
 }
 
@@ -655,6 +664,19 @@ mod tests {
             AgentRecordStatus::Starting,
             "可能有别的进程正在拉起，跳过"
         );
+    }
+
+    #[test]
+    fn generic_stop_cannot_signal_a_github_attempt_before_ledger_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let id = "exec-gh-00112233445566778899aabb";
+        reg(rt, id);
+        assert!(stop_exec(rt, id).unwrap_err().contains("GitHub"));
+        let result = stop_all(rt, "h_t").unwrap();
+        assert_eq!(result.signaled_count, 0);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("GitHub"));
     }
 
     #[test]

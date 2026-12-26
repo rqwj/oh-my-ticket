@@ -114,6 +114,38 @@ const other = {
 }
 
 describe('GitHub desk navigation', () => {
+  it('allows explicit stop of a lost confirmation without polling or retrying it', async () => {
+    const lost = { ...running, state: 'unknown' }
+    const { calls, close, desk, press, results } = fixture({
+      state: { ...state, attempts: [lost] },
+      status: { attempt: lost },
+    })
+    await vi.waitFor(() => expect(desk.read().busy).toBe(false))
+    vi.useFakeTimers()
+    try {
+      desk.select('history')
+      await press('查看派工')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(desk.read().actions.map((b) => b.label)).not.toContain('重新拟定')
+      await press('停止派工')
+      expect(calls.map((c) => c.action)).toEqual(['state', 'status', 'state'])
+      results.status = { attempt: { ...lost, state: 'stopped' } }
+      await press('确认停止')
+      expect(calls.map((c) => c.action)).toEqual(['state', 'status', 'state', 'stop', 'status', 'state'])
+      expect(calls[3]).toEqual({
+        action: 'stop',
+        previewId: lost.attemptId,
+        homeId: home.homeId,
+        confirm: true,
+      })
+      expect(desk.read().title).toBe('已停止')
+      expect(desk.read().actions.map((b) => b.label)).toContain('重新拟定')
+    } finally {
+      close()
+      vi.useRealTimers()
+    }
+  })
+
   it('explains a missing or changed patch without offering an unchecked path', async () => {
     const verified = { ...attempt, candidateHash: '0'.repeat(64) }
     const f = fixture({

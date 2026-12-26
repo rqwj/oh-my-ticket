@@ -705,7 +705,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
             },
             'danger',
           ),
-          button('继续执行', () => status(id)),
+          button(a.state === 'unknown' ? '返回状态' : '继续执行', () => status(id)),
         ],
       }
     return {
@@ -718,7 +718,7 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
       rows,
       actions: [
         button('刷新状态', () => status(id)),
-        ...(running && a.state !== 'stopping'
+        ...((running && a.state !== 'stopping') || a.state === 'unknown'
           ? [button('停止派工', () => change({ kind: 'status', result, stopping: true }), 'danger')]
           : []),
         ...(!running && a.state !== 'unknown'

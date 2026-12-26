@@ -137,7 +137,7 @@ impl Session {
                 // The ledger invalidates acceptance first. A missing or lost
                 // signal is never sufficient evidence of actual termination.
                 if managed::same_execution(rt, &a) {
-                    let _ = control::stop_exec(rt, &a.exec_id);
+                    let _ = control::stop_exec_signaled(rt, &a.exec_id);
                 }
             }
             if observe::now_ms().saturating_sub(a.created_at_ms) > 10_000
