@@ -14,15 +14,16 @@
  *    path (claim then bare-done gating + reopen) instead of janitorSweep.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { registerOmtRpc } from '../src/host/rpc.ts'
+import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import type { ChangeHub, OmtChangeEvent, OmtService } from '../src/host/service.ts'
 import { RunningRegistry } from '../src/host/running.ts'
 import { NUDGE_BUDGET } from '../src/host/types.ts'
+import { ticketFixture } from './mocks/fixtures.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-type Handler = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>
+type Handler = (endpoint: string, payload: unknown) => Promise<any>
 
 const SESSION = 'session-ui-1'
 const WS_SESSION = 'session-ui-ws'
@@ -36,6 +37,17 @@ let events: OmtChangeEvent[]
 let followups: { sessionId: string; message: any }[]
 let agentCwd: Map<string, string>
 
+const agents = {
+  get(id: string) {
+    const cwd = agentCwd.get(id)
+    if (cwd === undefined) return undefined
+    return {
+      session: { header: { cwd } },
+      followup(message: unknown) { followups.push({ sessionId: id, message }) },
+    }
+  },
+}
+
 /** epic → story → n tickets via the service; returns [story, tickets]. */
 async function storyFixture(count: number) {
   const epic = await service.createNode(fixture.globalHome, { type: 'epic', title: '界面' })
@@ -48,7 +60,7 @@ async function storyFixture(count: number) {
 }
 
 beforeEach(async () => {
-  fixture = await createRuntimeFixture({ label: 'run-rpc' })
+  fixture = await createRuntimeFixture({ label: 'run-rpc', workspace: true })
   service = fixture.service
   hub = service.hub
   running = new RunningRegistry()
@@ -56,30 +68,9 @@ beforeEach(async () => {
   followups = []
   agentCwd = new Map([[SESSION, '/nonexistent-omt-run-rpc-ws']])
   hub.subscribe(event => events.push(event))
-  const stubCtx = {
-    connection: {
-      rpc: {
-        handle(_channel: string, h: Handler, _options: { authority: string }) {
-          handler = h
-        },
-      },
-    },
-    agents: {
-      get(id: string) {
-        const cwd = agentCwd.get(id)
-        if (cwd === undefined) return undefined
-        return {
-          session: { header: { cwd } },
-          followup(message: unknown) {
-            followups.push({ sessionId: id, message })
-          },
-        }
-      },
-    },
-  }
   // Production wiring (src/index.ts): run/item transitions reach the hub
   // through the service's daemon-event bridge, so no explicit bumps here.
-  registerOmtRpc(stubCtx as never, service, undefined, hub, running)
+  handler = createOmtRpcHandler(service, { agents, changes: hub, running })
 })
 
 afterEach(async () => {
@@ -99,9 +90,10 @@ describe('run-list', () => {
     const canceled = await service.createRun(fixture.globalHome, { nodeIds: [tickets[2]!.id] })
     await service.controlRun(fixture.globalHome, canceled.run.id, 'cancel')
 
-    const result = await handler('run-list', { sessionId: SESSION }, new AbortController().signal)
+    const result = await handler('run-list', { sessionId: SESSION })
     expect(result.ok).toBe(true)
     const first = result.value.runs.find((r: any) => r.id === created.run.id)
+    expect(first.homeId).toBe(fixture.globalHome.homeId)
     expect(first.title).toBe('批次A')
     expect(first.status).toBe('running')
     expect(first.active).toBe(true)
@@ -138,7 +130,7 @@ describe('run-list', () => {
     expect(snapshot.items[0]?.state).toBe('interrupted')
     expect(snapshot.run.status).toBe('completed_with_failures')
 
-    const result = await handler('run-list', {}, new AbortController().signal)
+    const result = await handler('run-list', {})
     const entry = result.value.runs.find((r: any) => r.id === created.run.id)
     expect(entry.active).toBe(false) // not addable / not in the picker
     expect(entry.history).toBe(true)
@@ -153,8 +145,9 @@ describe('run-show', () => {
     await service.claimItem(fixture.globalHome, created.run.id, SESSION)
     running.start(tickets[0]!.id, SESSION, '面板会话', { parentSessionId: 'parent-1', isSubagent: true }, fixture.globalHome.homeId)
 
-    const result = await handler('run-show', { id: created.run.id }, new AbortController().signal)
+    const result = await handler('run-show', { id: created.run.id })
     expect(result.ok).toBe(true)
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
     expect(result.value.run.config).toEqual({ stopOnFailure: true, autoContinue: true, autoVerify: false, concurrency: 1 })
     const [first, second] = result.value.items
     expect(first.node_id).toBe(tickets[0]!.id)
@@ -170,12 +163,12 @@ describe('run-show', () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
     for (let i = 0; i < NUDGE_BUDGET; i += 1) await service.recordItemNudge(fixture.globalHome, created.run.id, tickets[0]!.id, new Date().toISOString())
-    const result = await handler('run-show', { id: created.run.id }, new AbortController().signal)
+    const result = await handler('run-show', { id: created.run.id })
     expect(result.value.items[0].stalled).toBe(true)
   })
 
   it('folds unknown run ids into an error result', async () => {
-    const result = await handler('run-show', { id: 'RUN-9999' }, new AbortController().signal)
+    const result = await handler('run-show', { id: 'RUN-9999' })
     expect(result.ok).toBe(false)
     expect(result.error.message).toContain('NOT_FOUND')
   })
@@ -186,8 +179,9 @@ describe('run-control', () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
 
-    const result = await handler('run-control', { id: created.run.id, action: 'start', sessionId: SESSION }, new AbortController().signal)
+    const result = await handler('run-control', { id: created.run.id, action: 'start', sessionId: SESSION })
     expect(result.ok).toBe(true)
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
     expect(result.value.run.status).toBe('running')
     const bump = events.find(event => event.run?.id === created.run.id)
     expect(bump?.run).toMatchObject({ id: created.run.id, kind: 'run' })
@@ -201,11 +195,10 @@ describe('run-control', () => {
   it('pause/resume/cancel forward to the daemon and bump', async () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
-    const signal = new AbortController().signal
-    await handler('run-control', { id: created.run.id, action: 'start' }, signal)
-    expect((await handler('run-control', { id: created.run.id, action: 'pause' }, signal)).value.run.status).toBe('paused')
-    expect((await handler('run-control', { id: created.run.id, action: 'resume' }, signal)).value.run.status).toBe('running')
-    expect((await handler('run-control', { id: created.run.id, action: 'cancel' }, signal)).value.run.status).toBe('canceled')
+    await handler('run-control', { id: created.run.id, action: 'start' })
+    expect((await handler('run-control', { id: created.run.id, action: 'pause' })).value.run.status).toBe('paused')
+    expect((await handler('run-control', { id: created.run.id, action: 'resume' })).value.run.status).toBe('running')
+    expect((await handler('run-control', { id: created.run.id, action: 'cancel' })).value.run.status).toBe('canceled')
     expect(events.filter(event => event.run?.id === created.run.id).length).toBeGreaterThanOrEqual(4)
     // No sessionId on start: no injection, but the start still succeeds.
     expect(followups).toHaveLength(0)
@@ -217,13 +210,12 @@ describe('run-control', () => {
     await service.controlRun(fixture.globalHome, created.run.id, 'start')
     await service.claimItem(fixture.globalHome, created.run.id, SESSION)
     await service.reportItem(fixture.globalHome, created.run.id, tickets[0]!.id, 'failed', '炸了')
-    const signal = new AbortController().signal
 
-    const retried = await handler('run-control', { id: created.run.id, action: 'retry', nodeId: tickets[0]!.id }, signal)
+    const retried = await handler('run-control', { id: created.run.id, action: 'retry', nodeId: tickets[0]!.id })
     expect(retried.ok).toBe(true)
     expect(retried.value.item).toMatchObject({ node_id: tickets[0]!.id, state: 'pending', attempts: 1, last_error: '炸了' })
 
-    const removed = await handler('run-control', { id: created.run.id, action: 'remove', nodeId: tickets[1]!.id }, signal)
+    const removed = await handler('run-control', { id: created.run.id, action: 'remove', nodeId: tickets[1]!.id })
     expect(removed.ok).toBe(true)
     // REWRITTEN for U7a: membership readback goes through the daemon detail
     // view instead of core.runItems.
@@ -234,17 +226,34 @@ describe('run-control', () => {
   it('requires nodeId for retry/remove and rejects unknown actions', async () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
-    const signal = new AbortController().signal
-    const missing = await handler('run-control', { id: created.run.id, action: 'retry' }, signal)
+    const missing = await handler('run-control', { id: created.run.id, action: 'retry' })
     expect(missing.ok).toBe(false)
     expect(missing.error.code).toBe('bad-request')
-    const unknown = await handler('run-control', { id: created.run.id, action: 'explode' }, signal)
+    const unknown = await handler('run-control', { id: created.run.id, action: 'explode' })
     expect(unknown.ok).toBe(false)
     expect(unknown.error.code).toBe('bad-request')
   })
 })
 
 describe('run-create', () => {
+  it('guards a Run creation against a workspace appearing after an empty list was displayed', async () => {
+    const { tickets } = await storyFixture(1)
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    expect(other!.id).toBe(tickets[0]!.id)
+    const listed = await handler('run-list', { sessionId: SESSION })
+    expect(listed.value).toEqual({ homeId: fixture.globalHome.homeId, runs: [] })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const args = { nodeIds: [other!.id], sessionId: SESSION }
+    const stale = await handler('run-create', { ...args, expectedHomeId: listed.value.homeId })
+    expect(stale.ok).toBe(false)
+    expect(stale.error.message).toContain('home changed')
+    expect(await service.listRuns(local)).toHaveLength(0)
+    expect(await service.listRuns(fixture.globalHome)).toHaveLength(0)
+    const created = await handler('run-create', { ...args, expectedHomeId: local.homeId })
+    expect(created.value.run.homeId).toBe(local.homeId)
+  })
+
   it('collects the subtree and skips done/archived members', async () => {
     // REWRITTEN for U7a: in_progress members join as PENDING on this daemon
     // build (no per-member state override), so addedRunning is always [] and
@@ -256,7 +265,7 @@ describe('run-create', () => {
     const archived = await service.createNode(fixture.globalHome, { type: 'ticket', title: '已归档', parentId: story.id })
     await service.updateNode({ id: archived.id, archived: true }, {})
 
-    const result = await handler('run-create', { nodeIds: [story.id], title: '面板批次', sessionId: SESSION }, new AbortController().signal)
+    const result = await handler('run-create', { nodeIds: [story.id], title: '面板批次', sessionId: SESSION })
     expect(result.ok).toBe(true)
     expect(result.value.run.title).toBe('面板批次')
     expect(result.value.run.status).toBe('pending')
@@ -282,7 +291,7 @@ describe('run-create', () => {
     const ticket = await service.createNode(fixture.globalHome, { type: 'ticket', title: '直接任务', parentId: story.id })
     const subticket = await service.createNode(fixture.globalHome, { type: 'subticket', title: '细分任务', parentId: ticket.id })
 
-    const result = await handler('run-create', { nodeIds: [epic.id], sessionId: SESSION }, new AbortController().signal)
+    const result = await handler('run-create', { nodeIds: [epic.id], sessionId: SESSION })
 
     expect(result.ok).toBe(true)
     expect(result.value.added).toEqual([nestedTicket.id, ticket.id, subticket.id])
@@ -300,7 +309,7 @@ describe('run-create', () => {
     await service.updateNode({ id: inProgress!.id, status: 'in_progress' }, {})
     // 没有 running.start：无活跃标记的 in_progress 不是真实执行中，加入后
     // 应置 pending 让 run 重新派发。（U7a：有标记也一样置 pending —— 见上）
-    const result = await handler('run-create', { nodeIds: [story.id], sessionId: SESSION }, new AbortController().signal)
+    const result = await handler('run-create', { nodeIds: [story.id], sessionId: SESSION })
     expect(result.ok).toBe(true)
     expect(result.value.added).toEqual([open!.id, inProgress!.id])
     expect(result.value.addedRunning).toEqual([])
@@ -315,17 +324,6 @@ describe('run-create', () => {
   it('rejects members from different homes', async () => {
     // Two homes on ONE daemon (workspace fixture): ids count per home, so
     // ownership resolution must split the members and refuse the mix.
-    await fixture.stop()
-    fixture = await createRuntimeFixture({ label: 'run-rpc-ws', workspace: true })
-    service = fixture.service
-    hub = service.hub
-    events = []
-    hub.subscribe(event => events.push(event))
-    registerOmtRpc(({
-      connection: { rpc: { handle: (_c: string, h: Handler) => { handler = h } } },
-      agents: { get: (id: string) => (agentCwd.get(id) === undefined ? undefined : { session: { header: { cwd: agentCwd.get(id) } }, followup: (m: unknown) => followups.push({ sessionId: id, message: m }) }) },
-    }) as never, service, undefined, hub, running)
-
     const globalStory = await storyFixture(1)
     const wsRoot = fixture.root + '/workspace'
     const wsEpic = await service.createNode(fixture.workspaceHome!, { type: 'epic', title: '本地占位' })
@@ -334,7 +332,6 @@ describe('run-create', () => {
     const result = await handler(
       'run-create',
       { nodeIds: [wsEpic2.id, globalStory.tickets[0]!.id], sessionId: WS_SESSION },
-      new AbortController().signal,
     )
     expect(result.ok).toBe(false)
     expect(result.error.message).toContain('home')
@@ -349,9 +346,8 @@ describe('run-add (refused: protocol gap)', () => {
   it('refuses with an actionable problem pointing at omt_run_create', async () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
-    const signal = new AbortController().signal
 
-    const result = await handler('run-add', { id: created.run.id, nodeIds: [tickets[0]!.id], sessionId: SESSION }, signal)
+    const result = await handler('run-add', { id: created.run.id, nodeIds: [tickets[0]!.id], sessionId: SESSION })
     expect(result.ok).toBe(false)
     expect(result.error.message).toContain('追加成员')
     expect(result.error.message).toContain('omt_run_create')
@@ -361,8 +357,7 @@ describe('run-add (refused: protocol gap)', () => {
   })
 
   it('still validates its payload shape', async () => {
-    const signal = new AbortController().signal
-    const bad = await handler('run-add', { id: 'RUN-0001', nodeIds: 'TICKET-0001' }, signal)
+    const bad = await handler('run-add', { id: 'RUN-0001', nodeIds: 'TICKET-0001' })
     expect(bad.ok).toBe(false)
     expect(bad.error.code).toBe('bad-request')
   })
@@ -382,12 +377,63 @@ describe('run-confirm', () => {
     return { runId: created.run.id, ticket: tickets[0]! }
   }
 
+  it('rejects only the owning Run ticket when the workspace has a namesake but no Run', async () => {
+    const { runId, ticket } = await awaitingFixture()
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    expect(other!.id).toBe(ticket.id)
+    await service.updateNodeIn(local, { id: ticket.id, status: 'blocked' })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'reject', sessionId: SESSION })
+    expect(result.ok).toBe(true)
+    expect((await service.getNodeIn(local, ticket.id))?.status).toBe('blocked')
+    expect((await service.getNodeIn(fixture.globalHome, ticket.id))?.status).toBe('open')
+    expect(result.value.item.state).toBe('interrupted')
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
+  })
+
+  it('refuses stale Run reads, controls and decisions after a workspace appears or disappears', async () => {
+    const { runId, ticket } = await awaitingFixture()
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    const localRun = await service.createRun(local, { nodeIds: [other!.id] })
+    expect(localRun.run.id).toBe(runId)
+    const global = await handler('run-show', { id: runId, sessionId: SESSION })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const payload = { id: runId, sessionId: SESSION, expectedHomeId: global.value.run.homeId }
+    const control = await handler('run-control', { ...payload, action: 'start' })
+    expect(control.ok).toBe(false)
+    expect(control.error.message).toContain('home changed')
+    expect(followups).toHaveLength(0)
+    const listed = await handler('run-list', { sessionId: SESSION })
+    expect(listed.value.runs[0].homeId).toBe(local.homeId)
+    const shown = await handler('run-show', { ...payload, expectedHomeId: listed.value.runs[0].homeId })
+    expect(shown.value.run.status).toBe('pending')
+
+    agentCwd.set(SESSION, '/nonexistent-omt-run-rpc-ws')
+    const stale = { ...payload, expectedHomeId: shown.value.run.homeId }
+    for (const [endpoint, args] of [
+      ['run-show', stale],
+      ['run-add', { ...stale, nodeIds: [ticket.id] }],
+      ['run-control', { ...stale, action: 'cancel' }],
+      ['run-confirm', { ...stale, nodeId: ticket.id, decision: 'confirm' }],
+      ['run-confirm', { ...stale, nodeId: ticket.id, decision: 'reject' }],
+    ] as const) {
+      const result = await handler(endpoint, args)
+      expect(result.ok).toBe(false)
+      expect(result.error.message).toContain('home changed')
+    }
+    const unchanged = await service.fetchRun(fixture.globalHome, runId)
+    expect(unchanged.run.status).toBe('running')
+    expect(unchanged.items[0]?.state).toBe('awaiting_confirmation')
+  })
+
   it('confirm lands item done and ticket done, clearing the running mark', async () => {
     const { runId, ticket } = await awaitingFixture()
     running.start(ticket.id, SESSION, '面板会话', {}, fixture.globalHome.homeId)
     running.start(ticket.id, 'other-session', 'other home', {}, 'other-home')
 
-    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'confirm' }, new AbortController().signal)
+    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'confirm' })
     expect(result.ok).toBe(true)
     expect(result.value.item.state).toBe('done')
     expect((await service.getNodeIn(fixture.globalHome, ticket.id))?.status).toBe('done')
@@ -401,7 +447,7 @@ describe('run-confirm', () => {
     // 真实门控状态：ticket 已 done、item awaiting_confirmation（不重置）。
     expect((await service.getNodeIn(fixture.globalHome, ticket.id))?.status).toBe('done')
 
-    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'reject' }, new AbortController().signal)
+    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'reject' })
     expect(result.ok).toBe(true)
     expect(result.value.item.state).toBe('interrupted')
     // 打回重开 ticket（而不是保持 in_progress）。
@@ -429,7 +475,7 @@ describe('run-confirm', () => {
     expect(snapB.items.find(i => i.node_id === ticket!.id)?.state).toBe('done')
     expect(snapB.run.status).toBe('running')
 
-    const result = await handler('run-confirm', { id: runA.run.id, nodeId: ticket!.id, decision: 'reject' }, new AbortController().signal)
+    const result = await handler('run-confirm', { id: runA.run.id, nodeId: ticket!.id, decision: 'reject' })
     expect(result.ok).toBe(true)
     expect(result.value.item.state).toBe('interrupted')
     expect((await service.getNodeIn(fixture.globalHome, ticket!.id))?.status).toBe('open')
@@ -444,7 +490,7 @@ describe('run-confirm', () => {
     const { tickets } = await storyFixture(1)
     const created = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
     await service.controlRun(fixture.globalHome, created.run.id, 'start')
-    const result = await handler('run-confirm', { id: created.run.id, nodeId: tickets[0]!.id, decision: 'confirm' }, new AbortController().signal)
+    const result = await handler('run-confirm', { id: created.run.id, nodeId: tickets[0]!.id, decision: 'confirm' })
     expect(result.ok).toBe(false)
     expect(result.error.message).toContain('awaiting_confirmation')
   })
@@ -457,11 +503,12 @@ describe('get run memberships (TICKET-0068 ticket detail run links)', () => {
     const history = await service.createRun(fixture.globalHome, { nodeIds: [tickets[0]!.id] })
     await service.controlRun(fixture.globalHome, history.run.id, 'cancel')
 
-    const result = await handler('get', { id: tickets[0]!.id }, new AbortController().signal)
+    const result = await handler('get', { id: tickets[0]!.id })
     expect(result.ok).toBe(true)
     expect(result.value.runs).toHaveLength(1)
     expect(result.value.runs[0]).toMatchObject({
       id: active.run.id,
+      homeId: fixture.globalHome.homeId,
       title: '进行中的批次',
       status: 'pending',
       itemState: 'pending',
@@ -472,7 +519,6 @@ describe('get run memberships (TICKET-0068 ticket detail run links)', () => {
 
 describe('payload validation', () => {
   it('rejects invalid run payloads', async () => {
-    const signal = new AbortController().signal
     for (const [endpoint, payload] of [
       ['run-show', {}],
       ['run-control', { id: 'RUN-0001' }],
@@ -480,7 +526,7 @@ describe('payload validation', () => {
       ['run-add', { id: 'RUN-0001', nodeIds: 'TICKET-0001' }],
       ['run-confirm', { id: 'RUN-0001', nodeId: 'TICKET-0001', decision: 'maybe' }],
     ] as const) {
-      const result = await handler(endpoint, payload, signal)
+      const result = await handler(endpoint, payload)
       expect(result.ok).toBe(false)
       expect(result.error.code).toBe('bad-request')
     }

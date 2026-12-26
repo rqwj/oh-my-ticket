@@ -7,11 +7,12 @@
  * float-geometry before it reaches the persisted stores.
  */
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { mainSession } from '../main-session.ts'
 import type { PanelMode } from '../controller.ts'
 import { clampFloatPos, clampFloatSize, type FloatPos, type FloatSize } from '../float-geometry.ts'
 import type { ActiveInfo, TreeState } from '../store.ts'
 import type { Translate } from '../locales.ts'
-import { TicketPanel, type HeaderDragHandlers, type Selector } from './TicketPanel.tsx'
+import { TicketPanel, type HeaderDragHandlers, type Selector, type TicketPanelProps } from './TicketPanel.tsx'
 import type { RunBindings } from './RunsView.tsx'
 import type { SavedFilters } from '../saved-filters.ts'
 import css from './FloatWindow.module.css'
@@ -35,9 +36,9 @@ export interface FloatWindowProps extends RunBindings {
   readonly reindex: (sessionId?: string) => void
   readonly loadFilters: (sessionId?: string) => Promise<SavedFilters>
   readonly saveFilters: (sessionId: string | undefined, filters: SavedFilters) => Promise<void>
-  readonly select: (id: string, sessionId?: string) => void
-  readonly archive: (id: string, sessionId?: string) => void
-  readonly createNode: import('./TicketPanel.tsx').TicketPanelProps['createNode']
+  readonly select: TicketPanelProps['select']
+  readonly archive: TicketPanelProps['archive']
+  readonly createNode: TicketPanelProps['createNode']
   readonly expandIds: (ids: readonly string[]) => void
   /** Mode switch: re-present the open panel as the left drawer. */
   readonly setPanelMode: (mode: PanelMode) => void
@@ -62,7 +63,7 @@ export function FloatWindow(props: FloatWindowProps) {
   const mode = props.usePanelMode(snapshot => snapshot)
   const storedPos = props.useFloatPos(snapshot => snapshot)
   const storedSize = props.useFloatSize(snapshot => snapshot)
-  const current = props.useSessions((snapshot: { current?: string }) => snapshot.current) as string | undefined
+  const current = props.useSessions(mainSession) as string | undefined
 
   // Geometry is re-clamped against the LIVE viewport on every render: a
   // persisted preference must never strand the window off a resized screen.

@@ -7,7 +7,7 @@
  * awaiting_confirmation badge. Rendered with react-dom under jsdom; CSS
  * modules are stubbed by vitest so queries go by text/role.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement, useSyncExternalStore, type ReactElement } from 'react'
 import { act } from 'react-dom/test-utils'
 import { createRoot, type Root } from 'react-dom/client'
@@ -18,7 +18,8 @@ import { NoticeBar, RunPickerModal } from '../src/client/components/RunPicker.ts
 import { TicketPanel } from '../src/client/components/TicketPanel.tsx'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
-import { DocPanel, type DocPanelProps } from '../src/client/components/DocPanel.tsx'
+import { DocOverlay, DocPanel, type DocPanelProps } from '../src/client/components/DocPanel.tsx'
+import { ActiveDock } from '../src/client/components/ActiveDock.tsx'
 import { zh, type OmtKey, type Translate } from '../src/client/locales.ts'
 import type {
   DocData,
@@ -174,6 +175,7 @@ describe('RunsView list (TICKET-0068)', () => {
     const { bindings } = makeBindings({
       runs: {
         status: 'ready',
+        homeId: 'run-home',
         runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted'), run('RUN-3', 'completed'), run('RUN-4', 'canceled')],
       },
     })
@@ -194,18 +196,18 @@ describe('RunsView list (TICKET-0068)', () => {
 
   it('opens the detail on row click and resumes an interrupted run in place', () => {
     const { bindings, spies } = makeBindings({
-      runs: { status: 'ready', runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted')] },
+      runs: { status: 'ready', homeId: 'run-home', runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted')] },
     })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     const row = byText(container, '批次 RUN-1')?.closest('div')
     click(row as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'openRun' && call.args[0] === 'RUN-1')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'openRun', args: ['RUN-1', 's1', 'run-home'] })
     click(byText(container, zh['run.action.resume']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runControl' && call.args[0] === 'RUN-2' && call.args[1] === 'resume')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runControl', args: ['RUN-2', 'resume', undefined, 's1', 'run-home'] })
   })
 
   it('renders the empty hint when no runs exist', () => {
-    const { bindings } = makeBindings({ runs: { status: 'ready', runs: [] } })
+    const { bindings } = makeBindings({ runs: { status: 'ready', homeId: 'run-home', runs: [] } })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     expect(container.textContent).toContain('还没有 run')
   })
@@ -218,7 +220,7 @@ describe('RunsView list (TICKET-0068)', () => {
 
   it('shows the emptyActive hint plus the 历史 group when only terminal runs exist', () => {
     const { bindings } = makeBindings({
-      runs: { status: 'ready', runs: [run('RUN-3', 'completed'), run('RUN-4', 'canceled')] },
+      runs: { status: 'ready', homeId: 'run-home', runs: [run('RUN-3', 'completed'), run('RUN-4', 'canceled')] },
     })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     expect(container.textContent).toContain(zh['run.emptyActive'])
@@ -255,7 +257,10 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
 
   it('renders items with states, lineage, attempts, error, and markers', () => {
     const { bindings } = makeBindings({ runDetail: detailReady })
-    const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+    const select = vi.fn()
+    const container = render(createElement(RunsView, { bindings, select, sessionId: 's1', t }))
+    click(byText(container, 'TICKET-0003 丙')!)
+    expect(select).toHaveBeenCalledWith('TICKET-0003', 's1', undefined, 'run-home')
     // 谱系「父会话 ↳ subagent」
     expect(container.textContent).toContain('↳ 子任务会话（子代理）')
     // attempts (failed item: attempts 2 → 尝试 3 次)
@@ -277,9 +282,9 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
     const { bindings, spies } = makeBindings({ runDetail: detailReady })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     click(byText(container, zh['run.action.confirmDone']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runConfirm' && call.args[0] === 'RUN-1' && call.args[1] === 'TICKET-0003' && call.args[2] === 'confirm')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'confirm', 's1', 'run-home'] })
     click(byText(container, zh['run.action.reject']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runConfirm' && call.args[1] === 'TICKET-0003' && call.args[2] === 'reject')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'reject', 's1', 'run-home'] })
   })
 
   it('retry covers failed/interrupted/stalled-pending; remove skips in-flight items', () => {
@@ -356,7 +361,7 @@ describe('RunPickerModal + NoticeBar (TICKET-0067)', () => {
     expect(container.textContent).toContain('批次 RUN-2')
     expect(container.textContent).toContain('1/4')
     click(byText(container, '批次 RUN-2')?.closest('button') as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'pickRun' && call.args[0] === 'RUN-2')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'pickRun', args: ['RUN-2', 's1', 'run-home'] })
   })
 
   it('cancel dismisses the modal', () => {
@@ -396,7 +401,8 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
   interface PanelSpies {
     readonly saved: { filters: any; sessionId: string | undefined }[]
     readonly created: { input: any; sessionId: string | undefined }[]
-    readonly selected: { id: string; sessionId: string | undefined; scope: string | undefined }[]
+    readonly selected: { id: string; sessionId: string | undefined; scope: string | undefined; homeId?: string }[]
+    readonly archive: ReturnType<typeof vi.fn>
     loadFilters: (sessionId?: string) => Promise<any>
   }
   function renderPanel(
@@ -419,6 +425,7 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
       saved: [],
       created: [],
       selected: [],
+      archive: vi.fn(),
       loadFilters: () => Promise.resolve(saved ?? {
         query: '', showArchived: false, types: [], statuses: [], priorities: [], showId: false, sortOrder: 'none',
       }),
@@ -437,8 +444,8 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
           panelSpies.saved.push({ sessionId: targetSessionId, filters })
           return Promise.resolve()
         },
-        select: (id, targetSessionId, scope) => { panelSpies.selected.push({ id, sessionId: targetSessionId, scope }) },
-        archive: () => {},
+        select: (id, targetSessionId, scope, homeId) => { panelSpies.selected.push({ id, sessionId: targetSessionId, scope, homeId }) },
+        archive: panelSpies.archive,
         createNode: async (input, targetSessionId) => {
           panelSpies.created.push({ input, sessionId: targetSessionId })
           return await createNode(input, targetSessionId)
@@ -451,7 +458,7 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
     }
     const mounted = render(createElement(PanelHarness))
     const panelStores: Record<string, SnapshotStore<any>> = { ...stores, session }
-    return { container: mounted, spies, stores: panelStores, panelSpies }
+    return { container: mounted, spies, stores: panelStores, panelSpies, tree }
   }
 
   const flush = async (): Promise<void> => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) }) }
@@ -530,6 +537,26 @@ describe('TicketPanel (TICKET-0067/0069)', () => {
     click(container.querySelector(`button[title="${zh['drawer.addChild']}"]`) as HTMLElement)
     const typeSelect = container.querySelector('form select[name="type"]') as HTMLSelectElement
     expect(Array.from(typeSelect.options).map(option => option.value)).toEqual(['substory', 'ticket'])
+  })
+
+  it('uses the original tree owner even when another library appears during child creation', async () => {
+    const row = treeNode('TICKET-0001', 'open')
+    const owner = (homeId: string) => ({ ...treeNode('STORY-0001', 'open', [row], 'story'), homeId })
+    const { container, panelSpies, spies, tree } = renderPanel({ status: 'ready', forest: [owner('first')] })
+    await settle()
+    const child = container.querySelector('[data-omt-id="TICKET-0001"]') as HTMLElement
+    click(child)
+    expect(panelSpies.selected).toMatchObject([{ id: row.id, homeId: 'first' }])
+    click(child.querySelector(`button[title="${zh['run.joinTitle']}"]`) as HTMLElement)
+    expect(spies.calls).toContainEqual({ name: 'joinRun', args: [row.id, 's1', 'first'] })
+    click(Array.from(child.querySelectorAll('button')).find(b => b.textContent?.trim() === '⛁')!)
+    expect(panelSpies.archive).toHaveBeenCalledWith(row.id, 's1', 'first')
+    click(container.querySelector(`button[title="${zh['drawer.addChild']}"]`) as HTMLElement)
+    const form = container.querySelector('form')!
+    setValue(form.querySelector('input')!, 'New item')
+    act(() => tree.set({ status: 'ready', forest: [owner('second')] }))
+    await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    expect(panelSpies.created).toMatchObject([{ input: { parentId: 'STORY-0001', expectedHomeId: 'first' } }])
   })
 
   it('requires an explicit home scope when creating a root Epic', async () => {
@@ -647,23 +674,31 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
       children: [],
       body: '正文',
       runs: [
-        { id: 'RUN-1', title: '批次 RUN-1', status: 'running', itemState: 'running', progress: progress({ total: 3, done: 1 }) },
-        { id: 'RUN-2', title: '批次 RUN-2', status: 'running', itemState: 'awaiting_confirmation', progress: progress({ total: 5, done: 4 }) },
+        { id: 'RUN-1', homeId: 'doc-home', title: '批次 RUN-1', status: 'running', itemState: 'running', progress: progress({ total: 3, done: 1 }) },
+        { id: 'RUN-2', homeId: 'doc-home', title: '批次 RUN-2', status: 'running', itemState: 'awaiting_confirmation', progress: progress({ total: 5, done: 4 }) },
       ],
       ...overrides,
     }
   }
 
-  function renderDoc(data?: DocData, saveBodyOverride?: DocPanelProps['saveBody']) {
+  function renderDoc(
+    data?: DocData,
+    saveBodyOverride?: DocPanelProps['saveBody'],
+    composer?: Pick<DocPanelProps, 'executeTicket' | 'inputActions'> & Partial<Pick<DocPanelProps, 'useDoc'>>,
+  ) {
     const { bindings, spies } = makeBindings()
-    const doc = createSnapshotStore({ status: 'ready', data: data ?? docData() } as any)
+    const doc = createSnapshotStore({ status: 'ready', sessionId: 's1', data: data ?? docData() } as any)
     const savedBodies: { id: string; body: string; sessionId: string | undefined }[] = []
     const appended: string[] = []
     const bodyEditing: boolean[] = []
-    const container = render(createElement(DocPanel, {
-      sessionId: 's1',
-      executeTicket: () => {},
+    const selected: Parameters<DocPanelProps['select']>[] = []
+    const stage = (id: string) => ({ byId: { [id]: { id, retainedBy: { mainView: 1 } } } })
+    const sessions = createSnapshotStore(stage('s1'))
+    const container = render(createElement(DocOverlay, {
+      useSessions: useStore(sessions),
+      executeTicket: async () => true,
       useDoc: useStore(doc),
+      ...composer,
       closeDoc: () => {},
       setStatus: () => {},
       setArchived: () => {},
@@ -675,13 +710,148 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
         await saveBodyOverride?.(id, body, expectedRevision, sessionId, scope)
       },
       setBodyEditing: editing => { bodyEditing.push(editing) },
-      select: () => {},
+      select: (...args) => { selected.push(args) },
       forget: () => {},
       ...bindings,
       t,
     }))
-    return { container, spies, doc, savedBodies, bodyEditing, appended }
+    return { container, spies, doc, savedBodies, bodyEditing, appended, selected, stage, sessions }
   }
+
+  function withComposer(data?: DocData) {
+    let answer!: (accepted: boolean) => void
+    const reply = new Promise<boolean>(resolve => { answer = resolve })
+    const inputActions = { setDraft: vi.fn(), submit: vi.fn() }
+    const executeTicket = vi.fn<DocPanelProps['executeTicket']>(async (_id, _session, _home, submit) =>
+      (await reply) && submit())
+    const { container, doc } = renderDoc(data, undefined, { inputActions, executeTicket })
+    const execute = byText(container, zh['doc.execute']) as HTMLButtonElement
+    return { container, doc, execute, executeTicket, inputActions, answer }
+  }
+
+  it('sends a single reference only after a positive execution reply', async () => {
+    const { execute, inputActions, executeTicket, answer } = withComposer()
+    click(execute)
+    click(execute)
+    expect(executeTicket).toHaveBeenCalledTimes(1)
+    expect(inputActions.setDraft).not.toHaveBeenCalled()
+    expect(inputActions.submit).not.toHaveBeenCalled()
+    await act(async () => answer(true))
+    expect(inputActions.setDraft).toHaveBeenCalledWith('@TICKET-0001 ' + zh['doc.executeDraft'])
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Execute disabled between confirmation and a delayed document refresh', async () => {
+    const data = docData({ scope: 'workspace', home: '/project', homeId: 'project',
+      node: { ...treeNode('TICKET-0001', 'open'), revision: 1 } })
+    const running = { sessionId: 's1', sessionLabel: 'S1', since: new Date().toISOString() }
+    const inputActions = { setDraft: vi.fn(), submit: vi.fn() }
+    let finish!: () => void
+    let reads = 0
+    const controller = new OmtController({
+      async call(_channel, method, payload) {
+        if (method === 'get') {
+          if (++reads === 1) return { ok: true, value: data }
+          await new Promise<void>(resolve => { finish = resolve })
+          return { ok: true, value: { ...data, running } }
+        }
+        if (method === 'tree') return { ok: true, value: [] }
+        return { ok: true, value: { ...payload as object, homeId: 'project', revision: 2,
+          ...(method === 'execute-confirm' ? { running } : {}) } }
+      },
+    })
+    await controller.select(data.node.id, 's1', 'workspace')
+    const { container } = renderDoc(data, undefined, {
+      executeTicket: controller.executeTicket, useDoc: useStore(controller.doc), inputActions,
+    })
+    const execute = byText(container, zh['doc.execute']) as HTMLButtonElement
+    await act(async () => execute.click())
+    expect(reads).toBe(2)
+    expect(execute.disabled).toBe(true)
+    click(execute)
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(execute.disabled).toBe(true)
+    act(() => controller.dispose())
+  })
+
+  it.each(['denied', 'closed', 'same-id-other-home', 'same-path-new-owner'])('drops an execution reply when %s', async reason => {
+    const { execute, inputActions, doc, answer } = withComposer()
+    click(execute)
+    if (reason === 'closed') act(() => doc.set({ status: 'idle' }))
+    if (reason === 'same-id-other-home') {
+      act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ home: '/other' }) }))
+    }
+    if (reason === 'same-path-new-owner') {
+      act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ homeId: 'replacement' }) }))
+    }
+    await act(async () => answer(reason !== 'denied'))
+    expect(inputActions.setDraft).not.toHaveBeenCalled()
+    expect(inputActions.submit).not.toHaveBeenCalled()
+  })
+
+  it('explains a restricted ticket and blocks both execution and run actions', () => {
+    const { execute, executeTicket, container } = withComposer(docData({ executionRestricted: true }))
+    expect(execute.disabled).toBe(true)
+    expect((byText(container, zh['run.join']) as HTMLButtonElement).disabled).toBe(true)
+    expect(container.textContent).toContain(zh['doc.executionRestricted'])
+    click(execute)
+    expect(executeTicket).not.toHaveBeenCalled()
+  })
+
+  it('keeps the close button while loading and retries in the original global home', () => {
+    const { container, doc, selected } = renderDoc()
+    const target = { id: 'TICKET-0001', sessionId: 's1', scope: 'global', homeId: 'original' }
+    act(() => doc.set({ status: 'loading', ...target }))
+    expect(container.querySelector('button[title="' + zh['doc.close'] + '"]')).not.toBeNull()
+    act(() => doc.set({ status: 'error', ...target, message: 'network' }))
+    click(byText(container, zh['doc.retry'])!)
+    expect(selected).toEqual([['TICKET-0001', 's1', 'global', 'original']])
+    act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ scope: 'global' }) }))
+    const link = Array.from(container.querySelectorAll('button')).find(el => el.textContent?.includes('批次 RUN-2'))
+    expect(link?.disabled).toBe(true)
+  })
+
+  it('retains progress only on the same document and hides the old workspace while staged elsewhere', () => {
+    const initial = docData({ home: '/a', scope: 'workspace' })
+    const { container, doc, sessions, stage } = renderDoc(initial)
+    const progress = () => container.querySelector<HTMLTextAreaElement>('textarea[rows="2"]')!
+    const ready = (sessionId: string, home: string) => {
+      act(() => doc.set({ status: 'ready', sessionId, data: { ...initial, home, body: 'updated' } }))
+    }
+    setValue(progress(), 'private progress')
+    ready('s1', '/a')
+    expect(progress().value).toBe('private progress')
+    act(() => sessions.set(stage('s2')))
+    expect(container.querySelector('aside')?.hidden).toBe(true)
+    act(() => sessions.set(stage('s1')))
+    expect(progress().value).toBe('private progress')
+    ready('s1', '/b')
+    expect(progress().value).toBe('')
+    setValue(progress(), 'second progress')
+    act(() => sessions.set(stage('s2')))
+    ready('s2', '/b')
+    expect(container.querySelector('aside')?.hidden).toBe(false)
+    expect(progress().value).toBe('')
+  })
+
+  it('drops a pending save callback after closing and reopening the same document', async () => {
+    let complete!: () => void
+    const save = new Promise<void>(resolve => { complete = resolve })
+    const { container, doc, bodyEditing } = renderDoc(undefined, async () => save)
+    click(byText(container, zh['doc.editBody'])!)
+    click(byText(container, zh['doc.saveBody'])!)
+    const target = doc.getSnapshot()
+    act(() => doc.set({ status: 'idle' }))
+    act(() => doc.set(target))
+    click(byText(container, zh['doc.editBody'])!)
+    const draft = container.querySelector<HTMLTextAreaElement>('textarea[rows="12"]')!
+    setValue(draft, 'new draft')
+    await act(async () => { complete(); await save })
+    expect(bodyEditing.at(-1)).toBe(true)
+    expect(draft.isConnected).toBe(true)
+    expect(draft.value).toBe('new draft')
+  })
 
   it('lists every non-terminal run link with progress; awaiting items carry the 待确认 badge', () => {
     const { container } = renderDoc()
@@ -696,7 +866,7 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     const chip = byText(container, '批次 RUN-2 4/5')?.closest('button')
       ?? Array.from(container.querySelectorAll('button')).find(el => el.textContent?.includes('批次 RUN-2'))
     click(chip as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'showRunInPanel' && call.args[0] === 'RUN-2')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'showRunInPanel', args: ['RUN-2', 's1', 'doc-home'] })
   })
 
   it('the 加入 run button fires the join flow; the status select offers blocked/skipped', () => {
@@ -735,20 +905,37 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     expect(container.textContent).toContain('正文')
   })
 
+  it('drops progress and body drafts on replacement of the library at the same path and revision', () => {
+    const data = docData({ home: '/same', homeId: 'original', scope: 'workspace', node: { ...treeNode('TICKET-0001', 'open'), revision: 1 } })
+    const { container, doc } = renderDoc(data)
+    const progress = () => container.querySelector<HTMLTextAreaElement>('textarea[rows="2"]')!
+    setValue(progress(), 'old note')
+    click(byText(container, zh['doc.editBody'])!)
+    setValue(container.querySelector<HTMLTextAreaElement>('textarea[rows="12"]')!, 'old draft')
+    act(() => doc.set({ status: 'ready', sessionId: 's1', data: { ...data, homeId: 'replacement' } }))
+    expect(progress().value).toBe('')
+    expect(container.querySelector('textarea[rows="12"]')).toBeNull()
+  })
+
   it.each([
     ['priority', 'none'], ['status', 'none'],
     ['priority', 'before'], ['status', 'before'], ['priority', 'after'],
+    ['dock', 'none'], ['dock', 'before'], ['dock', 'after'],
   ] as const)('keeps an unsaved body through %s refresh with external body change %s', async (field, externalChange) => {
-    let data = docData({ scope: 'workspace', node: { ...treeNode('TICKET-0001', 'in_progress'), revision: 1 } })
+    let data = docData({ scope: 'workspace', homeId: 'original', node: { ...treeNode('TICKET-0001', 'in_progress'), revision: 1 } })
     let deferGet = false
     let finishGet: (() => void) | undefined
+    const reads: unknown[] = []
+    const writes: unknown[] = []
     const controller = new OmtController({
       async call(_channel: string, endpoint: string, payload: any): Promise<RpcResultLike> {
         if (endpoint === 'get') {
+          reads.push(payload)
           if (deferGet) await new Promise<void>(resolve => { finishGet = resolve })
           return { ok: true, value: data }
         }
         if (endpoint === 'update') {
+          writes.push(payload)
           if (payload.expectedRevision !== undefined && payload.expectedRevision !== data.node.revision) {
             return { ok: false, error: { message: 'revision conflict' } }
           }
@@ -784,9 +971,18 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }
     if (externalChange === 'before') externalWrite()
     deferGet = true
-    const select = container.querySelectorAll('select')[field === 'status' ? 0 : 1]!
-    setValue(select, field === 'status' ? 'done' : '2')
+    if (field === 'dock') {
+      if (externalChange !== 'before') data = { ...data, node: { ...data.node, priority: 2, revision: 2 } }
+      const dock = render(createElement(ActiveDock, {
+        useActive: useStore(controller.active), select: controller.select, clearActive: controller.clearActive, sessionId: 's1', t,
+      }))
+      click(dock.querySelector('button')!)
+    } else {
+      const select = container.querySelectorAll('select')[field === 'status' ? 0 : 1]!
+      setValue(select, field === 'status' ? 'done' : '2')
+    }
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(reads.at(-1)).toMatchObject({ id: data.node.id, scope: 'workspace', expectedHomeId: 'original' })
     expect((container.querySelector('textarea[rows="12"]') as HTMLTextAreaElement | null)?.value).toBe('unsaved draft')
     // A metadata refresh stays ready, then adopts only an unchanged body's revision.
     if (finishGet !== undefined) await act(async () => { finishGet!() })
@@ -795,6 +991,7 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     finishGet = undefined
     click(byText(container, zh['doc.saveBody'])!)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(writes.at(-1)).toMatchObject({ body: 'unsaved draft', expectedHomeId: 'original', expectedRevision: externalChange === 'before' ? 1 : 2 })
     if (externalChange !== 'none') {
       expect(container.textContent).toContain('revision conflict')
       expect((container.querySelector('textarea[rows="12"]') as HTMLTextAreaElement).value).toBe('unsaved draft')
@@ -804,7 +1001,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }
     expect(finishGet).toBeTypeOf('function')
     await act(async () => { finishGet!() })
-    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'ready', data: { body: 'unsaved draft', node: { revision: 3, [field]: field === 'status' ? 'done' : 2 } } })
+    const metadata = field === 'status' ? { status: 'done' } : { priority: 2 }
+    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'ready', data: { body: 'unsaved draft', node: { revision: 3, ...metadata } } })
     expect(container.querySelector('textarea[rows="12"]')).toBeNull()
     expect(container.textContent).toContain('unsaved draft')
   })

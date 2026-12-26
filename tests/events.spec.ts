@@ -1,5 +1,5 @@
 /**
- * Change push tests: ChangeHub fan-out and the /omt/events SSE route
+ * Change push tests: ChangeHub fan-out and the /api/omt/events SSE route
  * (headers, frames, unsubscribe on close), plus the run-dimension payload
  * (TICKET-0071). U7a: the core→hub bridge is replaced by the runtime
  * service's daemon-event subscription — verified end-to-end with two
@@ -7,6 +7,7 @@
  * stops delivery).
  */
 import { describe, expect, it } from 'vitest'
+import type { ConnectionFetchRoute } from '@deepseek-ai/dsh-client-connection'
 import type { OmtChangeEvent } from '../src/host/service.ts'
 import { ChangeHub, OmtService } from '../src/host/service.ts'
 import { registerOmtEvents } from '../src/host/events.ts'
@@ -47,36 +48,54 @@ it('ChangeHub unsubscribe stops delivery', () => {
   expect(seen).toEqual([1])
 })
 
-it('SSE route streams change frames until the request closes', () => {
-  const hub = new ChangeHub()
-  let registered: any
-  registerOmtEvents({ webServer: { register: (route: any) => { registered = route } } } as never, hub)
+it.each(['abort', 'cancel', 'dispose', 'pre-abort', 'overflow'])(
+  'closes the owner-only change stream on %s without retaining a subscription',
+  async reason => {
+    const hub = new ChangeHub()
+    let active = 0
+    const original = hub.subscribe.bind(hub)
+    hub.subscribe = listener => {
+      const off = original(listener)
+      active++
+      return () => { active--; off() }
+    }
+    let route!: ConnectionFetchRoute
+    let dispose!: () => void
+    registerOmtEvents({
+      effect(fn: () => () => void) { dispose = fn() },
+      connection: { fetch: { register(r: ConnectionFetchRoute) { route = r } } },
+    } as never, hub)
 
-  expect(registered.kind).toBe('exact')
-  expect(registered.path).toBe('/omt/events')
-
-  const chunks: string[] = []
-  let closeFn: (() => void) | undefined
-  const res = {
-    headers: undefined as Record<string, string> | undefined,
-    writeHead(_status: number, headers: Record<string, string>) { this.headers = headers },
-    write(chunk: string) { chunks.push(chunk) },
-    end() {},
-  }
-  const req = { on(_event: 'close', fn: () => void) { closeFn = fn } }
-
-  registered.handler(req, res)
-  expect(res.headers?.['content-type']).toContain('text/event-stream')
-
-  hub.bump('/home/x')
-  expect(chunks.some(chunk => chunk.includes('"version":1') && chunk.includes('/home/x'))).toBe(true)
-
-  // After close, later bumps produce no more frames.
-  closeFn?.()
-  const before = chunks.length
-  hub.bump('/home/x')
-  expect(chunks.length).toBe(before)
-})
+    expect(route.path).toBe('/api/omt/events')
+    expect(route.methods).toEqual(['GET'])
+    const abort = new AbortController()
+    if (reason === 'pre-abort') abort.abort()
+    const response = await route.fetch(new Request('http://localhost/api/omt/events', { signal: abort.signal }))
+    expect(response.headers.get('content-type')).toContain('text/event-stream')
+    const reader = response.body!.getReader()
+    if (reason !== 'pre-abort') {
+      const text = new TextDecoder()
+      expect(text.decode((await reader.read()).value)).toBe(': omt events\n\n')
+      expect(active).toBe(1)
+      hub.bump('/home/x')
+      expect(text.decode((await reader.read()).value)).toBe('data: {"version":1,"home":"/home/x"}\n\n')
+    }
+    if (reason === 'abort') abort.abort()
+    if (reason === 'cancel') await reader.cancel()
+    if (reason === 'dispose') dispose()
+    if (reason === 'overflow') {
+      for (let i = 0; i < 100; i++) hub.bump('/home/x')
+      expect(active).toBe(0)
+      await reader.cancel()
+    }
+    expect(active).toBe(0)
+    expect((await reader.read()).done).toBe(true)
+    abort.abort()
+    dispose()
+    hub.bump('/home/y')
+    expect(active).toBe(0)
+  },
+)
 
 it('bump carries an optional run hint (additive; old clients ignore it)', () => {
   const hub = new ChangeHub()
@@ -130,6 +149,24 @@ it('daemon events stream into the change hub until the client detaches', async (
     await new Promise(resolve => setTimeout(resolve, 200))
     expect(seen.length).toBe(atClose)
   } finally {
+    await fixture.stop()
+  }
+})
+
+it('forwards live changes from a previously opened home after another workspace subscribes', async () => {
+  const fixture = await createRuntimeFixture({ label: 'events-homes', workspace: true })
+  const observer = new OmtService({ runtimeDir: fixture.runtimeDir, name: 'observer-homes', noSpawn: true })
+  try {
+    await observer.ready()
+    const seen = new Set<string>()
+    observer.hub.subscribe(event => seen.add(event.home))
+    for (const home of [fixture.globalHome, fixture.workspaceHome!]) {
+      await fixture.service.createNode(home, { type: 'epic', title: 'multi-home' })
+    }
+    await waitFor(() => seen.size === 2 ? true : undefined, 3000)
+    expect(seen).toEqual(new Set([fixture.globalHome.homeId, fixture.workspaceHome!.homeId]))
+  } finally {
+    await observer.close()
     await fixture.stop()
   }
 })

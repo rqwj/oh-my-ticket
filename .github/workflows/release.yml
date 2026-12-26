@@ -1,7 +1,7 @@
 # A v* tag assembles a verified macOS release. The draft remains private
 # until the two desktops, CLI/daemon and DSH archive are all present.
 # Publish the npm platform package before the plugin, using those exact bits.
-# Pin actions to commits. Never give build/test steps an npm publishing token.
+# Pin actions to commits. Only npm publish jobs may request OIDC identities.
 name: Release
 
 on:
@@ -276,107 +276,56 @@ jobs:
     name: npm platform packages
     runs-on: macos-latest
     needs: publish-release
-    # Fills the platform-package templates under npm/platform-packages/
-    # (R21: packages are a thin DSH fallback filled from Release artifacts).
-    env:
-      # Same skip philosophy as code signing (KTD5): without the token the job
-      # still fills and pack-verifies every package, then skips publishing
-      # with an explicit notice — nothing hard-fails on the missing secret.
-      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+    if: github.repository == 'rqwj/oh-my-ticket'
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org/
+          node-version: 24
 
-      # Same-source binaries as job1 (KD5): download its artifact, verify the
-      # checksums, then fill every package template with its triple's binaries.
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: release-binaries-${{ github.ref_name }}
           path: dist/release
 
-      - name: Fill per-triple binaries into each platform package
+      - name: Verify, pack and publish the macOS arm64 binaries via npm trusted publishing
         run: |
           set -euo pipefail
-          version="$(bash scripts/assemble-release-archive.sh --print-version)"
+          archive="omt-aarch64-apple-darwin-$GITHUB_REF_NAME"
+          (cd dist/release && shasum -a 256 -c SHA256SUMS)
           work="$(mktemp -d)"
-          mkdir "$work/extracted"
-          for tgz in dist/release/*.tar.gz; do tar -xzf "$tgz" -C "$work/extracted"; done
-          # Checksums gate everything downstream (KTD8).
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist/release && sha256sum -c SHA256SUMS)
-          else
-            (cd dist/release && shasum -a 256 -c SHA256SUMS)
-          fi
-          # macOS-only release matrix: fill ONLY darwin-arm64 (the sole
-          # archive binary-assets produces). Other templates stay templates
-          # until their triples join the matrix — shipping them unfilled
-          # would publish empty packages, so every loop below skips them.
-          FILLED=""
-          for pkg_dir in npm/platform-packages/*/; do
-            [ -d "$pkg_dir" ] || continue
-            name="$(basename "$pkg_dir")"
-            if [ "$name" != "darwin-arm64" ]; then
-              echo "::notice::skipping $name — no archive in this release matrix (macOS arm64 only)"
-              continue
-            fi
-            src="$work/extracted/omt-aarch64-apple-darwin-v${version}"
-            if [ ! -d "$src" ]; then
-              echo "::error::no release archive for aarch64-apple-darwin (package ${name}); the build matrix must cover every packaged triple"
-              exit 1
-            fi
-            mkdir -p "${pkg_dir}bin"
-            cp "$src/omt-daemon" "$src/omt" "${pkg_dir}bin/"
-            # Publish the same workspace version across all surfaces.
-            (cd "$pkg_dir" && npm version "$version" --allow-same-version --no-git-tag-version)
-            FILLED="${FILLED} ${name}"
-            echo "filled ${name} ← aarch64-apple-darwin"
+          tar -xzf "dist/release/$archive.tar.gz" -C "$work"
+          # The release matrix only produces this triple. Never publish empty templates.
+          pkg_dir=npm/platform-packages/darwin-arm64
+          mkdir -p "$pkg_dir/bin"
+          cp "$work/$archive/omt-daemon" "$work/$archive/omt" "$pkg_dir/bin/"
+          (cd "$pkg_dir" && npm version "${GITHUB_REF_NAME#v}" --allow-same-version --no-git-tag-version --ignore-scripts)
+          tgz="$(cd "$pkg_dir" && npm pack --ignore-scripts --silent)"
+          for bin in omt omt-daemon; do
+            tar -xOf "$pkg_dir/$tgz" "package/bin/$bin" | cmp - "$work/$archive/$bin"
           done
-          echo "$FILLED" > .filled-packages
-
-      - name: Verify package contents (npm pack --dry-run)
-        run: |
-          for name in $(cat .filled-packages); do
-            (cd "npm/platform-packages/${name}" && npm pack --dry-run)
-          done
-
-      - name: Notice — publish skipped (NPM_TOKEN unset)
-        if: env.HAS_NPM_TOKEN != 'true'
-        run: echo "::notice::NPM_TOKEN is not configured — npm publish skipped cleanly; pack verification above still ran"
-
-      - name: Publish platform packages
-        if: env.HAS_NPM_TOKEN == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          version="$(bash scripts/assemble-release-archive.sh --print-version)"
-          for name in $(cat .filled-packages); do
-            pkg="$(node -p "require('./npm/platform-packages/${name}/package.json').name")"
-            # Idempotent re-runs: an earlier partial run may have already
-            # published this exact version — npm versions are immutable, so
-            # publishing twice errors and blocks the needs chain downstream.
-            if npm view "${pkg}@${version}" version --silent >/dev/null 2>&1; then
-              echo "::notice::${pkg}@${version} already published — skipping (idempotent re-run)"
-            else
-              (cd "npm/platform-packages/${name}" && npm publish --access public)
-            fi
-          done
+          node scripts/publish-npm.mjs '@oh-my-ticket/darwin-arm64' "$pkg_dir/$tgz"
 
   npm-dsh-plugin:
     name: npm package (DSH plugin)
     runs-on: macos-latest
     needs: [npm-platform-packages, plugin-asset]
-    env:
-      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+    if: github.repository == 'rqwj/oh-my-ticket'
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org/
+          node-version: 24
       - name: Retrieve the exact DSH package from GitHub
         env:
           GH_TOKEN: ${{ github.token }}
@@ -386,17 +335,6 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --pattern "$tgz"
           echo "$DSH_SHA256  $tgz" | shasum -a 256 -c -
           tar -xOf "$tgz" package/package.json | cmp - package.json
-      - name: Notice — publish skipped (NPM_TOKEN unset)
-        if: env.HAS_NPM_TOKEN != 'true'
-        run: echo "::notice::NPM_TOKEN is not configured — npm publish skipped"
-      - name: Publish the verified DSH tarball
-        if: env.HAS_NPM_TOKEN == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          spec="dsh-oh-my-ticket@${GITHUB_REF_NAME#v}"
-          if npm view "$spec" version --silent >/dev/null 2>&1; then
-            echo "::notice::$spec already published — skipping (idempotent re-run)"
-          else
-            npm publish "dsh-oh-my-ticket-${GITHUB_REF_NAME#v}.tgz"
-          fi
+          echo "DSH_ARCHIVE=$tgz" >> "$GITHUB_ENV"
+      - name: Publish and verify the exact DSH tarball via npm trusted publishing
+        run: node scripts/publish-npm.mjs dsh-oh-my-ticket "$DSH_ARCHIVE"

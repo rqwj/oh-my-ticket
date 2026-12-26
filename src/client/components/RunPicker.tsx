@@ -12,7 +12,7 @@ import css from './RunPicker.module.css'
 
 export interface RunPickerModalProps {
   readonly useRunPicker: Selector<RunPickerState | undefined>
-  readonly pickRun: (runId: string, sessionId?: string) => void
+  readonly pickRun: (runId: string, sessionId?: string, expectedHomeId?: string) => void
   readonly cancelRunPicker: () => void
   readonly sessionId: string | undefined
   readonly t: Translate
@@ -32,7 +32,7 @@ export function RunPickerModal({ useRunPicker, pickRun, cancelRunPicker, session
               key={run.id}
               type="button"
               className={css.option}
-              onClick={() => pickRun(run.id, sessionId)}
+              onClick={() => pickRun(run.id, sessionId, run.homeId)}
               title={run.id}
             >
               <span className={`omt-runbadge omt-runstatus-${run.status}`}>{t(RUN_STATUS_KEY[run.status])}</span>
@@ -71,7 +71,7 @@ export function NoticeBar({ useNotice, t }: NoticeBarProps) {
 export interface RunFlowExtrasProps {
   readonly useNotice: Selector<Notice | undefined>
   readonly useRunPicker: Selector<RunPickerState | undefined>
-  readonly pickRun: (runId: string, sessionId?: string) => void
+  readonly pickRun: RunPickerModalProps['pickRun']
   readonly cancelRunPicker: () => void
   readonly sessionId: string | undefined
   readonly t: Translate

@@ -5,14 +5,13 @@
  * feature-gate fallback for pre-U5 daemons and the defensive
  * requiresRehandshake re-handshake layer for stale home grants.
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OmtProtocolError } from '../packages/client-ts/src/transport.ts'
 import type { OmtClient } from '../packages/client-ts/src/client.ts'
-import type { OmtService } from '../src/host/service.ts'
+import { OmtService } from '../src/host/service.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -53,6 +52,34 @@ describe('U6 declare consumer wiring', () => {
     expect(listed.some(n => n.id === epic.id)).toBe(true)
   })
 
+  it('coalesces the initial panel, filter and search requests for a newly discovered home', async () => {
+    const cwd = join(fixture.root, 'first-session')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    const declare = vi.spyOn(clientOf(fixture.service), 'declareHome')
+    const refs = await Promise.all(Array.from({ length: 5 }, () => fixture.service.homeFor(cwd)))
+    expect(new Set(refs.map(ref => ref.homeId)).size).toBe(1)
+    expect(refs[0]?.kind).toBe('workspace')
+    expect(declare).toHaveBeenCalledTimes(1)
+  })
+
+  it('resolves a same-number node in a newly registered project before the tree has loaded', async () => {
+    const cwd = join(fixture.root, 'another-client')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    const other = new OmtService({ runtimeDir: fixture.runtimeDir, name: 'omit-tree', noSpawn: true })
+    try {
+      const global = await fixture.service.createNode(fixture.globalHome, { type: 'epic', title: 'Global' })
+      const project = await other.homeFor(cwd)
+      const local = await other.createNode(project, { type: 'epic', title: 'Local' })
+      expect(local.id).toBe(global.id)
+      expect(fixture.service.workspaceHome(cwd)).toBeUndefined()
+      const resolved = await fixture.service.resolveNodeHome(local.id, cwd)
+      expect(resolved.home.homeId).toBe(project.homeId)
+      expect(resolved.node?.title).toBe('Local')
+    } finally {
+      await other.close()
+    }
+  })
+
   it('second resolution of the same cwd is a registry hit — no repeated declare', async () => {
     const wsRoot = mkdtempSync(join(tmpdir(), 'omt-u6-ws2-'))
     mkdirSync(join(wsRoot, '.omt'), { recursive: true })
@@ -62,6 +89,65 @@ describe('U6 declare consumer wiring', () => {
     const second = await fixture.service.homeFor(wsRoot)
     expect(second.homeId).toBe(first.homeId)
     expect(declareSpy).toHaveBeenCalledTimes(1) // idempotent reentry
+  })
+
+  it('resolves an already opened project through a symlink and rechecks it after retargeting', async () => {
+    const { root, service } = fixture
+    const project = join(root, 'project')
+    const alias = join(root, 'alias')
+    mkdirSync(join(project, '.omt'), { recursive: true })
+    symlinkSync(project, alias, 'junction')
+    const home = await service.homeFor(project)
+    const epic = await service.createNode(home, { type: 'epic', title: 'Project' })
+    const declare = vi.spyOn(clientOf(service), 'declareHome')
+    expect((await service.resolveNodeHome(epic.id, alias)).home).toEqual(home)
+    expect(await service.homeForScope(alias, 'workspace')).toEqual(home)
+    expect(declare).toHaveBeenCalledTimes(1)
+
+    renameSync(alias, join(root, 'old-alias'))
+    mkdirSync(join(alias, '.omt'), { recursive: true })
+    expect((await service.homeFor(alias)).homeId).not.toBe(home.homeId)
+  })
+
+  it('rejects a declared home ID that belongs to another directory', async () => {
+    const { root, service, globalHome } = fixture
+    const cwd = join(root, 'project')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    vi.spyOn(clientOf(service), 'declareHome').mockResolvedValueOnce({
+      homeId: globalHome.homeId,
+      requiresRehandshake: false,
+    })
+    await expect(service.homeFor(cwd)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      details: { rule: 'home-path-mismatch' },
+    })
+    expect((await service.homeFor(cwd)).kind).toBe('workspace')
+  })
+
+  it('rejects explicit workspace access when the session .omt is the global home', async () => {
+    const { root, service, globalHome } = fixture
+    symlinkSync(globalHome.path, join(root, '.omt'), 'junction')
+    for (const intent of ['create', 'existing'] as const) {
+      await expect(service.homeForScope(root, 'workspace', intent)).rejects.toMatchObject({
+        code: 'INVALID_INPUT',
+        details: { rule: 'workspace-is-global' },
+      })
+    }
+    expect((await service.homeFor(root)).homeId).toBe(globalHome.homeId)
+    expect((await service.homeForScope(root, 'global')).homeId).toBe(globalHome.homeId)
+  })
+
+  it('rejects a known workspace path when its ID is the fallback global home', async () => {
+    const { root, service } = fixture
+    const home = await service.homeForScope(root, 'workspace', 'create')
+    // Older handshakes can omit the global kind, so the first home becomes
+    // the fallback global home even though it is labelled as a workspace.
+    expect(home.kind).toBe('workspace')
+    vi.spyOn(service, 'globalHome').mockReturnValue(home)
+    await expect(service.homeForScope(root, 'workspace', 'create')).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      details: { rule: 'workspace-is-global' },
+    })
   })
 
   it('falls back to the legacy hard error when the daemon lacks features.homeDeclare (F4)', async () => {

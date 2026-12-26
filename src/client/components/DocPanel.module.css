@@ -1,3 +1,20 @@
+.overlay {
+  position: fixed;
+  z-index: 61;
+  inset: 0 0 0 auto;
+  box-sizing: border-box;
+  width: min(100vw, clamp(360px, 42vw, 640px));
+  background: var(--dsw-alias-bg-base);
+  border-left: 1px solid var(--dsw-alias-border-l1);
+  box-shadow: -4px 0 16px rgb(0 0 0 / 18%);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
+.overlay .panel {
+  box-sizing: border-box;
+}
+
 /* Three-region layout: fixed header, scrolling body, fixed append area. */
 .panel {
   position: relative;

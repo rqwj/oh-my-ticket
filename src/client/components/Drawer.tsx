@@ -5,7 +5,8 @@
  * lives in TicketPanel. Pure props component: reactive facts arrive as
  * renderer-bound use<Name> selector hooks, actions as plain callbacks.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { mainSession } from '../main-session.ts'
 import type { PanelMode } from '../controller.ts'
 import type { ActiveInfo, TreeState } from '../store.ts'
 import type { SavedFilters } from '../saved-filters.ts'
@@ -32,13 +33,14 @@ export interface DrawerProps extends RunBindings {
   /** Framework sessions hook (root scope); reads the current session id. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly useSessions: (selector: (snapshot: any) => any) => any
+  readonly noteSession: (sessionId?: string) => void
   readonly toggleDrawer: (sessionId?: string) => void
   readonly refreshTree: (sessionId?: string) => void
   readonly reindex: (sessionId?: string) => void
   readonly loadFilters: (sessionId?: string) => Promise<SavedFilters>
   readonly saveFilters: (sessionId: string | undefined, filters: SavedFilters) => Promise<void>
-  readonly select: (id: string, sessionId?: string) => void
-  readonly archive: (id: string, sessionId?: string) => void
+  readonly select: TicketPanelProps['select']
+  readonly archive: TicketPanelProps['archive']
   readonly createNode: TicketPanelProps['createNode']
   readonly expandIds: (ids: readonly string[]) => void
   readonly useDrawerWidth: Selector<number>
@@ -134,7 +136,11 @@ export function Drawer(props: DrawerProps) {
   const open = props.useDrawerOpen(snapshot => snapshot)
   const mode = props.usePanelMode(snapshot => snapshot)
   // The tree follows the currently viewed session's workspace home.
-  const current = props.useSessions((snapshot: { current?: string }) => snapshot.current) as string | undefined
+  const current = props.useSessions(mainSession) as string | undefined
+  // This root component stays mounted in both presentation modes. Observe
+  // the shell here instead of racing the footer and header toggle buttons.
+  const noteSession = props.noteSession
+  useLayoutEffect(() => { noteSession(current) }, [current, noteSession])
   const width = props.useDrawerWidth(snapshot => snapshot)
   // Narrow-viewport adaptation (TICKET-0033): the stored width preference is
   // capped at the viewport (min(width, 100vw)); below NARROW_BREAKPOINT the

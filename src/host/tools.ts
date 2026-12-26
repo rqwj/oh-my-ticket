@@ -320,7 +320,7 @@ async function homeForCreate(
   const cwd = exec.agent?.session.header.cwd
   if (args.parentId !== undefined) return (await service.resolveNodeHome(args.parentId, cwd)).home
   if (args.type !== 'epic') return service.homeFor(cwd)
-  if (args.scope !== undefined) return service.homeForScope(cwd, args.scope)
+  if (args.scope !== undefined) return service.homeForScope(cwd, args.scope, 'create')
   if (cwd === undefined || userQuestions === undefined) {
     throw new Error('Epic scope selection is required; pass scope=workspace|global or use a live session with an answerer')
   }
@@ -343,7 +343,7 @@ async function homeForCreate(
     throw new Error('Epic scope selection was not completed; pass scope=workspace|global to retry', { cause: error })
   }
   const selected = answer.answers.find(item => item.id === 'scope')?.selected[0]
-  if (selected === WORKSPACE_LABEL) return service.homeForScope(cwd, 'workspace')
+  if (selected === WORKSPACE_LABEL) return service.homeForScope(cwd, 'workspace', 'create')
   if (selected === GLOBAL_LABEL) return service.homeForScope(cwd, 'global')
   throw new Error('Epic scope selection was not completed; pass scope=workspace|global to retry')
 }

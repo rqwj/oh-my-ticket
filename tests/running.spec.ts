@@ -11,7 +11,7 @@ import { registerOmtTools } from '../src/host/tools.ts'
 import { stubToolCtx, toolOf, type RegisteredTool } from './mocks/registered-tool.ts'
 import { RecentRegistry } from '../src/host/recent.ts'
 import { RunningRegistry } from '../src/host/running.ts'
-import { registerOmtRpc } from '../src/host/rpc.ts'
+import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import type { OmtService } from '../src/host/service.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
@@ -63,14 +63,14 @@ describe('/omt execute endpoint', () => {
   let fixture: RuntimeFixture
   let service: OmtService
   let epicId: string
-  let handler: (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>
+  let handler: (endpoint: string, payload: unknown) => Promise<any>
   let running: RunningRegistry
 
   beforeEach(async () => {
     fixture = await createRuntimeFixture({ label: 'running', workspace: true })
     service = fixture.service
     running = new RunningRegistry()
-    registerOmtRpc({ connection: { rpc: { handle: (_c: string, h: any) => { handler = h } } } } as never, service, new RecentRegistry(), undefined, running)
+    handler = createOmtRpcHandler(service, { recent: new RecentRegistry(), running })
     // Daemon allocates ids (no caller-supplied id over the protocol).
     epicId = (await service.createNode(fixture.globalHome, { type: 'epic', title: '用户体系' })).id
   })
@@ -79,19 +79,29 @@ describe('/omt execute endpoint', () => {
     await fixture.stop()
   })
 
+  it('refuses a same-id fallback when the originating workspace has disappeared', async () => {
+    const result = await handler('execute', { id: epicId, sessionId: 's1', expectedHome: fixture.workspaceHome!.path })
+    expect(result.ok).toBe(false)
+    const detail = await handler('get', { id: epicId })
+    expect(detail.value.running).toBeUndefined()
+    expect(detail.value.node.status).toBe('open')
+    const accepted = await handler('execute', { id: epicId, sessionId: 's1', expectedHome: fixture.globalHome.path })
+    expect(accepted.ok).toBe(true)
+  })
+
   it('execute sets in_progress and records the session; get reports it', async () => {
-    const result = await handler('execute', { id: epicId, sessionId: 's1' }, new AbortController().signal)
+    const result = await handler('execute', { id: epicId, sessionId: 's1' })
     expect(result.ok).toBe(true)
     expect(result.value.status).toBe('in_progress')
 
-    const detail = await handler('get', { id: epicId }, new AbortController().signal)
+    const detail = await handler('get', { id: epicId })
     expect(detail.value.running).toMatchObject({ sessionId: 's1' })
   })
 
   it.each(['execute', 'tool', 'claim'])('preserves workspace authorization when a global duplicate completes after %s start', async (startPath) => {
     const cwd = dirname(fixture.workspaceHome!.path)
     const agents = { get: (id: string) => ({ session: { header: { id, ...(id === 'workspace' ? { cwd } : {}) } } }) }
-    registerOmtRpc({ agents, connection: { rpc: { handle: (_c: string, h: any) => { handler = h } } } } as never, service, undefined, undefined, running)
+    handler = createOmtRpcHandler(service, { agents, running })
     const tools = new Map<string, RegisteredTool>()
     registerOmtTools(stubToolCtx(tools) as never, service, undefined, undefined, running)
     const tickets = []
@@ -105,7 +115,7 @@ describe('/omt execute endpoint', () => {
     expect(tickets[1]!.id).toBe(id)
     const exec = { agent: { session: { header: { id: 'workspace', cwd } } } } as any
     if (startPath === 'execute') {
-      expect((await handler('execute', { id, sessionId: 'workspace' }, new AbortController().signal)).ok).toBe(true)
+      expect((await handler('execute', { id, sessionId: 'workspace' })).ok).toBe(true)
     } else if (startPath === 'tool') {
       await toolOf(tools, 'omt_update').execute({ id, status: 'in_progress' }, exec)
     } else {
@@ -119,23 +129,23 @@ describe('/omt execute endpoint', () => {
     gate.onStep('workspace', 1, 1)
     const authorized = () => gate.guard({ sessionId: 'workspace', rootCallId: 'write', name: 'write', arguments: { file_path: 'src/a.ts' } })
     expect(authorized()).toBeUndefined()
-    expect((await handler('update', { id, status: 'done', scope: 'global', sessionId: 'workspace' }, new AbortController().signal)).ok).toBe(true)
+    expect((await handler('update', { id, status: 'done', scope: 'global', sessionId: 'workspace' })).ok).toBe(true)
     expect(authorized()).toBeUndefined()
-    expect((await handler('update', { id, status: 'done', scope: 'workspace', sessionId: 'workspace' }, new AbortController().signal)).ok).toBe(true)
+    expect((await handler('update', { id, status: 'done', scope: 'workspace', sessionId: 'workspace' })).ok).toBe(true)
     expect(running.forSession('workspace')).toEqual([])
     expect(authorized()).toContain('in_progress')
   })
 
   it('manual in_progress via update does NOT mark running (TICKET-0028)', async () => {
-    await handler('update', { id: epicId, status: 'in_progress', sessionId: 's1' }, new AbortController().signal)
-    const detail = await handler('get', { id: epicId }, new AbortController().signal)
+    await handler('update', { id: epicId, status: 'in_progress', sessionId: 's1' })
+    const detail = await handler('get', { id: epicId })
     expect(detail.value.running).toBeUndefined()
   })
 
   it('done clears the running mark', async () => {
-    await handler('execute', { id: epicId, sessionId: 's1' }, new AbortController().signal)
-    await handler('update', { id: epicId, status: 'done' }, new AbortController().signal)
-    const detail = await handler('get', { id: epicId }, new AbortController().signal)
+    await handler('execute', { id: epicId, sessionId: 's1' })
+    await handler('update', { id: epicId, status: 'done' })
+    const detail = await handler('get', { id: epicId })
     expect(detail.value.running).toBeUndefined()
   })
 
@@ -143,19 +153,16 @@ describe('/omt execute endpoint', () => {
     // Re-register with an agents registry whose session header carries the
     // subagent lineage (parentSession + origin). Same service: only the
     // agents registry changes.
-    const withAgents = {
-      connection: { rpc: { handle: (_c: string, h: any) => { handler = h } } },
-      agents: {
-        get: (id: string) => (id === 'child-1'
-          ? { session: { header: { cwd: undefined, parentSession: 'parent-1', origin: 'subagent' } } }
-          : undefined),
-      },
+    const agents = {
+      get: (id: string) => id === 'child-1'
+        ? { session: { header: { cwd: undefined, parentSession: 'parent-1', origin: 'subagent' as const } } }
+        : undefined,
     }
-    registerOmtRpc(withAgents as never, service, new RecentRegistry(), undefined, running)
+    handler = createOmtRpcHandler(service, { agents, recent: new RecentRegistry(), running })
 
-    const result = await handler('execute', { id: epicId, sessionId: 'child-1' }, new AbortController().signal)
+    const result = await handler('execute', { id: epicId, sessionId: 'child-1' })
     expect(result.ok).toBe(true)
-    const detail = await handler('get', { id: epicId }, new AbortController().signal)
+    const detail = await handler('get', { id: epicId })
     expect(detail.value.running).toMatchObject({
       sessionId: 'child-1',
       parentSessionId: 'parent-1',

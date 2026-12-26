@@ -1,8 +1,6 @@
 /**
- * OMT RPC channel: exposes read endpoints to the browser half through the
- * generic Connection RPC transport (`POST /omt/<endpoint>`). External
- * plugins cannot rely on Typert's monorepo-built strict descriptors, so
- * payloads are validated here with zod on both ends.
+ * OMT Web RPC. The DSH client calls POST /api/omt with a logical endpoint
+ * and a payload. Keep endpoint validation and session checks in one handler.
  *
  * U7a: every data op routes through the OmtService (omt-daemon RPC); the
  * wire shapes below are the adapter's OWN contract with the browser and are
@@ -10,38 +8,41 @@
  * refs) into these pre-daemon shapes.
  *
  * Endpoints (mutations bump the change hub so SSE clients refetch):
- *   tree        { rootId? }                        → OmtTreeNode[] (full forest or subtree)
- *   search      { query?, limit? }                 → NodeSummary[] (@-trigger candidates)
- *   get         { id }                             → { node, parent?, children, body, runs }
- *   update      { id, ...changes }                 → NodeSummary
- *   execute     { id, sessionId }                  → NodeSummary (claim + running mark)
+ *   tree        { rootId? }                        → (OmtTreeNode & { homeId })[] (one owner for the forest)
+ *   search      { query?, limit? }                 → (NodeSummary & { homeId })[] (@-trigger candidates)
+ *   get         { id, scope?, expectedHomeId? }    → { homeId, node, parent?, children, body, runs }
+ *   update      { id, scope?, expectedHomeId?, ...changes } → NodeSummary
+ *   execute     { id, sessionId, expectedHome?, expectedHomeId? } → NodeSummary (direct)
+ *   execute / execute-confirm  with attemptId + expectedRevision → composer claim / running receipt
  *   recent      { sessionId }                      → NodeSummary[]
  *   reindex     {}                                 → { nodes, edges, skipped }
- *   run-list    {}                                 → { runs: RunSummary[] } (progress/stalled/grouping flags)
- *   run-show    { id }                             → { run: RunSummary & config, items: RunItemView[] }
- *   run-control { id, action, nodeId? }            → start/pause/resume/cancel/retry/remove
- *   run-create  { nodeIds, title? }                → 一键直建（默认配置，收集子树中的 ticket）
- *   run-add     { id, nodeIds }                    → 加入既有 run（本 daemon 版本无追加成员 RPC：明确拒绝）
- *   run-confirm { id, nodeId, decision }           → awaiting_confirmation 确认/打回
+ *   run-list    {}                                 → { homeId, runs: RunSummary[] } (progress/stalled/grouping flags)
+ *   run-show    { id, expectedHomeId? }             → { run: RunSummary & config, items: RunItemView[] }
+ *   run-control { id, action, nodeId?, expectedHomeId? } → start/pause/resume/cancel/retry/remove
+ *   run-create  { nodeIds, title?, expectedHomeId? } → 一键直建（默认配置，收集子树中的 ticket）
+ *   run-add     { id, nodeIds, expectedHomeId? }    → 加入既有 run（本 daemon 版本无追加成员 RPC：明确拒绝）
+ *   run-confirm { id, nodeId, decision, expectedHomeId? } → awaiting_confirmation 确认/打回
  *   filters-get { sessionId? }                     → SavedFilters（缺失/损坏回退默认）
  *   filters-set { sessionId?, filters }            → 校验合并后经 ui/filters-set 持久化
  */
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-connection'
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionRpcResult as RpcResult } from '@deepseek-ai/dsh-client-connection'
 import type { AgentsLike } from './agents-like.ts'
+import { HANDOFF_WINDOW_MS } from '../execute-handoff.ts'
 import { pluginUserMessage } from './messages.ts'
 import {
   coerceSavedFilters,
   savedFiltersSchema,
   type SavedFilters,
 } from './ui-state.ts'
-import { DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService } from './service.ts'
+import { checkTicketHome, DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService } from './service.ts'
 import type { RecentRegistry } from './recent.ts'
 import { endsExecution, lineageOfHeader, type RunningRegistry } from './running.ts'
 import { describeBoundCatalog, type SkillCatalogEntry } from './prompt-settings.ts'
 import {
+  ID_PATTERN,
   isRunActive,
   isRunHistory,
   isRunItemStalled,
@@ -62,7 +63,7 @@ export interface PromptRpcHost {
 
 /** Structural agent face: sessionId → agent → session header (+ wake for run start). */
 interface SessionAgent {
-  session: { header: { cwd: string; parentSession?: string; origin?: 'subagent' } }
+  session: { header: { cwd?: string; parentSession?: string; origin?: 'subagent' } }
   followup?(message: unknown): void
 }
 
@@ -75,9 +76,13 @@ const searchPayloadSchema = z.object({
   limit: z.number().int().min(1).max(100).default(20),
   ...sessionField,
 }).strict()
-const getPayloadSchema = z.object({ id: z.string().min(1), scope: z.enum(['workspace', 'global']).optional(), ...sessionField }).strict()
-const updatePayloadSchema = z.object({
+const getPayloadSchema = z.object({
   id: z.string().min(1),
+  scope: z.enum(['workspace', 'global']).optional(),
+  expectedHomeId: z.string().min(1).optional(),
+  ...sessionField,
+}).strict()
+const updatePayloadSchema = getPayloadSchema.extend({
   title: z.string().min(1).optional(),
   status: z.enum(['open', 'in_progress', 'done', 'blocked', 'skipped']).optional(),
   archived: z.boolean().optional(),
@@ -85,17 +90,26 @@ const updatePayloadSchema = z.object({
   append: z.string().min(1).optional(),
   body: z.string().optional(),
   expectedRevision: z.number().int().nonnegative().optional(),
-  scope: z.enum(['workspace', 'global']).optional(),
-  ...sessionField,
-}).strict()
+})
 const reindexPayloadSchema = z.object({ ...sessionField }).strict()
 const skillsPayloadSchema = z.object({ ...sessionField }).strict()
 const recentPayloadSchema = z.object({ sessionId: z.string().min(1) }).strict()
-const executePayloadSchema = z.object({ id: z.string().min(1), sessionId: z.string().min(1) }).strict()
+const executePayloadSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  expectedHome: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
+}).strict()
+const composerPayloadSchema = executePayloadSchema.required().extend({
+  attemptId: z.string().min(1).max(128),
+  expectedRevision: z.number().int().nonnegative(),
+})
+const dispatchPayloadSchema = z.union([executePayloadSchema, composerPayloadSchema])
 const createPayloadSchema = z.object({
   type: z.enum(['epic', 'story', 'substory', 'ticket', 'subticket']),
   title: z.string().min(1),
   parentId: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   body: z.string().optional(),
   scope: z.enum(['workspace', 'global']).optional(),
   ...sessionField,
@@ -103,31 +117,27 @@ const createPayloadSchema = z.object({
 
 // ── run endpoints (STORY-0013 UI channel) ────────────────────────────────
 const runListPayloadSchema = z.object({ ...sessionField }).strict()
-const runShowPayloadSchema = z.object({ id: z.string().min(1), ...sessionField }).strict()
-const runControlPayloadSchema = z.object({
+const runShowPayloadSchema = z.object({
   id: z.string().min(1),
-  action: z.enum(['start', 'pause', 'resume', 'cancel', 'retry', 'remove']),
-  nodeId: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   ...sessionField,
 }).strict()
+const runControlPayloadSchema = runShowPayloadSchema.extend({
+  action: z.enum(['start', 'pause', 'resume', 'cancel', 'retry', 'remove']),
+  nodeId: z.string().min(1).optional(),
+})
 const runCreatePayloadSchema = z.object({
   /** Scope roots; only ticket/subticket nodes in each subtree are collected. */
   nodeIds: z.array(z.string().min(1)).min(1),
   title: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   ...sessionField,
 }).strict()
-const runAddPayloadSchema = z.object({
-  id: z.string().min(1),
-  /** Scope roots; only ticket/subticket nodes in each subtree are collected. */
-  nodeIds: z.array(z.string().min(1)).min(1),
-  ...sessionField,
-}).strict()
-const runConfirmPayloadSchema = z.object({
-  id: z.string().min(1),
+const runAddPayloadSchema = runShowPayloadSchema.extend({ nodeIds: runCreatePayloadSchema.shape.nodeIds })
+const runConfirmPayloadSchema = runShowPayloadSchema.extend({
   nodeId: z.string().min(1),
   decision: z.enum(['confirm', 'reject']),
-  ...sessionField,
-}).strict()
+})
 
 // ── saved tree filters (STORY-0023 UI channel) ───────────────────────────
 const filtersGetPayloadSchema = z.object({ ...sessionField }).strict()
@@ -160,6 +170,7 @@ function emptyProgress(): RunProgress {
 
 export interface RunSummaryValue {
   readonly id: string
+  readonly homeId: string
   readonly title?: string
   readonly status: OmtRun['status']
   /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
@@ -185,10 +196,7 @@ function progressFromCounts(counts: Record<string, number>): RunProgress {
  * Summary from a run + its items (single membership scan; stalled derives
  * from the nudge ledger overlay the service applies).
  */
-function runSummary(run: OmtRun, items?: readonly OmtRunItem[]): RunSummaryValue {
-  if (items === undefined) {
-    throw new Error('runSummary requires the membership scan')
-  }
+function runSummary(home: HomeRef, run: OmtRun, items: readonly OmtRunItem[]): RunSummaryValue {
   const progress = emptyProgress()
   let stalled = 0
   for (const item of items) {
@@ -198,6 +206,7 @@ function runSummary(run: OmtRun, items?: readonly OmtRunItem[]): RunSummaryValue
   }
   return {
     id: run.id,
+    homeId: home.homeId,
     ...(run.title !== undefined ? { title: run.title } : {}),
     status: run.status,
     active: isRunActive(run.status),
@@ -271,9 +280,46 @@ function badRequest(message: string, issues: z.core.$ZodIssue[]): RpcResult<unkn
   return { ok: false, error: { code: 'bad-request', message, details: { issues } } }
 }
 
-/** Register the `/omt` RPC channel (loopback authority: local GUI only). */
+/**
+ * Use the owner-only Fetch route. On DSH 0.2.1-rc.2 rpc.handle tries to
+ * resolve webServer on Connection's service context, where it isn't injected.
+ * DSH still provides the request-size limit, authentication and RPC envelope.
+ */
 export function registerOmtRpc(ctx: Context, service: OmtService, recent?: RecentRegistry, changes?: ChangeHub, running?: RunningRegistry, prompt?: PromptRpcHost): void {
   const agents = (ctx as unknown as { agents?: AgentsLike<SessionAgent> }).agents
+  if (typeof agents?.get !== 'function') throw new Error('OMT Web requires the DSH agent registry')
+  const handle = createOmtRpcHandler(service, { agents, recent, changes, running, prompt })
+  ctx.connection.fetch.register({
+    path: '/api/omt',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const type = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      if (type !== 'application/json') return new Response(null, { status: 415 })
+      const decoded = clientRequestSchema.safeParse(await request.json().catch(() => undefined))
+      if (!decoded.success || decoded.data.method !== 'omt') return new Response(null, { status: 400 })
+      const { rpcId } = decoded.data
+      const call = webCall.safeParse(decoded.data.payload)
+      if (!call.success) return new Response(null, { status: 400 })
+      const { endpoint, payload } = call.data
+      const result = await handle(endpoint, payload).catch(() => failure('OMT request failed'))
+      return Response.json({ type: 'server-response', rpcId, result })
+    },
+  })
+}
+
+const webCall = z.object({ endpoint: z.string(), payload: z.unknown() }).strict()
+
+interface HandlerOptions {
+  agents?: Pick<AgentsLike<SessionAgent>, 'get'>
+  recent?: RecentRegistry
+  changes?: ChangeHub
+  running?: RunningRegistry
+  prompt?: PromptRpcHost
+}
+
+export function createOmtRpcHandler(service: OmtService, options: HandlerOptions = {}) {
+  const { agents, recent, changes, running, prompt } = options
   const sessionLabelOf = (sessionId: string): string => {
     const cwd = agents?.get(sessionId)?.session.header.cwd
     const base = cwd === undefined ? undefined : cwd.split('/').filter(Boolean).pop()
@@ -283,6 +329,16 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
     service.homeFor(sessionId === undefined ? undefined : agents?.get(sessionId)?.session.header.cwd)
   const cwdOf = (sessionId: string | undefined) =>
     sessionId === undefined ? undefined : agents?.get(sessionId)?.session.header.cwd
+
+  // A browser may constrain the lookup to the displayed Run, never pick a home.
+  const checkRunHome = (home: HomeRef, expectedHomeId?: string) => {
+    if (expectedHomeId !== undefined && home.homeId !== expectedHomeId) {
+      throw new OmtError('INVALID_INPUT', 'Run home changed. Refresh the Run list before continuing.')
+    }
+    return home
+  }
+  const runHome = async ({ id, sessionId, expectedHomeId }: z.infer<typeof runShowPayloadSchema>) =>
+    checkRunHome(await service.resolveRunHome(id, cwdOf(sessionId)), expectedHomeId)
 
   /**
    * Identity translation gate (TICKET-0123): a payload-supplied sessionId
@@ -354,7 +410,79 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
     return ancestors
   }
 
-  ctx.connection.rpc.handle('/omt', async (endpoint, payload) => {
+  // The daemon commits in_progress before the Web composer can submit. These
+  // receipts confer no running mark, executor attribution or tool permissions.
+  const dispatching = new Set<string>()
+  const pending = new Map<string, { sessionId: string; attemptId: string; revision: number; original: number; expiresAt: number }>()
+  const confirmed = new WeakMap<object, string>()
+
+  const dispatch = async (request: z.infer<typeof dispatchPayloadSchema>, confirm: boolean) => {
+    const { id, sessionId, expectedHome, expectedHomeId } = request
+    const composer = 'attemptId' in request ? request : undefined
+    const cwd = cwdOf(sessionId)
+    const { home, node, executionRestricted } = await service.showNode(id, cwd)
+    checkTicketHome(home, expectedHomeId)
+    const { homeId } = home
+    const key = JSON.stringify([homeId, id])
+    const stale = (): RpcResult<unknown> => ({
+      ok: false, error: { code: 'execution-stale', message: 'Execution changed. Refresh the ticket and check the session.', details: {} },
+    })
+    if (dispatching.has(key)) return failure('Execution in progress')
+    if ((expectedHome !== undefined && home.path !== expectedHome)
+      || (composer && (!running || home.kind !== 'workspace' || node.archived || executionRestricted))) return stale()
+    requireLiveSession(sessionId)
+    const active = running?.get(id, homeId)
+    for (const [ticket, old] of pending) {
+      if (old.expiresAt > Date.now()) continue
+      pending.delete(ticket)
+      if (ticket === key && old.attemptId === composer?.attemptId) return stale()
+    }
+    const receipt = pending.get(key)
+    const claim = composer && receipt?.sessionId === sessionId && receipt.attemptId === composer.attemptId
+    const value = { id, homeId, sessionId, attemptId: composer?.attemptId, revision: node.revision }
+    if (active) {
+      // A lost confirmation response may be retried, never a second send.
+      return confirm && composer && active.sessionId === sessionId && confirmed.get(active) === composer.attemptId
+        && node.revision === composer.expectedRevision ? ok({ ...value, running: active }) : stale()
+    }
+    if (receipt && (receipt.revision !== node.revision || node.status !== 'in_progress' || node.archived)) {
+      // A competing read started before the claim must not evict a newer receipt.
+      if (node.revision !== undefined && node.revision > receipt.revision) pending.delete(key)
+      return stale()
+    }
+    if (receipt && !claim) return stale()
+    if (confirm && (!claim || composer?.expectedRevision !== receipt?.revision)) return stale()
+    if (!confirm && claim) return composer.expectedRevision === receipt.original ? ok(value) : stale()
+    if (!confirm && composer && composer.expectedRevision !== node.revision) return stale()
+
+    dispatching.add(key)
+    try {
+      const result = confirm ? node : (await service.executeNode(id, {
+        cwd, expectedHome, expectedHomeId: homeId, sessionId: composer ? undefined : sessionId,
+      })).node
+      if (!confirm && composer) {
+        if (result.revision === undefined || result.status !== 'in_progress' || running?.get(id, homeId)) return stale()
+        pending.set(key, { sessionId, attemptId: composer.attemptId, revision: result.revision,
+          original: composer.expectedRevision, expiresAt: Date.now() + HANDOFF_WINDOW_MS })
+        return ok({ ...value, revision: result.revision })
+      }
+      if (composer) {
+        pending.delete(key)
+        service.noteExecutor(homeId, id, sessionId)
+      }
+      running?.start(id, sessionId, sessionLabelOf(sessionId), lineageOfHeader(agents?.get(sessionId)?.session.header), homeId)
+      recent?.touch(sessionId, id)
+      if (!composer) return ok(summarize(result))
+      const mark = running!.get(id, homeId)!
+      confirmed.set(mark, composer.attemptId)
+      changes?.bump(homeId)
+      return ok({ ...value, running: mark })
+    } finally {
+      dispatching.delete(key)
+    }
+  }
+
+  return async (endpoint: string, payload: unknown): Promise<RpcResult<unknown>> => {
     try {
       // Identity gate FIRST: every sessionId-bearing endpoint funnels the
       // same check, so a forged session id is rejected before any home or
@@ -366,7 +494,8 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const parsed = treePayloadSchema.safeParse(payload ?? {})
           if (!parsed.success) return badRequest('invalid tree payload', parsed.error.issues)
           const home = await homeFor(parsed.data.sessionId)
-          return ok(await service.tree(home, parsed.data.rootId))
+          const trees = await service.tree(home, parsed.data.rootId)
+          return ok(trees.map(root => ({ ...root, homeId: home.homeId })))
         }
         case 'search': {
           const parsed = searchPayloadSchema.safeParse(payload ?? {})
@@ -374,7 +503,15 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const { query, limit } = parsed.data
           const home = await homeFor(parsed.data.sessionId)
           // Empty query backs the just-typed-'@' candidate list: latest nodes first.
-          return ok(await service.search(home, query.trim(), limit))
+          let nodes = await service.search(home, query.trim(), limit)
+          // Text search covers titles and bodies. A pasted @ID should offer
+          // that ticket first, even if a different ticket mentions it.
+          const id = query.trim().toUpperCase()
+          if (ID_PATTERN.test(id)) {
+            const exact = nodes.find(node => node.id === id) ?? await service.getNodeIn(home, id)
+            if (exact) nodes = [summarize(exact), ...nodes.filter(node => node.id !== id)].slice(0, limit)
+          }
+          return ok(nodes.map(node => ({ ...node, homeId: home.homeId })))
         }
         case 'get': {
           const parsed = getPayloadSchema.safeParse(payload)
@@ -386,6 +523,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const result = parsed.data.scope === undefined
             ? await service.showNode(parsed.data.id, cwd)
             : await service.showNodeIn(await service.homeForScope(cwd, parsed.data.scope), parsed.data.id)
+          checkTicketHome(result.home, parsed.data.expectedHomeId)
           recent?.touch(parsed.data.sessionId, parsed.data.id)
           const runningInfo = running?.get(parsed.data.id, result.home.homeId)
           // 所属 run 链接 (TICKET-0068): every non-terminal run holding
@@ -393,15 +531,18 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           // and a small progress summary.
           const runs = result.runs.map(link => ({
             id: link.runId,
+            homeId: result.home.homeId,
             ...(link.title !== undefined ? { title: link.title } : {}),
             status: link.status,
             itemState: link.itemState,
             progress: progressFromCounts(link.progress),
           }))
           return ok({
+            homeId: result.home.homeId,
             ...(result.home.path !== undefined ? { home: result.home.path } : {}),
             ...(result.home.kind !== undefined ? { scope: result.home.kind } : {}),
             ...(runningInfo !== undefined ? { running: runningInfo } : {}),
+            ...(result.executionRestricted === true ? { executionRestricted: true } : {}),
             node: result.node,
             ...(result.parent != null ? { parent: summarize(result.parent) } : {}),
             children: result.children.map(summarize),
@@ -427,7 +568,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
             return badRequest('workspace scope requires a live session with a cwd', [])
           }
           const input = { id: parsed.data.id, title, status, archived, priority, append, body, expectedRevision }
-          const context = { cwd, sessionId: parsed.data.sessionId }
+          const context = { cwd, sessionId: parsed.data.sessionId, expectedHomeId: parsed.data.expectedHomeId }
           const { node, home } = scope === undefined
             ? await service.updateNode(input, context)
             : await service.updateNodeIn(await service.homeForScope(cwd, scope), input, context)
@@ -441,11 +582,17 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
         case 'create': {
           const parsed = createPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid create payload', parsed.error.issues)
+          if (parsed.data.parentId === undefined && parsed.data.type !== 'epic') {
+            return badRequest('only an Epic can initialize a home', [])
+          }
           if (parsed.data.parentId === undefined && parsed.data.scope === undefined) {
             return badRequest('scope is required when creating a root Epic', [])
           }
           if (parsed.data.parentId !== undefined && parsed.data.scope !== undefined) {
             return badRequest('scope is only valid when creating a root Epic', [])
+          }
+          if (parsed.data.parentId === undefined && parsed.data.expectedHomeId !== undefined) {
+            return badRequest('a parent is required when constraining its home', [])
           }
           const cwd = cwdOf(parsed.data.sessionId)
           if (parsed.data.scope === 'workspace' && cwd === undefined) {
@@ -453,7 +600,8 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           }
           const home = parsed.data.parentId !== undefined
             ? (await service.resolveNodeHome(parsed.data.parentId, cwd)).home
-            : await service.homeForScope(cwd, parsed.data.scope!)
+            : await service.homeForScope(cwd, parsed.data.scope!, 'create')
+          checkTicketHome(home, parsed.data.expectedHomeId)
           const node = await service.createNode(home, {
             type: parsed.data.type,
             title: parsed.data.title,
@@ -463,27 +611,11 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           recent?.touch(parsed.data.sessionId, node.id)
           return ok(summarize(node))
         }
-        case 'execute': {
-          const parsed = executePayloadSchema.safeParse(payload)
+        case 'execute':
+        case 'execute-confirm': {
+          const parsed = dispatchPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid execute payload', parsed.error.issues)
-          // Executing un-archives nothing and starts work: in_progress + running mark.
-          // Passive observation (TICKET-0061) rides on the daemon update: the
-          // execute button dispatches the pending item of every active run
-          // holding this ticket, with this session as the recorded executor.
-          const { node, home } = await service.executeNode(parsed.data.id, {
-            cwd: cwdOf(parsed.data.sessionId),
-            sessionId: parsed.data.sessionId,
-          })
-          running?.start(
-            parsed.data.id,
-            parsed.data.sessionId,
-            sessionLabelOf(parsed.data.sessionId),
-            // Executor lineage snapshot (TICKET-0066) from the session header.
-            lineageOfHeader(agents?.get(parsed.data.sessionId)?.session.header),
-            home.homeId,
-          )
-          recent?.touch(parsed.data.sessionId, parsed.data.id)
-          return ok(summarize(node))
+          return await dispatch(parsed.data, endpoint === 'execute-confirm')
         }
         case 'recent': {
           const parsed = recentPayloadSchema.safeParse(payload)
@@ -529,18 +661,18 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const runs = []
           for (const { run, progress } of summaries) {
             const snapshot = await service.fetchRun(home, run.id)
-            runs.push({ ...runSummary(run, snapshot.items), progress: progressFromCounts(progress) })
+            runs.push({ ...runSummary(home, run, snapshot.items), progress: progressFromCounts(progress) })
           }
-          return ok({ runs })
+          return ok({ homeId: home.homeId, runs })
         }
         case 'run-show': {
           const parsed = runShowPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-show payload', parsed.error.issues)
-          const home = await service.resolveRunHome(parsed.data.id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           // One membership fetch feeds both the summary and the item views.
           const snapshot = await service.fetchRun(home, parsed.data.id)
           return ok({
-            run: { ...runSummary(snapshot.run, snapshot.items), config: snapshot.run.config },
+            run: { ...runSummary(home, snapshot.run, snapshot.items), config: snapshot.run.config },
             items: await Promise.all(snapshot.items.map(item => runItemView(home, item))),
           })
         }
@@ -548,7 +680,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const parsed = runControlPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-control payload', parsed.error.issues)
           const { id, action, nodeId } = parsed.data
-          const home = await service.resolveRunHome(id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           if ((action === 'retry' || action === 'remove') && nodeId === undefined) {
             return badRequest(`run-control ${action} requires nodeId`, [])
           }
@@ -578,7 +710,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const fresh = await service.fetchRun(home, id)
           const controlledItem = result.item ?? fresh.items.find(candidate => candidate.node_id === nodeId)
           return ok({
-            run: runSummary(fresh.run, fresh.items),
+            run: runSummary(home, fresh.run, fresh.items),
             ...(controlledItem !== undefined ? { item: await runItemView(home, controlledItem) } : {}),
           })
         }
@@ -598,6 +730,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
             }
           }
           baseline ??= await homeFor(parsed.data.sessionId)
+          checkRunHome(baseline, parsed.data.expectedHomeId)
           const trees = (await Promise.all(parsed.data.nodeIds.map(rootId => service.tree(baseline as HomeRef, rootId)))).flat()
           const collected = collectRunMembers(running, trees, () => false)
           // 一键直建 (TICKET-0067): default config; members enter pending on
@@ -607,7 +740,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
             nodeIds: collected.members.map(member => member.nodeId),
           })
           return ok({
-            run: runSummary(created.run, created.items),
+            run: runSummary(baseline, created.run, created.items),
             added: collected.members.map(member => member.nodeId),
             addedRunning: [] as string[],
             skippedDone: collected.skippedDone,
@@ -617,6 +750,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
         case 'run-add': {
           const parsed = runAddPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-add payload', parsed.error.issues)
+          if (parsed.data.expectedHomeId !== undefined) await runHome(parsed.data)
           // This daemon build exposes no add-members RPC: refuse with an
           // actionable problem instead of silently degrading membership.
           throw new OmtError('INVALID_INPUT',
@@ -626,7 +760,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
           const parsed = runConfirmPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-confirm payload', parsed.error.issues)
           const { id, nodeId, decision } = parsed.data
-          const home = await service.resolveRunHome(id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           const current = (await service.fetchRun(home, id)).items.find(item => item.node_id === nodeId)
           if (current === undefined) throw new OmtError('NOT_FOUND', `run ${id} has no item for node: ${nodeId}`)
           if (current.state !== 'awaiting_confirmation') {
@@ -643,12 +777,12 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
             // item is the TICKET-0064 rejection path). The observation
             // interrupt lands the item AND replays other active runs holding
             // the ticket (decision 1 cross-run broadcast).
-            await service.updateNode({ id: nodeId, status: 'open' }, { cwd: cwdOf(parsed.data.sessionId) })
+            await service.updateNodeIn(home, { id: nodeId, status: 'open' })
             item = (await service.fetchRun(home, id)).items.find(entry => entry.node_id === nodeId) as OmtRunItem
           }
           // The item transition already reached the hub through the event bridge.
           const fresh = await service.fetchRun(home, id)
-          return ok({ run: runSummary(fresh.run, fresh.items), item: await runItemView(home, item) })
+          return ok({ run: runSummary(home, fresh.run, fresh.items), item: await runItemView(home, item) })
         }
         case 'filters-get': {
           const parsed = filtersGetPayloadSchema.safeParse(payload ?? {})
@@ -677,7 +811,7 @@ export function registerOmtRpc(ctx: Context, service: OmtService, recent?: Recen
       if (error instanceof OmtError) return failure(`${error.code}: ${error.message}`)
       throw error
     }
-  })
+  }
 }
 
 /**

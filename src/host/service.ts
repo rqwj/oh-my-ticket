@@ -11,20 +11,19 @@
  * learned at connect, then every wire reference is qualified with a homeId
  * (R4).
  *
- * Adapter-owned state with no dedicated protocol channel in this daemon
- * build:
- *  - executor map: nodeId → DSH session id for items THIS adapter claimed or
+ * Adapter-owned state:
+ *  - executor map: (homeId, nodeId) → DSH session id for items THIS adapter claimed or
  *    dispatched (the daemon records only its own connection actor namespace),
  *    feeding the idle/disposed/notify hooks' session attribution;
- *  - nudge ledger: continuation-nudge bookkeeping (TICKET-0062), kept
- *    in-memory because no nudge-record RPC exists yet (U7b open item).
+ *  - nudge ledger: local mirror of run/nudge-record per home, run and item.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { OmtClient, OmtProtocolError } from '@omt/client-ts'
 import type {
   ClaimContext,
   ClaimRunResult,
+  GetNodeResult,
   HandshakeOutcome,
   NodeFilter,
   NodeSummary as ProtoNodeSummary,
@@ -120,6 +119,32 @@ export interface HomeRef {
   readonly name?: string
   readonly kind?: 'workspace' | 'global'
   readonly path?: string
+}
+
+/** A path can be reused by a different home after a restart. Only compare
+ * against an owner already resolved by the host, never route by a client id. */
+export function checkTicketHome(home: HomeRef, expectedHomeId?: string): void {
+  if (expectedHomeId !== undefined && home.homeId !== expectedHomeId) {
+    throw new OmtError('INVALID_INPUT', 'Ticket home changed. Reopen the ticket before continuing.')
+  }
+}
+
+interface TicketContext {
+  cwd?: string
+  sessionId?: string
+  expectedHomeId?: string
+}
+
+/** home/declare deduplicates canonical paths but the handshake retains the
+ * original spelling. Aliases must still point to that directory on reuse. */
+function matchesHomePath(home: HomeRef, local: string): boolean {
+  if (home.path === undefined) return false
+  if (home.path === local) return true
+  try {
+    return realpathSync.native(home.path) === realpathSync.native(local)
+  } catch {
+    return false
+  }
 }
 
 export interface NodeUpdateInput {
@@ -243,11 +268,18 @@ function progressOf(progress: Progress): Record<string, number> {
   }
 }
 
+function executorKey(homeId: string, nodeId: string): string {
+  return `${homeId}:${nodeId}`
+}
+
+function nudgeKey(homeId: string, runId: string, nodeId: string): string {
+  return `${homeId}:${runId}:${nodeId}`
+}
+
 /** Convert one protocol run item; executor sessions come from the local map. */
 function itemOf(view: RunItemView, actorNamespace: string | undefined, executors: Map<string, string>): OmtRunItem {
-  const key = `${view.homeId}:${view.nodeId}`
   const mappedSession = view.executorActor !== undefined && view.executorActor === actorNamespace
-    ? executors.get(key) ?? executors.get(view.nodeId)
+    ? executors.get(executorKey(view.homeId, view.nodeId))
     : undefined
   return {
     run_id: view.runId,
@@ -271,8 +303,8 @@ function itemOf(view: RunItemView, actorNamespace: string | undefined, executors
 /** Overlay the adapter-side nudge ledger onto a converted item. The count
  * is historical bookkeeping: it stays visible across state transitions
  * (pre-daemon rows kept it too); only an explicit retry/report clears it. */
-function applyLedger(item: OmtRunItem, ledger: Map<string, { count: number; at?: string }>): OmtRunItem {
-  const entry = ledger.get(`${item.run_id}:${item.node_id}`)
+function applyLedger(homeId: string, item: OmtRunItem, ledger: Map<string, { count: number; at?: string }>): OmtRunItem {
+  const entry = ledger.get(nudgeKey(homeId, item.run_id, item.node_id))
   if (entry === undefined || entry.count === 0) return item
   return {
     ...item,
@@ -379,12 +411,13 @@ export class OmtService {
   /** Change broadcast (SSE route); fed by daemon event envelopes. */
   readonly hub = new ChangeHub()
   private readonly runListeners = new Set<(event: OmtRunEvent) => void>()
-  /** nodeId → DSH session attribution for items this adapter dispatched. */
+  /** (homeId, nodeId) → DSH session attribution for items this adapter dispatched. */
   private readonly executors = new Map<string, string>()
-  /** `${runId}:${nodeId}` → nudge bookkeeping (TICKET-0062), adapter-side. */
+  /** (homeId, runId, nodeId) → nudge bookkeeping (TICKET-0062), adapter-side. */
   private readonly nudges = new Map<string, { count: number; at?: string }>()
   /** Lookup by homeId AND by absolute path (workspace routing). */
   private homeRegistry = new Map<string, HomeRef>()
+  private openingHome?: { path: string; result: Promise<HomeRef | undefined> }
   private globalHomeRef: HomeRef | undefined
   private actorNamespace: string | undefined
   private connecting: Promise<void> | undefined
@@ -460,6 +493,9 @@ export class OmtService {
    * concurrent callers share one attempt.
    */
   async ready(): Promise<void> {
+    // A declaration renews the shared credential. Do not start a second
+    // connection while it is replacing the transport.
+    if (this.openingHome) await this.openingHome.result.catch(() => {})
     if (this.closed) throw new Error('[omt] service already disposed')
     if (this.client.connected) return
     this.connecting ??= this.connect().finally(() => {
@@ -764,7 +800,12 @@ export class OmtService {
     if (cwd === undefined) return undefined
     const local = join(cwd, '.omt')
     if (!existsSync(local)) return undefined
-    return this.homeRegistry.get(local)
+    return this.knownWorkspaceHome(local)
+  }
+
+  private knownWorkspaceHome(local: string): HomeRef | undefined {
+    const home = this.homeRegistry.get(local)
+    return home !== undefined && matchesHomePath(home, local) ? home : undefined
   }
 
   /**
@@ -778,12 +819,36 @@ export class OmtService {
    * in the registry before ever declaring again.
    */
   private async declareWorkspaceHome(local: string): Promise<HomeRef | undefined> {
+    // Search, panel and filters can all discover the same directory at once.
+    // A second concurrent forceReconnect would interrupt the first request.
+    while (this.openingHome) {
+      if (this.openingHome.path === local) return this.openingHome.result
+      await this.openingHome.result.catch(() => {})
+    }
+    const known = this.knownWorkspaceHome(local)
+    if (known !== undefined) return known
     if (this.client.features['homeDeclare'] !== true) return undefined
-    const result = await this.client.declareHome(local)
+    const result = this.openWorkspaceHome(local)
+    this.openingHome = { path: local, result }
+    try {
+      return await result
+    } finally {
+      this.openingHome = undefined
+    }
+  }
+
+  private async openWorkspaceHome(local: string): Promise<HomeRef | undefined> {
+    const result = await this.client.declareHome(local).catch(error => { throw wrap(error) })
     if (result.requiresRehandshake) {
       await this.client.forceReconnect()
     }
-    return this.homeRegistry.get(local)
+    const home = this.homeRegistry.get(result.homeId)
+    if (home === undefined) return undefined
+    if (!matchesHomePath(home, local)) {
+      throw new OmtError('INVALID_INPUT', 'Declared home does not match the session working directory', { rule: 'home-path-mismatch' })
+    }
+    this.homeRegistry.set(local, home)
+    return home
   }
 
   /** Resolution rule (pool.ts carried over): workspace wins, global falls back. */
@@ -805,39 +870,59 @@ export class OmtService {
     return this.globalHome()
   }
 
-  /** Explicit create target ('workspace' implies opting in even when absent on disk). */
-  async homeForScope(cwd: string | undefined, scope: 'workspace' | 'global'): Promise<HomeRef> {
+  /** Only an explicit root Epic creation opts a project into a local home.
+   * home/declare requires an existing directory. Never create the session's
+   * cwd, or silently substitute the global library for a workspace request. */
+  async homeForScope(
+    cwd: string | undefined,
+    scope: 'workspace' | 'global',
+    intent: 'existing' | 'create' = 'existing',
+  ): Promise<HomeRef> {
     await this.ready()
-    if (scope === 'workspace') {
-      if (cwd === undefined) return this.globalHome()
-      const local = join(cwd, '.omt')
-      const known = this.homeRegistry.get(local)
-      if (known !== undefined) return known
-      const declared = await this.declareWorkspaceHome(local)
-      if (declared !== undefined) return declared
-      throw new OmtError('INVALID_INPUT',
-        `工作区 home ${local} 尚未在 omt-daemon 注册，且 daemon 不支持 home/declare 动态收录（请升级 daemon）`,
-        { rule: 'home-not-opened', path: local })
+    if (scope === 'global') return this.globalHome()
+    if (!cwd || !isAbsolute(cwd)) {
+      throw new OmtError('INVALID_INPUT', 'Workspace scope requires an absolute session working directory')
     }
-    return this.globalHome()
+    const local = join(cwd, '.omt')
+    if (!existsSync(local)) {
+      if (this.homeRegistry.has(local) || intent !== 'create') throw new OmtError('NOT_FOUND', 'Workspace has no OMT home')
+      if (this.client.features['homeDeclare'] !== true) {
+        throw new OmtError('INVALID_INPUT', 'The running daemon cannot open a new workspace home')
+      }
+      try {
+        mkdirSync(local, { mode: 0o700 })
+      } catch (error) {
+        // Another caller can win creation. The daemon validates the target.
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new OmtError('IO', 'Cannot create .omt in the session working directory')
+        }
+      }
+    }
+    const declared = await this.declareWorkspaceHome(local)
+    if (declared === undefined) {
+      throw new OmtError('INVALID_INPUT', 'Workspace home could not be opened by this daemon', { rule: 'home-not-opened' })
+    }
+    if (declared.kind === 'global' || declared.homeId === this.globalHome().homeId) {
+      throw new OmtError('INVALID_INPUT',
+        'This directory is already used as the global OMT home. Choose global scope or another workspace.',
+        { rule: 'workspace-is-global' })
+    }
+    return declared
   }
 
-  /** Candidate homes for ownership probes (workspace first, then global). */
-  private candidateHomes(cwd: string | undefined): HomeRef[] {
-    const homes: HomeRef[] = []
-    const workspace = this.workspaceHome(cwd)
-    if (workspace !== undefined) homes.push(workspace)
-    const global = this.globalHomeRef
-    if (global !== undefined && !homes.includes(global)) homes.push(global)
-    return homes
+  /** A direct reference may arrive before the tree discovers the project.
+   * Resolve the actual workspace before probing a same-number global item. */
+  private async candidateHomes(cwd: string | undefined): Promise<HomeRef[]> {
+    const primary = await this.homeFor(cwd)
+    const global = this.globalHome()
+    return primary.homeId === global.homeId ? [primary] : [primary, global]
   }
 
   /** Resolve the home CONTAINING a node id (pool.coreForNode heir). */
   async resolveNodeHome(nodeId: string, cwd: string | undefined): Promise<{ home: HomeRef; node?: OmtNode }> {
     this.assertNotClosed()
-    await this.ready()
     let fallbackProblem: unknown
-    for (const home of this.candidateHomes(cwd)) {
+    for (const home of await this.candidateHomes(cwd)) {
       try {
         const result = await this.rpc<{ node: NodeView }>('node/get', { homeId: home.homeId, nodeId })
         return { home, node: nodeOf(result.node) }
@@ -856,8 +941,7 @@ export class OmtService {
   /** Resolve the home CONTAINING a run id (run ids count per home). */
   async resolveRunHome(runId: string, cwd: string | undefined): Promise<HomeRef> {
     this.assertNotClosed()
-    await this.ready()
-    for (const home of this.candidateHomes(cwd)) {
+    for (const home of await this.candidateHomes(cwd)) {
       try {
         await this.rpc('run/get', { homeId: home.homeId, runId })
         return home
@@ -915,15 +999,10 @@ export class OmtService {
 
   async showNodeIn(home: HomeRef, id: string): Promise<ShowResult & { home: HomeRef; runs: Array<{ runId: string; title?: string; status: RunStatus; itemState: string; progress: Record<string, number> }> }> {
     try {
-      const result = await this.rpc<{
-        node: NodeView
-        parent?: ProtoNodeSummary
-        children: ProtoNodeSummary[]
-        body: string
-        runs?: Array<{ runId: string; title?: string; status: ProtoRunStatus; itemState: string; progress: Progress }>
-      }>('node/get', { homeId: home.homeId, nodeId: id })
+      const result = await this.rpc<GetNodeResult>('node/get', { homeId: home.homeId, nodeId: id })
       return {
         home,
+        ...(result.executionRestricted === true ? { executionRestricted: true } : {}),
         node: nodeOf(result.node),
         ...(result.parent != null ? { parent: summaryAsNode(result.parent) } : {}),
         children: (result.children ?? []).map(summaryAsNode),
@@ -966,7 +1045,7 @@ export class OmtService {
 
   async updateNode(
     input: NodeUpdateInput,
-    context: { cwd?: string; sessionId?: string } = {},
+    context: TicketContext = {},
   ): Promise<{ node: OmtNode; home: HomeRef }> {
     const { home } = await this.resolveNodeHome(input.id, context.cwd)
     return await this.updateNodeIn(home, input, context)
@@ -975,8 +1054,9 @@ export class OmtService {
   async updateNodeIn(
     home: HomeRef,
     input: NodeUpdateInput,
-    context: { cwd?: string; sessionId?: string } = {},
+    context: TicketContext = {},
   ): Promise<{ node: OmtNode; home: HomeRef }> {
+    checkTicketHome(home, context.expectedHomeId)
     try {
       const result = await this.rpc<{ node: NodeView }>('node/update', {
         homeId: home.homeId,
@@ -995,8 +1075,8 @@ export class OmtService {
       // shared actor namespace, so record the session locally. Claim wins
       // (TICKET-0061): an existing entry — a live claim — is never
       // overwritten by a later manual in_progress flip.
-      if (context.sessionId !== undefined && input.status === 'in_progress' && !this.executors.has(input.id)) {
-        this.noteExecutor(input.id, context.sessionId)
+      if (context.sessionId !== undefined && input.status === 'in_progress' && !this.executors.has(executorKey(home.homeId, input.id))) {
+        this.noteExecutor(home.homeId, input.id, context.sessionId)
       }
       return { node: nodeOf(result.node), home }
     } catch (error) {
@@ -1004,11 +1084,17 @@ export class OmtService {
     }
   }
 
-  async executeNode(id: string, context: { cwd?: string; sessionId?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
+  async executeNode(id: string, context: TicketContext & { expectedHome?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
     const { home } = await this.resolveNodeHome(id, context.cwd)
+    // Resolve on the host. The caller can constrain the result, never select a path.
+    checkTicketHome(home, context.expectedHomeId)
+    if (context.expectedHome !== undefined && home.path !== context.expectedHome) {
+      throw new OmtError('INVALID_INPUT', 'Ticket home changed. Reopen the ticket before executing.')
+    }
     try {
       const result = await this.rpc<{ node: NodeView }>('node/execute', { homeId: home.homeId, nodeId: id })
-      if (context.sessionId !== undefined) this.noteExecutor(id, context.sessionId)
+      if (context.sessionId !== undefined) this.noteExecutor(home.homeId, id, context.sessionId)
+      else this.executors.delete(executorKey(home.homeId, id))
       return { node: nodeOf(result.node), home }
     } catch (error) {
       throw wrap(error)
@@ -1168,7 +1254,7 @@ export class OmtService {
         run: runOf(result.run),
         items: (result.items ?? [])
           .map(item => itemOf(item, this.actorNamespace, this.executors))
-          .map(item => applyLedger(item, this.nudges)),
+          .map(item => applyLedger(homeId, item, this.nudges)),
       }
     } catch (error) {
       throw wrap(error)
@@ -1193,8 +1279,8 @@ export class OmtService {
         action,
         ...(nodeId !== undefined ? { nodeId } : {}),
       })
-      if ((action === 'retry' || action === 'remove') && nodeId !== undefined) this.nudges.delete(`${runId}:${nodeId}`)
-      const items = (result.items ?? []).map(view => applyLedger(itemOf(view, this.actorNamespace, this.executors), this.nudges))
+      if ((action === 'retry' || action === 'remove') && nodeId !== undefined) this.nudges.delete(nudgeKey(homeId, runId, nodeId))
+      const items = (result.items ?? []).map(view => applyLedger(homeId, itemOf(view, this.actorNamespace, this.executors), this.nudges))
       const controlled = nodeId !== undefined ? items.find(item => item.node_id === nodeId) : undefined
       return {
         run: runOf(result.run),
@@ -1224,8 +1310,8 @@ export class OmtService {
     }
     // Record the session BEFORE mapping: itemOf translates the daemon's
     // actor-namespace executor into the local session id.
-    this.noteExecutor(result.item.nodeId, sessionId)
-    const item = applyLedger(itemOf(result.item, this.actorNamespace, this.executors), this.nudges)
+    this.noteExecutor(homeId, result.item.nodeId, sessionId)
+    const item = applyLedger(homeId, itemOf(result.item, this.actorNamespace, this.executors), this.nudges)
     const ticket = result.ticket !== undefined ? nodeOf(result.ticket) : undefined
     return {
       homeId,
@@ -1258,7 +1344,7 @@ export class OmtService {
         ...(note !== undefined ? { note } : {}),
         ...(leaseToken !== undefined ? { leaseToken } : {}),
       })
-      this.nudges.delete(`${runId}:${nodeId}`)
+      this.nudges.delete(nudgeKey(homeId, runId, nodeId))
       // Pre-daemon parity (core.reportRunItem): a failed note lands in
       // last_error AND the ticket's progress record. The daemon appends
       // notes only on node-transitioning outcomes (done/blocked/skipped),
@@ -1323,7 +1409,7 @@ export class OmtService {
         .slice()
         .sort((a, b) => a.position - b.position)
         .find(item => item.state === 'pending')
-      if (next !== undefined) candidates.push({ home, run: snapshot.run, item: applyLedger(next, this.nudges) })
+      if (next !== undefined) candidates.push({ home, run: snapshot.run, item: next })
     }
     return candidates
   }
@@ -1339,7 +1425,7 @@ export class OmtService {
     }
     const recorded = result.nudged?.find(entry => entry.nodeId === nodeId)
     const count = recorded?.nudgeCount ?? 1
-    this.nudges.set(`${runId}:${nodeId}`, { count, at })
+    this.nudges.set(nudgeKey(homeId, runId, nodeId), { count, at })
     const snapshot = await this.fetchRun(homeId, runId)
     const item = snapshot.items.find(candidate => candidate.node_id === nodeId)
     if (item === undefined) {
@@ -1351,13 +1437,14 @@ export class OmtService {
   private sessionOfItem(homeId: string, item: OmtRunItem): string | undefined {
     if (item.executor_session_id === undefined) return undefined
     if (item.executor_session_id === this.actorNamespace) {
-      return this.executors.get(`${homeId}:${item.node_id}`) ?? this.executors.get(item.node_id)
+      return this.executors.get(executorKey(homeId, item.node_id))
     }
     return item.executor_session_id
   }
 
-  private noteExecutor(nodeId: string, sessionId: string): void {
-    this.executors.set(nodeId, sessionId)
+  // A composer claim defers attribution to the matching submission receipt.
+  noteExecutor(homeId: string, nodeId: string, sessionId: string): void {
+    this.executors.set(executorKey(homeId, nodeId), sessionId)
   }
 
   // ── ui bags ───────────────────────────────────────────────────────────

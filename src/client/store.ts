@@ -6,6 +6,8 @@
 
 /** One tree node as delivered by the /omt tree endpoint. */
 export interface OmtTreeNode {
+  /** Present on each root. All descendants belong to this same library. */
+  readonly homeId?: string
   readonly id: string
   readonly type: 'epic' | 'story' | 'substory' | 'ticket' | 'subticket'
   readonly title: string
@@ -21,6 +23,16 @@ export interface OmtTreeNode {
   readonly children: readonly OmtTreeNode[]
 }
 
+export interface CreateNodeInput {
+  type: OmtTreeNode['type']
+  title: string
+  body?: string
+  /** Root creation chooses a scope. Children retain their displayed parent's owner. */
+  scope?: 'workspace' | 'global'
+  parentId?: string
+  expectedHomeId?: string
+}
+
 export interface NodeSummary {
   readonly id: string
   readonly type: OmtTreeNode['type']
@@ -31,6 +43,10 @@ export interface NodeSummary {
 }
 
 export interface DocData {
+  /** Returned by the daemon for tickets excluded from ordinary execution. */
+  readonly executionRestricted?: boolean
+  /** Daemon-issued owner. A recreated library may reuse its predecessor's path. */
+  readonly homeId?: string
   /** OMT home of the owning core (absolute path copy). */
   readonly home?: string
   /** Owning home kind, used to qualify later mutations when ids collide. */
@@ -54,12 +70,15 @@ export type TreeState =
 
 export type DocState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading'; readonly id: string }
-  | { readonly status: 'ready'; readonly data: DocData }
-  | { readonly status: 'error'; readonly id: string; readonly message: string }
+  | { readonly status: 'loading'; readonly id: string; readonly sessionId?: string; readonly scope?: DocData['scope']; readonly homeId?: string }
+  | { readonly status: 'ready'; readonly data: DocData; readonly sessionId?: string }
+  | { readonly status: 'error'; readonly id: string; readonly message: string; readonly sessionId?: string; readonly scope?: DocData['scope']; readonly homeId?: string }
 
 /** The active ticket fact shown in the composer dock strip. */
 export interface ActiveInfo {
+  readonly sessionId?: string
+  readonly home?: string
+  readonly homeId?: string
   readonly id: string
   readonly title: string
   readonly status: OmtTreeNode['status']
@@ -89,6 +108,8 @@ export interface RunProgress {
 /** One run row as delivered by the /omt run-list endpoint. */
 export interface RunSummary {
   readonly id: string
+  /** Run numbers are unique only within this daemon-issued home identity. */
+  readonly homeId: string
   readonly title?: string
   readonly status: RunStatus
   /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
@@ -138,23 +159,29 @@ export interface RunDetailData {
   readonly items: readonly RunItemView[]
 }
 
+export interface RunListData {
+  readonly homeId: string
+  readonly runs: readonly RunSummary[]
+}
+
 export type RunListState =
   | { readonly status: 'idle' }
   | { readonly status: 'loading' }
-  | { readonly status: 'ready'; readonly runs: readonly RunSummary[] }
+  | ({ readonly status: 'ready' } & RunListData)
   | { readonly status: 'error'; readonly message: string }
 
 export type RunDetailState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading'; readonly id: string }
+  | { readonly status: 'loading'; readonly id: string; readonly homeId?: string }
   | { readonly status: 'ready'; readonly id: string; readonly data: RunDetailData }
-  | { readonly status: 'error'; readonly id: string; readonly message: string }
+  | { readonly status: 'error'; readonly id: string; readonly homeId?: string; readonly message: string }
 
 /** Panel section: the ticket tree vs the peer Runs 区块 (TICKET-0068). */
 export type PanelSection = 'tickets' | 'runs'
 
 /** Join-run picker state (TICKET-0067): several active runs → user picks. */
 export interface RunPickerState {
+  readonly sessionId?: string
   readonly nodeId: string
   /** Non-terminal runs only (interrupted excluded — resume first). */
   readonly options: readonly RunSummary[]
@@ -174,6 +201,7 @@ export interface Notice {
 /** One non-terminal run holding a ticket (get.runs member, TICKET-0068/0070). */
 export interface DocRunLink {
   readonly id: string
+  readonly homeId: string
   readonly title?: string
   readonly status: RunStatus
   /** The ticket's item state inside this run (awaiting_confirmation 标识). */

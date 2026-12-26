@@ -1,15 +1,15 @@
 /**
- * DocPanel: the OMT document view registered into the `details` slot with
- * priority shadowing while a ticket doc is active. Disposing the
- * registration (closeDoc) restores the stock tool-details panel.
+ * DocPanel displays the selected ticket in the Web overlay or, on older
+ * hosts, in the native details column. Closing it releases the slot.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { formatRelative } from '../relative-time.ts'
 import { priorityOptionLabel } from '../priority.ts'
 import { ITEM_STATE_KEY, STATUS_KEY, type Translate } from '../locales.ts'
 import type { DocRunLink, DocState, NodeSummary, OmtTreeNode } from '../store.ts'
-import type { Selector } from './Drawer.tsx'
+import type { DrawerProps, Selector } from './Drawer.tsx'
+import { mainSession } from '../main-session.ts'
 import { RunFlowExtras } from './RunPicker.tsx'
 import type { RunBindings } from './RunsView.tsx'
 import css from './DocPanel.module.css'
@@ -30,18 +30,18 @@ export interface DocPanelProps extends RunBindings {
   readonly sessionId?: string
   /** Composer actions from the session kit (used by the Execute button). */
   readonly inputActions?: InputActionsLike
-  /** Execute RPC: in_progress + running mark + broadcast (instant refresh). */
-  readonly executeTicket: (id: string, sessionId?: string) => void
+  /** The controller calls submit synchronously only for an acknowledged, current claim. */
+  readonly executeTicket: (id: string, sessionId: string, expectedHomeId: string | undefined, submit: () => boolean) => Promise<boolean>
   readonly useDoc: Selector<DocState>
   readonly closeDoc: () => void
-  readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly setArchived: (id: string, archived: boolean, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly rename: (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly setPriority: (id: string, priority: number, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly appendNote: (id: string, text: string, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly saveBody: (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global') => Promise<void>
+  readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly setArchived: (id: string, archived: boolean, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly rename: (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly setPriority: (id: string, priority: number, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly appendNote: (id: string, text: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly saveBody: (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => Promise<void>
   readonly setBodyEditing: (editing: boolean) => void
-  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global') => void
+  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
   /** NOT_FOUND cleanup: unpin + drop from related + close. */
   readonly forget: (id: string, sessionId?: string) => void
   /** Framework-injected translate seat (registration declares locale: NS). */
@@ -84,14 +84,15 @@ function RelationChip({ node, onSelect, t }: { node: NodeSummary; onSelect: (id:
 }
 
 /** Run link chip (TICKET-0068): one per non-terminal run holding this ticket. */
-function RunLinkChip({ link, onOpen, t }: { link: DocRunLink; onOpen: (id: string) => void; t: Translate }) {
+function RunLinkChip({ link, onOpen, t, blockedReason }: { link: DocRunLink; blockedReason?: string; onOpen: (id: string) => void; t: Translate }) {
   const awaiting = link.itemState === 'awaiting_confirmation'
   return (
     <button
       type="button"
       className={`${css.chip} ${awaiting ? css.chipAwaiting : ''}`}
+      disabled={blockedReason !== undefined}
       onClick={() => onOpen(link.id)}
-      title={awaiting ? t('doc.awaitingConfirmation') : link.id}
+      title={blockedReason ?? (awaiting ? t('doc.awaitingConfirmation') : link.id)}
     >
       <span className={`omt-dot omt-itemstate-${link.itemState}`} />
       {link.title ?? link.id} {link.progress.done}/{link.progress.total}
@@ -100,9 +101,33 @@ function RunLinkChip({ link, onOpen, t }: { link: DocRunLink; onOpen: (id: strin
   )
 }
 
-export function DocPanel(props: DocPanelProps) {
-  const t = props.t
+// A root overlay has no framework-supplied session. Keep mutations tied to
+// the session that fetched this document, including same-id workspace pairs.
+export function DocOverlay(props: DocPanelProps & Pick<DrawerProps, 'useSessions'>) {
+  const current = props.useSessions(mainSession)
   const doc = props.useDoc(snapshot => snapshot)
+  if (doc.status === 'idle') return null
+  const sessionId = doc.sessionId
+  return (
+    <aside className={css.overlay} hidden={sessionId !== current}>
+      <DocPanel {...props} sessionId={sessionId} />
+    </aside>
+  )
+}
+
+export function DocPanel(props: DocPanelProps) {
+  const doc = props.useDoc(snapshot => snapshot)
+  if (doc.status === 'idle') return null
+  const sessionId = doc.sessionId ?? props.sessionId
+  // Reuse drafts only for exactly the same document. IDs repeat across homes.
+  const identity = doc.status === 'ready'
+    ? JSON.stringify([sessionId, doc.data.homeId, doc.data.home, doc.data.scope, doc.data.node.id])
+    : doc.status
+  return <DocumentContent key={identity} {...props} sessionId={sessionId} doc={doc} />
+}
+
+function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { status: 'idle' }> }) {
+  const { t, doc } = props
   const [draft, setDraft] = useState('')
   const [copied, setCopied] = useState<string | undefined>(undefined)
   const [editingTitle, setEditingTitle] = useState(false)
@@ -111,17 +136,18 @@ export function DocPanel(props: DocPanelProps) {
   const [bodySavePending, setBodySavePending] = useState(false)
   const [bodySaveError, setBodySaveError] = useState('')
   const bodySaveRequestRef = useRef(0)
-  const readyNodeKey = doc.status === 'ready' ? `${doc.data.scope ?? 'auto'}:${doc.data.node.id}` : undefined
-
-  useEffect(() => {
-    bodySaveRequestRef.current += 1
-    setEditingBody(false)
-    setBodyDraft('')
-    setBodySavePending(false)
-    setBodySaveError('')
-    props.setBodyEditing(false)
-    return () => props.setBodyEditing(false)
-  }, [readyNodeKey, props.setBodyEditing])
+  const [execution, setExecution] = useState<'idle' | 'pending' | 'failed'>('idle')
+  const claim = useRef<symbol>()
+  const editing = useRef(props.setBodyEditing)
+  editing.current = props.setBodyEditing
+  useLayoutEffect(() => {
+    editing.current(false)
+    return () => {
+      bodySaveRequestRef.current += 1
+      claim.current = undefined
+      editing.current(false)
+    }
+  }, [])
 
   const copy = (key: string, text: string): void => {
     void navigator.clipboard?.writeText(text)
@@ -129,10 +155,10 @@ export function DocPanel(props: DocPanelProps) {
     setTimeout(() => setCopied(current => (current === key ? undefined : current)), 1200)
   }
 
-  if (doc.status === 'idle') return null
   if (doc.status === 'loading') {
     return (
       <div className={css.panel}>
+        <button type="button" className={css.closeButton} onClick={props.closeDoc} title={t('doc.close')}>×</button>
         <div className={css.skeletonTitle} />
         <div className={css.skeletonLine} style={{ width: '40%' }} />
         <div className={css.skeletonLine} />
@@ -156,7 +182,7 @@ export function DocPanel(props: DocPanelProps) {
           <div className={css.errorTitle}>{notFound ? t('doc.notFound') : t('doc.loadFailed')}</div>
           <div className={css.errorDetail}>{doc.message}</div>
           <div className={css.errorActions}>
-            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId)}>
+            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId, doc.scope, doc.homeId)}>
               {t('doc.retry')}
             </button>
             {notFound && (
@@ -176,7 +202,9 @@ export function DocPanel(props: DocPanelProps) {
   // archived nodes stay sealed as before.
   const locked = node.archived || doc.data.running !== undefined
   const appendDisabled = locked || editingBody
-  const scopedRunUnsupported = doc.data.scope === 'global' && props.sessionId !== undefined
+  const blockedReason = doc.data.executionRestricted
+    ? t('doc.executionRestricted')
+    : doc.data.scope === 'global' && props.sessionId !== undefined ? t('doc.globalRunUnavailable') : undefined
   const lockReason = node.archived ? undefined : t('doc.locked')
   const appendBlockReason = editingBody
     ? `${t('doc.saveBody')} / ${t('doc.cancelEdit')}`
@@ -191,7 +219,7 @@ export function DocPanel(props: DocPanelProps) {
           value={node.status}
           disabled={node.archived}
           title={node.archived ? t('doc.statusReadonly') : undefined}
-          onChange={event => props.setStatus(node.id, event.target.value as OmtTreeNode['status'], props.sessionId, doc.data.scope)}
+          onChange={event => props.setStatus(node.id, event.target.value as OmtTreeNode['status'], props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {STATUS_OPTIONS.map(option => (
             <option key={option.value} value={option.value}>{option.icon} {t(STATUS_KEY[option.value])}</option>
@@ -202,7 +230,7 @@ export function DocPanel(props: DocPanelProps) {
           value={node.priority}
           disabled={node.archived}
           title={t('priority.selectTitle')}
-          onChange={event => props.setPriority(node.id, Number(event.target.value), props.sessionId, doc.data.scope)}
+          onChange={event => props.setPriority(node.id, Number(event.target.value), props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {[0, 1, 2, 3].map(p => (
             <option key={p} value={p}>{priorityOptionLabel(t, p)}</option>
@@ -219,7 +247,7 @@ export function DocPanel(props: DocPanelProps) {
           autoFocus
           onKeyDown={event => {
             if (event.key === 'Enter') {
-              props.rename(node.id, event.currentTarget.value, props.sessionId, doc.data.scope)
+              props.rename(node.id, event.currentTarget.value, props.sessionId, doc.data.scope, doc.data.homeId)
               setEditingTitle(false)
             }
             if (event.key === 'Escape') setEditingTitle(false)
@@ -258,7 +286,7 @@ export function DocPanel(props: DocPanelProps) {
             {ancestors.map((item, index) => (
               <span key={item.id}>
                 {index > 0 ? <span aria-hidden> › </span> : null}
-                <RelationChip node={item} onSelect={id => props.select(id, props.sessionId, doc.data.scope)} t={t} />
+                <RelationChip node={item} onSelect={id => props.select(id, props.sessionId, doc.data.scope, doc.data.homeId)} t={t} />
               </span>
             ))}
           </div>
@@ -268,7 +296,7 @@ export function DocPanel(props: DocPanelProps) {
         <div className={css.relation}>
           <span className={css.relationLabel}>{t('doc.children')}</span>
           <div className={css.chipRow}>
-            {children.map(child => <RelationChip key={child.id} node={child} onSelect={id => props.select(id, props.sessionId, doc.data.scope)} t={t} />)}
+            {children.map(child => <RelationChip key={child.id} node={child} onSelect={id => props.select(id, props.sessionId, doc.data.scope, doc.data.homeId)} t={t} />)}
           </div>
         </div>
       )}
@@ -277,24 +305,40 @@ export function DocPanel(props: DocPanelProps) {
           <span className={css.relationLabel}>{t('doc.runs')}</span>
           <div className={css.chipRow}>
             {doc.data.runs.map(link => (
-              <RunLinkChip key={link.id} link={link} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
+              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId, link.homeId)} t={t} />
             ))}
           </div>
         </div>
       )}
 
+      {doc.data.executionRestricted && <p className={css.errorDetail}>{blockedReason}</p>}
+      {execution === 'failed' && <p className={css.errorDetail} role="alert">{t('doc.executeFailed')}</p>}
       <div className={css.actions}>
         <button
           type="button"
           className={css.actionPrimary}
-          disabled={props.inputActions === undefined || locked || scopedRunUnsupported}
-          title={scopedRunUnsupported ? t('doc.globalRunUnavailable') : node.archived ? t('doc.executeArchived') : locked ? lockReason : t('doc.executeTitle')}
-          onClick={() => {
-            // Execute first: status/running mark + SSE broadcast refresh the
-            // panel immediately; the conversation submit follows.
-            props.executeTicket(node.id, props.sessionId)
-            props.inputActions?.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
-            props.inputActions?.submit()
+          disabled={!props.inputActions || !props.sessionId || locked || blockedReason !== undefined || execution === 'pending'}
+          title={blockedReason ?? (node.archived ? t('doc.executeArchived') : locked ? lockReason : t('doc.executeTitle'))}
+          onClick={async () => {
+            const { sessionId, inputActions } = props
+            if (!sessionId || !inputActions || claim.current) return
+            const request = Symbol()
+            claim.current = request
+            setExecution('pending')
+            try {
+              const accepted = await props.executeTicket(node.id, sessionId, doc.data.homeId, () => {
+                if (claim.current !== request) return false
+                inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
+                if (claim.current !== request) return false
+                inputActions.submit()
+                return true
+              })
+              if (claim.current === request) setExecution(accepted ? 'idle' : 'failed')
+            } catch {
+              if (claim.current === request) setExecution('failed')
+            } finally {
+              if (claim.current === request) claim.current = undefined
+            }
           }}
         >
           {t('doc.execute')}
@@ -302,9 +346,9 @@ export function DocPanel(props: DocPanelProps) {
         <button
           type="button"
           className={css.action}
-          disabled={node.archived || scopedRunUnsupported}
-          title={scopedRunUnsupported ? t('doc.globalRunUnavailable') : node.archived ? t('run.joinArchived') : t('run.joinTitle')}
-          onClick={() => props.joinRun(node.id, props.sessionId)}
+          disabled={node.archived || blockedReason !== undefined}
+          title={blockedReason ?? (node.archived ? t('run.joinArchived') : t('run.joinTitle'))}
+          onClick={() => props.joinRun(node.id, props.sessionId, doc.data.homeId)}
         >
           {t('run.join')}
         </button>
@@ -313,7 +357,7 @@ export function DocPanel(props: DocPanelProps) {
           className={css.action}
           disabled={!node.archived && doc.data.running !== undefined}
           title={!node.archived && doc.data.running !== undefined ? lockReason : undefined}
-          onClick={() => props.setArchived(node.id, !node.archived, props.sessionId, doc.data.scope)}
+          onClick={() => props.setArchived(node.id, !node.archived, props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {node.archived ? t('doc.restore') : t('doc.archive')}
         </button>
@@ -334,13 +378,13 @@ export function DocPanel(props: DocPanelProps) {
       <div className={css.bodyScroll}>
         {editingBody && !locked ? (
           <>
-            <textarea className={css.appendInput} value={bodyDraft} rows={12} onChange={event => setBodyDraft(event.target.value)} />
+            <textarea className={css.appendInput} value={bodyDraft} rows={12} disabled={bodySavePending} onChange={event => setBodyDraft(event.target.value)} />
             <div className={css.actions}>
               <button type="button" className={css.actionPrimary} disabled={bodySavePending} onClick={() => {
                 const requestId = ++bodySaveRequestRef.current
                 setBodySavePending(true)
                 setBodySaveError('')
-                void props.saveBody(node.id, bodyDraft, node.revision, props.sessionId, doc.data.scope).then(() => {
+                void props.saveBody(node.id, bodyDraft, node.revision, props.sessionId, doc.data.scope, doc.data.homeId).then(() => {
                   if (requestId !== bodySaveRequestRef.current) return
                   setEditingBody(false)
                   setBodyDraft('')
@@ -392,7 +436,7 @@ export function DocPanel(props: DocPanelProps) {
           title={appendBlockReason}
           onClick={() => {
             if (appendDisabled) return
-            props.appendNote(node.id, draft, props.sessionId, doc.data.scope)
+            props.appendNote(node.id, draft, props.sessionId, doc.data.scope, doc.data.homeId)
             setDraft('')
           }}
         >
