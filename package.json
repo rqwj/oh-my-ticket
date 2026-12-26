@@ -1,6 +1,6 @@
 {
   "name": "dsh-oh-my-ticket",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "DSH ticket management plugin: Epic/Story/Ticket hierarchy backed by SQLite + Markdown",
   "license": "MIT",
   "repository": {
@@ -47,7 +47,7 @@
     "sync-version": "node scripts/sync-version.mjs"
   },
   "optionalDependencies": {
-    "@oh-my-ticket/darwin-arm64": "^0.7.0"
+    "@oh-my-ticket/darwin-arm64": "^0.8.0"
   },
   "devDependencies": {
     "@omt/client-ts": "link:./packages/client-ts",

@@ -68,9 +68,9 @@ DSH 插件启用后，完整 OMT 操作规范默认写入系统提示，不必�
 - **祖先激活**：ticket 开工（置 in_progress 或 claim 成功）自动点亮仍为 open 的
   祖先链；done/blocked/skipped 祖先永不重开，归档祖先静默跳过
 
-### 通过 GitHub Issue 建票与派工（开发分支）
+### 通过 GitHub Issue 建票与派工（v0.8.0 候选）
 
-在 CLI、Tauri 或 NSH 中预览 Issue、创建或关联 Ticket。可以在已关联票或 `omt:ready` 收件箱中拟定任务，本机确认后由 Pi 生成补丁，独立脚本检查通过后由本人复核。此功能尚未包含在 v0.7.0 中。启用项目会升级工单库格式，试用前请阅读[隔离配置和回退说明](docs/runtime/github.md)。
+在 CLI、Tauri 或 NSH 中预览 Issue、创建或关联 Ticket。可以在已关联票或 `omt:ready` 收件箱中拟定任务，本机确认后由 Pi 生成补丁，独立脚本检查通过后由本人复核。[v0.8.0 候选说明](docs/releases/v0.8.0.md)对应当前源码，公开稳定版 v0.7.1 没有这些入口。**确认启用项目会将该工单库升级到 v5，v0.7.1 无法打开。** 请按[隔离配置和回退说明](docs/runtime/github.md)在独立副本中试用。
 
 ### 桌面端 Codex 主控
 
@@ -113,7 +113,7 @@ macOS Apple 芯片用户可在 [Releases](https://github.com/rqwj/oh-my-ticket/r
 
 ### DSH 插件
 
-**请使用 v0.7.1 的 DSH 插件。** 它修复了 [v0.7.0](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0) 的 Web 兼容问题。下载 [dsh-oh-my-ticket-0.7.1.tgz](https://github.com/rqwj/oh-my-ticket/releases/download/v0.7.1/dsh-oh-my-ticket-0.7.1.tgz)，或按下列步骤构建。请先确认 `omt` 和 `omt-daemon` 是同版并且都在 PATH 中。
+**请使用 v0.7.1 的 DSH 插件。** 它修复了 [v0.7.0](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0) 的 Web 兼容问题。下载 [dsh-oh-my-ticket-0.7.1.tgz](https://github.com/rqwj/oh-my-ticket/releases/download/v0.7.1/dsh-oh-my-ticket-0.7.1.tgz)，或从 `v0.7.1` 标签的独立源码副本按下列步骤构建。当前源码构建的是候选包，仅用于隔离环境。请先确认 `omt` 和 `omt-daemon` 是同版并且都在 PATH 中。
 
 ```sh
 pnpm install --frozen-lockfile
