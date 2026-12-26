@@ -3,7 +3,7 @@ import { mainSession } from '../src/client/main-session.ts'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
 
-type Payload = { id?: string; sessionId?: string; scope?: string }
+type Payload = { id?: string; sessionId?: string; scope?: string; expectedHomeId?: string }
 const id = 'TICKET-0001'
 const run = 'RUN-0001'
 const ok = (value: unknown): RpcResultLike => ({ ok: true, value })
@@ -26,9 +26,11 @@ function setup(override?: (method: string, args: Payload) => Promise<RpcResultLi
       if (value) return value
       if (method === 'tree') return ok([{ id, title: args.sessionId }])
       if (method === 'get') return doc(args.sessionId ?? 'original', args.scope)
-      if (method === 'run-show') return ok({ run: { id: run, title: args.sessionId }, items: [] })
-      if (method === 'run-list') return ok({ runs: [] })
-      if (method === 'run-create') return ok({ run: { id: run }, added: [id], addedRunning: [], skippedDone: 0, skippedArchived: 0 })
+      const homeId = args.sessionId ?? 'global'
+      if (method === 'run-show') return ok({ run: { id: run, homeId, title: args.sessionId }, items: [] })
+      if (method === 'run-list') return ok({ homeId, runs: [] })
+      if (method === 'run-create') return ok({ run: { id: run, homeId }, added: [id], addedRunning: [], skippedDone: 0, skippedArchived: 0 })
+      if (method === 'create') return ok({ id: 'EPIC-0001' })
       return ok([])
     },
   })
@@ -181,6 +183,84 @@ describe('DSH Web workspace changes', () => {
     await change
     expect(controller.runDetail.getSnapshot()).toBe(current)
   })
+
+  it('discards global Run state and outstanding reads and actions when creating a workspace in the same session', async () => {
+    const list = deferred()
+    const detail = deferred()
+    const action = deferred()
+    const globalRuns = [{ id: run, homeId: 'global', active: true }, { id: 'RUN-0002', homeId: 'global', active: true }]
+    let pending = false
+    const { controller, calls } = setup(method => {
+      if (method === 'run-list') return pending ? list.result : Promise.resolve(ok({ homeId: 'global', runs: globalRuns }))
+      if (method === 'run-show') return pending ? detail.result : Promise.resolve(ok({ run: globalRuns[0], items: [] }))
+      if (method === 'run-control') return action.result
+    })
+    controller.noteSession('A')
+    await controller.joinRun(id, 'A')
+    await controller.openRun(run, 'A')
+    expect(controller.runPicker.getSnapshot()?.options).toHaveLength(2)
+    expect(controller.runDetail.getSnapshot().status).toBe('ready')
+    pending = true
+    const older = [controller.refreshRuns('A'), controller.openRun(run, 'A'), controller.runControl(run, 'pause', undefined, 'A')]
+    controller.showTickets()
+    await controller.createNode({ type: 'epic', title: 'First', scope: 'workspace' }, 'A')
+    expect(controller.runDetail.getSnapshot().status).toBe('idle')
+    expect(controller.runPicker.getSnapshot()).toBeUndefined()
+    expect(controller.runs.getSnapshot().status).toBe('idle')
+    await controller.pickRun(run, 'A')
+    expect(calls.some(call => call.method === 'run-add')).toBe(false)
+    list.resolve(ok({ homeId: 'global', runs: globalRuns }))
+    detail.resolve(ok({ run: globalRuns[0], items: [] }))
+    action.resolve({ ok: false, error: { message: 'stale action' } })
+    await Promise.all(older)
+    expect(controller.runDetail.getSnapshot().status).toBe('idle')
+    expect(controller.runs.getSnapshot().status).toBe('idle')
+    expect(controller.notice.getSnapshot()).toBeUndefined()
+  })
+
+  it('allows a new workspace join while a previous global join is still pending', async () => {
+    const global = deferred()
+    const local = deferred()
+    let reads = 0
+    const { controller, calls } = setup(method => {
+      if (method === 'run-list') return ++reads === 1 ? global.result : local.result
+    })
+    controller.noteSession('A')
+    const first = controller.joinRun(id, 'A')
+    await controller.createNode({ type: 'epic', title: 'First', scope: 'workspace' }, 'A')
+    const second = controller.joinRun(id, 'A')
+    global.resolve(ok({ homeId: 'global', runs: [] }))
+    await first
+    const duplicate = controller.joinRun(id, 'A')
+    expect(calls.map(call => call.method)).toEqual(['run-list', 'create', 'run-list'])
+    expect(controller.runs.getSnapshot().status).toBe('idle')
+    local.resolve(ok({ homeId: 'A', runs: [] }))
+    await Promise.all([second, duplicate])
+    expect(calls.filter(call => call.method === 'run-create')).toHaveLength(1)
+    expect(controller.runs.getSnapshot()).toMatchObject({ homeId: 'A', runs: [{ id: run, homeId: 'A' }] })
+    controller.dispose()
+  })
+
+  it('keeps the displayed Run home on reads and mutations even when the list moves to a namesake', async () => {
+    let homeId = 'global'
+    const { controller, calls } = setup(method => {
+      if (method === 'run-list') return Promise.resolve(ok({ homeId, runs: [{ id: run, homeId }] }))
+      if (method === 'run-show') return Promise.resolve(ok({ run: { id: run, homeId }, items: [] }))
+      if (method === 'run-control' || method === 'run-confirm') {
+        return Promise.resolve(ok({ run: { id: run, homeId: 'global', title: 'updated' } }))
+      }
+    })
+    controller.noteSession('A')
+    await controller.refreshRuns('A')
+    await controller.openRun(run, 'A')
+    homeId = 'local'
+    await controller.refreshRuns('A')
+    await controller.runControl(run, 'pause', undefined, 'A')
+    await controller.runConfirm(run, id, 'reject', 'A')
+    expect(calls.filter(c => c.method !== 'run-list').map(c => c.args.expectedHomeId)).toEqual(['global', 'global', 'global'])
+    expect(controller.runs.getSnapshot()).toMatchObject({ runs: [{ id: run, homeId: 'local' }] })
+    expect(controller.runDetail.getSnapshot()).toMatchObject({ data: { run: { id: run, homeId: 'global', title: 'updated' } } })
+  })
 })
 
 function eventStream(controller: OmtController) {
@@ -260,6 +340,43 @@ describe('DSH Web document refresh', () => {
     live.onopen!()
     await vi.advanceTimersByTimeAsync(305)
     expect(calls.filter(c => c.method === 'run-show')).toHaveLength(2)
+    controller.dispose()
+  })
+
+  it.each(['loading', 'error'])('retries a Run in the %s state on SSE reconnect without accepting a stale reply', async status => {
+    vi.useFakeTimers()
+    let stream!: { onopen?: () => void }
+    vi.stubGlobal('EventSource', class {
+      constructor() { stream = this }
+      onopen?: () => void
+      close() {}
+    })
+    const old = deferred()
+    let reads = 0
+    const { controller, calls } = setup(method => {
+      if (method === 'run-list') return Promise.resolve(ok({ homeId: 'local', runs: [{ id: run, homeId: 'local' }] }))
+      if (method !== 'run-show') return
+      if (++reads === 1) return status === 'loading' ? old.result : Promise.reject(new Error('offline'))
+      return Promise.resolve(ok({ run: { id: run, homeId: 'local', status: 'paused' }, items: [] }))
+    })
+    controller.noteSession('A')
+    controller.connectEvents()
+    stream.onopen!()
+    await controller.refreshRuns('A')
+    const first = controller.openRun(run, 'A')
+    if (status === 'error') await first
+    expect(controller.runDetail.getSnapshot().status).toBe(status)
+    stream.onopen!()
+    await vi.advanceTimersByTimeAsync(305)
+    old.resolve(ok({ run: { id: run, homeId: 'local', status: 'running' }, items: [] }))
+    await first
+    expect(controller.runDetail.getSnapshot()).toMatchObject({ status: 'ready', data: { run: { status: 'paused' } } })
+    expect(calls.filter(c => c.method === 'run-show').map(c => c.args.expectedHomeId)).toEqual(['local', 'local'])
+    stream.onopen!()
+    controller.closeRunDetail()
+    await controller.openRun(run, 'A')
+    await vi.advanceTimersByTimeAsync(305)
+    expect(reads).toBe(3)
     controller.dispose()
   })
 

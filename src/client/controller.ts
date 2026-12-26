@@ -21,6 +21,7 @@ import type {
   RunDetailData,
   RunDetailState,
   RunItemView,
+  RunListData,
   RunListState,
   RunPickerState,
   RunSummary,
@@ -92,8 +93,8 @@ export class OmtController {
   private treeRevision = 0
   private runsRevision = 0
   private runDetailRevision = 0
-  /** Run-hint ids accumulated across one debounce window (latest-wins #4). */
-  private refreshRunHints = new Set<string>()
+  /** A queued hint only applies to the selection that observed it. */
+  private refreshRunHints = new Map<string, number>()
 
   constructor(
     private readonly rpc: RpcCaller,
@@ -168,7 +169,7 @@ export class OmtController {
       // Frames have no resume id, so re-read the visible state once.
       if (connected) {
         const detail = this.runDetail.getSnapshot()
-        this.scheduleRefresh(detail.status === 'ready' ? { kind: 'run', id: detail.id } : undefined)
+        this.scheduleRefresh(detail.status !== 'idle' ? { kind: 'run', id: detail.id } : undefined)
       }
       connected = true
     }
@@ -199,12 +200,12 @@ export class OmtController {
   private scheduleRefresh(runHint?: OmtRunChangeHint): void {
     // Accumulate hints across the whole debounce window: a later hint-less
     // message must not drop an earlier run hint (#4 latest-wins 丢 hint).
-    if (runHint !== undefined) this.refreshRunHints.add(runHint.id)
+    if (runHint !== undefined) this.refreshRunHints.set(runHint.id, this.runDetailRevision)
     if (this.refreshTimer !== undefined) clearTimeout(this.refreshTimer)
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined
       const runHints = this.refreshRunHints
-      this.refreshRunHints = new Set()
+      this.refreshRunHints = new Map()
       const sessionId = this.currentSessionId
       void this.refreshTree(sessionId).catch(() => {})
       void this.refreshDocument()
@@ -216,7 +217,7 @@ export class OmtController {
         void this.refreshRuns(sessionId).catch(() => {})
       }
       const detail = this.runDetail.getSnapshot()
-      if (detail.status === 'ready' && runHints.has(detail.id)) {
+      if (detail.status !== 'idle' && runHints.get(detail.id) === this.runDetailRevision) {
         void this.openRun(detail.id, sessionId).catch(() => {})
       }
     }, 300)
@@ -251,6 +252,11 @@ export class OmtController {
     this.sessionObserved = true
     if (this.currentSessionId === sessionId) return
     this.currentSessionId = sessionId
+    this.resetWorkspaceViews()
+  }
+
+  /** Creating a project library can change the active home without a session switch. */
+  private resetWorkspaceViews(): void {
     this.sessionRevision++
     this.treeRevision++
     this.runsRevision++
@@ -590,7 +596,7 @@ export class OmtController {
     const result = await this.rpc.call('/omt', 'create', { sessionId, ...input })
     if (!result.ok) throw new Error(result.error.message)
     const created = result.value as { id: string }
-    if (input.scope === 'workspace' && this.isStaged(sessionId)) this.summaries.set({})
+    if (input.scope === 'workspace' && this.isStaged(sessionId)) this.resetWorkspaceViews()
     return created.id
   }
 
@@ -682,25 +688,38 @@ export class OmtController {
       .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
     if (revision !== this.runsRevision) return
     if (result.ok) {
-      this.runs.set({ status: 'ready', runs: (result.value as { runs: readonly RunSummary[] }).runs })
+      const { homeId, runs } = result.value as RunListData
+      this.runs.set({ status: 'ready', homeId, runs })
     } else {
       this.runs.set({ status: 'error', message: errorMessage(result) })
     }
   }
 
-  /** Open a run detail (run-show); the previous detail stays while loading. */
-  openRun = async (id: string, sessionId?: string): Promise<void> => {
+  /** An open detail can belong to a different home than a freshly fetched list. */
+  private displayedRunHome(id: string): string | undefined {
+    const detail = this.runDetail.getSnapshot()
+    if (detail.status !== 'idle' && detail.id === id) {
+      return detail.status === 'ready' ? detail.data.run.homeId : detail.homeId
+    }
+    const list = this.runs.getSnapshot()
+    return list.status === 'ready' ? list.runs.find(entry => entry.id === id)?.homeId : undefined
+  }
+
+  /** Open a Run detail, keeping the current snapshot only for the same Run. */
+  openRun = async (id: string, sessionId?: string, expectedHomeId = this.displayedRunHome(id)): Promise<void> => {
     if (!this.isStaged(sessionId)) return
     const revision = ++this.runDetailRevision
     const current = this.runDetail.getSnapshot()
-    if (current.status !== 'ready' || current.id !== id) this.runDetail.set({ status: 'loading', id })
-    const result = await this.rpc.call('/omt', 'run-show', { id, sessionId })
+    if (current.status !== 'ready' || current.id !== id || current.data.run.homeId !== expectedHomeId) {
+      this.runDetail.set({ status: 'loading', id, homeId: expectedHomeId })
+    }
+    const result = await this.rpc.call('/omt', 'run-show', { id, sessionId, expectedHomeId })
       .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
     if (revision !== this.runDetailRevision) return
     if (result.ok) {
       this.runDetail.set({ status: 'ready', id, data: result.value as RunDetailData })
     } else {
-      this.runDetail.set({ status: 'error', id, message: errorMessage(result) })
+      this.runDetail.set({ status: 'error', id, homeId: expectedHomeId, message: errorMessage(result) })
     }
   }
 
@@ -711,11 +730,11 @@ export class OmtController {
   }
 
   /** Deep-link (doc panel run links, TICKET-0068): open the panel on the run. */
-  showRunInPanel = async (id: string, sessionId?: string): Promise<void> => {
+  showRunInPanel = async (id: string, sessionId?: string, expectedHomeId?: string): Promise<void> => {
     if (!this.isStaged(sessionId)) return
     this.drawerOpen.set(true)
     this.showRuns(sessionId)
-    await this.openRun(id, sessionId)
+    await this.openRun(id, sessionId, expectedHomeId)
   }
 
   /**
@@ -730,16 +749,17 @@ export class OmtController {
     const run = value.run
     if (run === undefined) return
     const list = this.runs.getSnapshot()
-    if (list.status === 'ready') {
+    if (list.status === 'ready' && list.homeId === run.homeId) {
       this.runs.set({
         status: 'ready',
+        homeId: list.homeId,
         runs: list.runs.some(entry => entry.id === id)
           ? list.runs.map(entry => (entry.id === id ? run : entry))
           : [...list.runs, run],
       })
     }
     const detail = this.runDetail.getSnapshot()
-    if (detail.status === 'ready' && detail.id === id) {
+    if (detail.status === 'ready' && detail.id === id && detail.data.run.homeId === run.homeId) {
       const item = value.item
       this.runDetail.set({
         status: 'ready',
@@ -755,10 +775,10 @@ export class OmtController {
   }
 
   /** Run-level / row-level control (start/pause/resume/cancel/retry/remove). */
-  runControl = async (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string): Promise<void> => {
+  runControl = async (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string, expectedHomeId = this.displayedRunHome(id)): Promise<void> => {
     if (!this.isStaged(sessionId)) return
     const session = this.sessionRevision
-    const result = await this.rpc.call('/omt', 'run-control', { id, action, ...(nodeId !== undefined ? { nodeId } : {}), sessionId })
+    const result = await this.rpc.call('/omt', 'run-control', { id, action, ...(nodeId !== undefined ? { nodeId } : {}), sessionId, expectedHomeId })
     if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
@@ -768,10 +788,10 @@ export class OmtController {
   }
 
   /** 确认完成 / 打回 (TICKET-0070): the awaiting_confirmation decision. */
-  runConfirm = async (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string): Promise<void> => {
+  runConfirm = async (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string, expectedHomeId = this.displayedRunHome(id)): Promise<void> => {
     if (!this.isStaged(sessionId)) return
     const session = this.sessionRevision
-    const result = await this.rpc.call('/omt', 'run-confirm', { id, nodeId, decision, sessionId })
+    const result = await this.rpc.call('/omt', 'run-confirm', { id, nodeId, decision, sessionId, expectedHomeId })
     if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
@@ -787,7 +807,7 @@ export class OmtController {
   }
 
   /** 加入 run reentry guard (#7): set before the first await, cleared in finally. */
-  private joining = false
+  private joining?: number
 
   /**
    * 加入 run (TICKET-0067): collect executable ticket/subticket nodes from
@@ -802,12 +822,13 @@ export class OmtController {
    * returns immediately (guard-first, like pickRun).
    */
   joinRun = async (nodeId: string, sessionId?: string): Promise<void> => {
-    if (this.joining) return
-    this.joining = true
+    const session = this.sessionRevision
+    if (this.joining === session) return
+    this.joining = session
     try {
       await this.joinRunInner(nodeId, sessionId)
     } finally {
-      this.joining = false
+      if (this.joining === session) this.joining = undefined
     }
   }
 
@@ -820,11 +841,11 @@ export class OmtController {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
       return
     }
-    const runs = (result.value as { runs: readonly RunSummary[] }).runs
-    this.runs.set({ status: 'ready', runs })
+    const { homeId, runs } = result.value as RunListData
+    this.runs.set({ status: 'ready', homeId, runs })
     const active = runs.filter(entry => entry.active)
     if (active.length === 0) {
-      const created = await this.rpc.call('/omt', 'run-create', { nodeIds: [nodeId], sessionId })
+      const created = await this.rpc.call('/omt', 'run-create', { nodeIds: [nodeId], sessionId, expectedHomeId: homeId })
       if (session !== this.sessionRevision) return
       if (!created.ok) {
         this.setNotice({ kind: 'error', text: errorMessage(created) })
@@ -846,18 +867,20 @@ export class OmtController {
       return
     }
     if (active.length === 1 && active[0] !== undefined) {
-      await this.runAddTo(active[0].id, nodeId, sessionId)
+      await this.runAddTo(active[0], nodeId, sessionId)
       return
     }
     this.runPicker.set({ nodeId, sessionId, options: active })
   }
 
   /** Picker choice: join the selected run. */
-  pickRun = async (runId: string, sessionId?: string): Promise<void> => {
+  pickRun = async (runId: string, sessionId?: string, expectedHomeId?: string): Promise<void> => {
     const picker = this.runPicker.getSnapshot()
     if (!this.isStaged(sessionId) || picker === undefined || picker.sessionId !== sessionId) return
+    const run = picker.options.find(option => option.id === runId)
+    if (!run || (expectedHomeId !== undefined && expectedHomeId !== run.homeId)) return
     this.runPicker.set(undefined)
-    await this.runAddTo(runId, picker.nodeId, sessionId)
+    await this.runAddTo(run, picker.nodeId, sessionId)
   }
 
   cancelRunPicker = (): void => {
@@ -865,10 +888,10 @@ export class OmtController {
   }
 
   /** run-add + result notice (加入数 / 跳过 done·archived / 重复数). */
-  private async runAddTo(runId: string, nodeId: string, sessionId?: string): Promise<void> {
+  private async runAddTo(run: RunSummary, nodeId: string, sessionId?: string): Promise<void> {
     if (!this.isStaged(sessionId)) return
     const session = this.sessionRevision
-    const result = await this.rpc.call('/omt', 'run-add', { id: runId, nodeIds: [nodeId], sessionId })
+    const result = await this.rpc.call('/omt', 'run-add', { id: run.id, nodeIds: [nodeId], sessionId, expectedHomeId: run.homeId })
     if (session !== this.sessionRevision) return
     if (!result.ok) {
       this.setNotice({ kind: 'error', text: errorMessage(result) })
@@ -894,6 +917,6 @@ export class OmtController {
         skippedArchived: value.skippedArchived,
       },
     })
-    this.applyRunMutation(runId, value)
+    this.applyRunMutation(run.id, value)
   }
 }

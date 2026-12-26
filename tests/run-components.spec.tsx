@@ -174,6 +174,7 @@ describe('RunsView list (TICKET-0068)', () => {
     const { bindings } = makeBindings({
       runs: {
         status: 'ready',
+        homeId: 'run-home',
         runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted'), run('RUN-3', 'completed'), run('RUN-4', 'canceled')],
       },
     })
@@ -194,18 +195,18 @@ describe('RunsView list (TICKET-0068)', () => {
 
   it('opens the detail on row click and resumes an interrupted run in place', () => {
     const { bindings, spies } = makeBindings({
-      runs: { status: 'ready', runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted')] },
+      runs: { status: 'ready', homeId: 'run-home', runs: [run('RUN-1', 'running'), run('RUN-2', 'interrupted')] },
     })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     const row = byText(container, '批次 RUN-1')?.closest('div')
     click(row as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'openRun' && call.args[0] === 'RUN-1')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'openRun', args: ['RUN-1', 's1', 'run-home'] })
     click(byText(container, zh['run.action.resume']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runControl' && call.args[0] === 'RUN-2' && call.args[1] === 'resume')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runControl', args: ['RUN-2', 'resume', undefined, 's1', 'run-home'] })
   })
 
   it('renders the empty hint when no runs exist', () => {
-    const { bindings } = makeBindings({ runs: { status: 'ready', runs: [] } })
+    const { bindings } = makeBindings({ runs: { status: 'ready', homeId: 'run-home', runs: [] } })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     expect(container.textContent).toContain('还没有 run')
   })
@@ -218,7 +219,7 @@ describe('RunsView list (TICKET-0068)', () => {
 
   it('shows the emptyActive hint plus the 历史 group when only terminal runs exist', () => {
     const { bindings } = makeBindings({
-      runs: { status: 'ready', runs: [run('RUN-3', 'completed'), run('RUN-4', 'canceled')] },
+      runs: { status: 'ready', homeId: 'run-home', runs: [run('RUN-3', 'completed'), run('RUN-4', 'canceled')] },
     })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     expect(container.textContent).toContain(zh['run.emptyActive'])
@@ -277,9 +278,9 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
     const { bindings, spies } = makeBindings({ runDetail: detailReady })
     const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
     click(byText(container, zh['run.action.confirmDone']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runConfirm' && call.args[0] === 'RUN-1' && call.args[1] === 'TICKET-0003' && call.args[2] === 'confirm')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'confirm', 's1', 'run-home'] })
     click(byText(container, zh['run.action.reject']) as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'runConfirm' && call.args[1] === 'TICKET-0003' && call.args[2] === 'reject')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'runConfirm', args: ['RUN-1', 'TICKET-0003', 'reject', 's1', 'run-home'] })
   })
 
   it('retry covers failed/interrupted/stalled-pending; remove skips in-flight items', () => {
@@ -356,7 +357,7 @@ describe('RunPickerModal + NoticeBar (TICKET-0067)', () => {
     expect(container.textContent).toContain('批次 RUN-2')
     expect(container.textContent).toContain('1/4')
     click(byText(container, '批次 RUN-2')?.closest('button') as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'pickRun' && call.args[0] === 'RUN-2')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'pickRun', args: ['RUN-2', 's1', 'run-home'] })
   })
 
   it('cancel dismisses the modal', () => {
@@ -647,8 +648,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
       children: [],
       body: '正文',
       runs: [
-        { id: 'RUN-1', title: '批次 RUN-1', status: 'running', itemState: 'running', progress: progress({ total: 3, done: 1 }) },
-        { id: 'RUN-2', title: '批次 RUN-2', status: 'running', itemState: 'awaiting_confirmation', progress: progress({ total: 5, done: 4 }) },
+        { id: 'RUN-1', homeId: 'doc-home', title: '批次 RUN-1', status: 'running', itemState: 'running', progress: progress({ total: 3, done: 1 }) },
+        { id: 'RUN-2', homeId: 'doc-home', title: '批次 RUN-2', status: 'running', itemState: 'awaiting_confirmation', progress: progress({ total: 5, done: 4 }) },
       ],
       ...overrides,
     }
@@ -801,7 +802,7 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     const chip = byText(container, '批次 RUN-2 4/5')?.closest('button')
       ?? Array.from(container.querySelectorAll('button')).find(el => el.textContent?.includes('批次 RUN-2'))
     click(chip as HTMLElement)
-    expect(spies.calls.some(call => call.name === 'showRunInPanel' && call.args[0] === 'RUN-2')).toBe(true)
+    expect(spies.calls).toContainEqual({ name: 'showRunInPanel', args: ['RUN-2', 's1', 'doc-home'] })
   })
 
   it('the 加入 run button fires the join flow; the status select offers blocked/skipped', () => {

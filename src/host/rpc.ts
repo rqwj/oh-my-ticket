@@ -15,12 +15,12 @@
  *   execute     { id, sessionId, expectedHome? }                  → NodeSummary (claim + running mark)
  *   recent      { sessionId }                      → NodeSummary[]
  *   reindex     {}                                 → { nodes, edges, skipped }
- *   run-list    {}                                 → { runs: RunSummary[] } (progress/stalled/grouping flags)
- *   run-show    { id }                             → { run: RunSummary & config, items: RunItemView[] }
- *   run-control { id, action, nodeId? }            → start/pause/resume/cancel/retry/remove
- *   run-create  { nodeIds, title? }                → 一键直建（默认配置，收集子树中的 ticket）
- *   run-add     { id, nodeIds }                    → 加入既有 run（本 daemon 版本无追加成员 RPC：明确拒绝）
- *   run-confirm { id, nodeId, decision }           → awaiting_confirmation 确认/打回
+ *   run-list    {}                                 → { homeId, runs: RunSummary[] } (progress/stalled/grouping flags)
+ *   run-show    { id, expectedHomeId? }             → { run: RunSummary & config, items: RunItemView[] }
+ *   run-control { id, action, nodeId?, expectedHomeId? } → start/pause/resume/cancel/retry/remove
+ *   run-create  { nodeIds, title?, expectedHomeId? } → 一键直建（默认配置，收集子树中的 ticket）
+ *   run-add     { id, nodeIds, expectedHomeId? }    → 加入既有 run（本 daemon 版本无追加成员 RPC：明确拒绝）
+ *   run-confirm { id, nodeId, decision, expectedHomeId? } → awaiting_confirmation 确认/打回
  *   filters-get { sessionId? }                     → SavedFilters（缺失/损坏回退默认）
  *   filters-set { sessionId?, filters }            → 校验合并后经 ui/filters-set 持久化
  */
@@ -105,31 +105,27 @@ const createPayloadSchema = z.object({
 
 // ── run endpoints (STORY-0013 UI channel) ────────────────────────────────
 const runListPayloadSchema = z.object({ ...sessionField }).strict()
-const runShowPayloadSchema = z.object({ id: z.string().min(1), ...sessionField }).strict()
-const runControlPayloadSchema = z.object({
+const runShowPayloadSchema = z.object({
   id: z.string().min(1),
-  action: z.enum(['start', 'pause', 'resume', 'cancel', 'retry', 'remove']),
-  nodeId: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   ...sessionField,
 }).strict()
+const runControlPayloadSchema = runShowPayloadSchema.extend({
+  action: z.enum(['start', 'pause', 'resume', 'cancel', 'retry', 'remove']),
+  nodeId: z.string().min(1).optional(),
+})
 const runCreatePayloadSchema = z.object({
   /** Scope roots; only ticket/subticket nodes in each subtree are collected. */
   nodeIds: z.array(z.string().min(1)).min(1),
   title: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
   ...sessionField,
 }).strict()
-const runAddPayloadSchema = z.object({
-  id: z.string().min(1),
-  /** Scope roots; only ticket/subticket nodes in each subtree are collected. */
-  nodeIds: z.array(z.string().min(1)).min(1),
-  ...sessionField,
-}).strict()
-const runConfirmPayloadSchema = z.object({
-  id: z.string().min(1),
+const runAddPayloadSchema = runShowPayloadSchema.extend({ nodeIds: runCreatePayloadSchema.shape.nodeIds })
+const runConfirmPayloadSchema = runShowPayloadSchema.extend({
   nodeId: z.string().min(1),
   decision: z.enum(['confirm', 'reject']),
-  ...sessionField,
-}).strict()
+})
 
 // ── saved tree filters (STORY-0023 UI channel) ───────────────────────────
 const filtersGetPayloadSchema = z.object({ ...sessionField }).strict()
@@ -162,6 +158,7 @@ function emptyProgress(): RunProgress {
 
 export interface RunSummaryValue {
   readonly id: string
+  readonly homeId: string
   readonly title?: string
   readonly status: OmtRun['status']
   /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
@@ -187,10 +184,7 @@ function progressFromCounts(counts: Record<string, number>): RunProgress {
  * Summary from a run + its items (single membership scan; stalled derives
  * from the nudge ledger overlay the service applies).
  */
-function runSummary(run: OmtRun, items?: readonly OmtRunItem[]): RunSummaryValue {
-  if (items === undefined) {
-    throw new Error('runSummary requires the membership scan')
-  }
+function runSummary(home: HomeRef, run: OmtRun, items: readonly OmtRunItem[]): RunSummaryValue {
   const progress = emptyProgress()
   let stalled = 0
   for (const item of items) {
@@ -200,6 +194,7 @@ function runSummary(run: OmtRun, items?: readonly OmtRunItem[]): RunSummaryValue
   }
   return {
     id: run.id,
+    homeId: home.homeId,
     ...(run.title !== undefined ? { title: run.title } : {}),
     status: run.status,
     active: isRunActive(run.status),
@@ -323,6 +318,16 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
   const cwdOf = (sessionId: string | undefined) =>
     sessionId === undefined ? undefined : agents?.get(sessionId)?.session.header.cwd
 
+  // A browser may constrain the lookup to the displayed Run, never pick a home.
+  const checkRunHome = (home: HomeRef, expectedHomeId?: string) => {
+    if (expectedHomeId !== undefined && home.homeId !== expectedHomeId) {
+      throw new OmtError('INVALID_INPUT', 'Run home changed. Refresh the Run list before continuing.')
+    }
+    return home
+  }
+  const runHome = async ({ id, sessionId, expectedHomeId }: z.infer<typeof runShowPayloadSchema>) =>
+    checkRunHome(await service.resolveRunHome(id, cwdOf(sessionId)), expectedHomeId)
+
   /**
    * Identity translation gate (TICKET-0123): a payload-supplied sessionId
    * must name a LIVE Cordis agent — a forged id must not steer home
@@ -432,6 +437,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           // and a small progress summary.
           const runs = result.runs.map(link => ({
             id: link.runId,
+            homeId: result.home.homeId,
             ...(link.title !== undefined ? { title: link.title } : {}),
             status: link.status,
             itemState: link.itemState,
@@ -573,18 +579,18 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const runs = []
           for (const { run, progress } of summaries) {
             const snapshot = await service.fetchRun(home, run.id)
-            runs.push({ ...runSummary(run, snapshot.items), progress: progressFromCounts(progress) })
+            runs.push({ ...runSummary(home, run, snapshot.items), progress: progressFromCounts(progress) })
           }
-          return ok({ runs })
+          return ok({ homeId: home.homeId, runs })
         }
         case 'run-show': {
           const parsed = runShowPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-show payload', parsed.error.issues)
-          const home = await service.resolveRunHome(parsed.data.id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           // One membership fetch feeds both the summary and the item views.
           const snapshot = await service.fetchRun(home, parsed.data.id)
           return ok({
-            run: { ...runSummary(snapshot.run, snapshot.items), config: snapshot.run.config },
+            run: { ...runSummary(home, snapshot.run, snapshot.items), config: snapshot.run.config },
             items: await Promise.all(snapshot.items.map(item => runItemView(home, item))),
           })
         }
@@ -592,7 +598,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const parsed = runControlPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-control payload', parsed.error.issues)
           const { id, action, nodeId } = parsed.data
-          const home = await service.resolveRunHome(id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           if ((action === 'retry' || action === 'remove') && nodeId === undefined) {
             return badRequest(`run-control ${action} requires nodeId`, [])
           }
@@ -622,7 +628,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const fresh = await service.fetchRun(home, id)
           const controlledItem = result.item ?? fresh.items.find(candidate => candidate.node_id === nodeId)
           return ok({
-            run: runSummary(fresh.run, fresh.items),
+            run: runSummary(home, fresh.run, fresh.items),
             ...(controlledItem !== undefined ? { item: await runItemView(home, controlledItem) } : {}),
           })
         }
@@ -642,6 +648,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             }
           }
           baseline ??= await homeFor(parsed.data.sessionId)
+          checkRunHome(baseline, parsed.data.expectedHomeId)
           const trees = (await Promise.all(parsed.data.nodeIds.map(rootId => service.tree(baseline as HomeRef, rootId)))).flat()
           const collected = collectRunMembers(running, trees, () => false)
           // 一键直建 (TICKET-0067): default config; members enter pending on
@@ -651,7 +658,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             nodeIds: collected.members.map(member => member.nodeId),
           })
           return ok({
-            run: runSummary(created.run, created.items),
+            run: runSummary(baseline, created.run, created.items),
             added: collected.members.map(member => member.nodeId),
             addedRunning: [] as string[],
             skippedDone: collected.skippedDone,
@@ -661,6 +668,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
         case 'run-add': {
           const parsed = runAddPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-add payload', parsed.error.issues)
+          if (parsed.data.expectedHomeId !== undefined) await runHome(parsed.data)
           // This daemon build exposes no add-members RPC: refuse with an
           // actionable problem instead of silently degrading membership.
           throw new OmtError('INVALID_INPUT',
@@ -670,7 +678,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const parsed = runConfirmPayloadSchema.safeParse(payload)
           if (!parsed.success) return badRequest('invalid run-confirm payload', parsed.error.issues)
           const { id, nodeId, decision } = parsed.data
-          const home = await service.resolveRunHome(id, cwdOf(parsed.data.sessionId))
+          const home = await runHome(parsed.data)
           const current = (await service.fetchRun(home, id)).items.find(item => item.node_id === nodeId)
           if (current === undefined) throw new OmtError('NOT_FOUND', `run ${id} has no item for node: ${nodeId}`)
           if (current.state !== 'awaiting_confirmation') {
@@ -687,12 +695,12 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             // item is the TICKET-0064 rejection path). The observation
             // interrupt lands the item AND replays other active runs holding
             // the ticket (decision 1 cross-run broadcast).
-            await service.updateNode({ id: nodeId, status: 'open' }, { cwd: cwdOf(parsed.data.sessionId) })
+            await service.updateNodeIn(home, { id: nodeId, status: 'open' })
             item = (await service.fetchRun(home, id)).items.find(entry => entry.node_id === nodeId) as OmtRunItem
           }
           // The item transition already reached the hub through the event bridge.
           const fresh = await service.fetchRun(home, id)
-          return ok({ run: runSummary(fresh.run, fresh.items), item: await runItemView(home, item) })
+          return ok({ run: runSummary(home, fresh.run, fresh.items), item: await runItemView(home, item) })
         }
         case 'filters-get': {
           const parsed = filtersGetPayloadSchema.safeParse(payload ?? {})

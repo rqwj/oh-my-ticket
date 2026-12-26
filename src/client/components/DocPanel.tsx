@@ -305,7 +305,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           <span className={css.relationLabel}>{t('doc.runs')}</span>
           <div className={css.chipRow}>
             {doc.data.runs.map(link => (
-              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
+              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId, link.homeId)} t={t} />
             ))}
           </div>
         </div>

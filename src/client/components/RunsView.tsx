@@ -42,15 +42,15 @@ export interface RunBindings {
   readonly showRuns: (sessionId?: string) => void
   readonly showTickets: () => void
   readonly refreshRuns: (sessionId?: string) => void
-  readonly openRun: (id: string, sessionId?: string) => void
+  readonly openRun: (id: string, sessionId?: string, expectedHomeId?: string) => void
   readonly closeRunDetail: () => void
   /** Deep-link from the doc panel: open the panel on this run's detail. */
-  readonly showRunInPanel: (id: string, sessionId?: string) => void
-  readonly runControl: (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string) => void
-  readonly runConfirm: (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string) => void
+  readonly showRunInPanel: (id: string, sessionId?: string, expectedHomeId?: string) => void
+  readonly runControl: (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string, expectedHomeId?: string) => void
+  readonly runConfirm: (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string, expectedHomeId?: string) => void
   /** 加入 run entry (tree row + doc panel): collect node + subtree. */
   readonly joinRun: (nodeId: string, sessionId?: string) => void
-  readonly pickRun: (runId: string, sessionId?: string) => void
+  readonly pickRun: (runId: string, sessionId?: string, expectedHomeId?: string) => void
   readonly cancelRunPicker: () => void
 }
 
@@ -110,8 +110,8 @@ function RunList({ runs, bindings, sessionId, t }: { runs: readonly RunSummary[]
             <RunRow
               key={entry.id}
               run={entry}
-              onOpen={() => bindings.openRun(entry.id, sessionId)}
-              onResume={entry.status === 'interrupted' ? () => bindings.runControl(entry.id, 'resume', undefined, sessionId) : undefined}
+              onOpen={() => bindings.openRun(entry.id, sessionId, entry.homeId)}
+              onResume={entry.status === 'interrupted' ? () => bindings.runControl(entry.id, 'resume', undefined, sessionId, entry.homeId) : undefined}
               t={t}
             />
           ))}
@@ -121,7 +121,7 @@ function RunList({ runs, bindings, sessionId, t }: { runs: readonly RunSummary[]
                 {historyOpen ? '▾' : '▸'} {t('run.historyGroup', { count: history.length })}
               </button>
               {historyOpen && history.map(entry => (
-                <RunRow key={entry.id} run={entry} onOpen={() => bindings.openRun(entry.id, sessionId)} t={t} />
+                <RunRow key={entry.id} run={entry} onOpen={() => bindings.openRun(entry.id, sessionId, entry.homeId)} t={t} />
               ))}
             </div>
           )}
@@ -138,9 +138,9 @@ const CONTROL_ACTION_KEY: Record<RunControlAction, 'run.action.start' | 'run.act
   cancel: 'run.action.cancel',
 }
 
-function ItemRow({ item, runId, bindings, select, sessionId, t }: {
+function ItemRow({ item, run, bindings, select, sessionId, t }: {
   item: RunItemView
-  runId: string
+  run: RunSummary
   bindings: RunBindings
   select: (id: string, sessionId?: string) => void
   sessionId: string | undefined
@@ -182,14 +182,14 @@ function ItemRow({ item, runId, bindings, select, sessionId, t }: {
             <button
               type="button"
               className={css.confirmAction}
-              onClick={() => bindings.runConfirm(runId, item.node_id, 'confirm', sessionId)}
+              onClick={() => bindings.runConfirm(run.id, item.node_id, 'confirm', sessionId, run.homeId)}
             >
               {t('run.action.confirmDone')}
             </button>
             <button
               type="button"
               className={css.rejectAction}
-              onClick={() => bindings.runConfirm(runId, item.node_id, 'reject', sessionId)}
+              onClick={() => bindings.runConfirm(run.id, item.node_id, 'reject', sessionId, run.homeId)}
             >
               {t('run.action.reject')}
             </button>
@@ -200,7 +200,7 @@ function ItemRow({ item, runId, bindings, select, sessionId, t }: {
             type="button"
             className={css.inlineAction}
             title={stalled ? t('run.item.stalledTitle') : undefined}
-            onClick={() => bindings.runControl(runId, 'retry', item.node_id, sessionId)}
+            onClick={() => bindings.runControl(run.id, 'retry', item.node_id, sessionId, run.homeId)}
           >
             {t('run.action.retry')}
           </button>
@@ -210,7 +210,7 @@ function ItemRow({ item, runId, bindings, select, sessionId, t }: {
             type="button"
             className={css.removeAction}
             title={t('run.item.removeTitle')}
-            onClick={() => bindings.runControl(runId, 'remove', item.node_id, sessionId)}
+            onClick={() => bindings.runControl(run.id, 'remove', item.node_id, sessionId, run.homeId)}
           >
             {t('run.action.remove')}
           </button>
@@ -234,7 +234,7 @@ function RunDetail({ detail, bindings, select, sessionId, t }: {
         <button type="button" className={css.backButton} onClick={bindings.closeRunDetail}>
           {t('run.back')}
         </button>
-        <button type="button" className={css.refreshButton} title={t('run.refresh')} onClick={() => bindings.openRun(run.id, sessionId)}>
+        <button type="button" className={css.refreshButton} title={t('run.refresh')} onClick={() => bindings.openRun(run.id, sessionId, run.homeId)}>
           ↻
         </button>
       </div>
@@ -254,7 +254,7 @@ function RunDetail({ detail, bindings, select, sessionId, t }: {
             type="button"
             className={action === 'cancel' ? css.removeAction : css.inlineAction}
             title={action === 'start' ? t('run.action.startTitle') : action === 'resume' ? t('run.resumeTitle') : undefined}
-            onClick={() => bindings.runControl(run.id, action, undefined, sessionId)}
+            onClick={() => bindings.runControl(run.id, action, undefined, sessionId, run.homeId)}
           >
             {t(CONTROL_ACTION_KEY[action])}
           </button>
@@ -270,7 +270,7 @@ function RunDetail({ detail, bindings, select, sessionId, t }: {
       <div className={css.itemsLabel}>{t('run.items', { count: items.length })}</div>
       <div className={css.items}>
         {items.map(item => (
-          <ItemRow key={item.node_id} item={item} runId={run.id} bindings={bindings} select={select} sessionId={sessionId} t={t} />
+          <ItemRow key={item.node_id} item={item} run={run} bindings={bindings} select={select} sessionId={sessionId} t={t} />
         ))}
       </div>
     </div>

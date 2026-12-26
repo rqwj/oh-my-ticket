@@ -93,6 +93,8 @@ export interface RunProgress {
 /** One run row as delivered by the /omt run-list endpoint. */
 export interface RunSummary {
   readonly id: string
+  /** Run numbers are unique only within this daemon-issued home identity. */
+  readonly homeId: string
   readonly title?: string
   readonly status: RunStatus
   /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
@@ -142,17 +144,22 @@ export interface RunDetailData {
   readonly items: readonly RunItemView[]
 }
 
+export interface RunListData {
+  readonly homeId: string
+  readonly runs: readonly RunSummary[]
+}
+
 export type RunListState =
   | { readonly status: 'idle' }
   | { readonly status: 'loading' }
-  | { readonly status: 'ready'; readonly runs: readonly RunSummary[] }
+  | ({ readonly status: 'ready' } & RunListData)
   | { readonly status: 'error'; readonly message: string }
 
 export type RunDetailState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading'; readonly id: string }
+  | { readonly status: 'loading'; readonly id: string; readonly homeId?: string }
   | { readonly status: 'ready'; readonly id: string; readonly data: RunDetailData }
-  | { readonly status: 'error'; readonly id: string; readonly message: string }
+  | { readonly status: 'error'; readonly id: string; readonly homeId?: string; readonly message: string }
 
 /** Panel section: the ticket tree vs the peer Runs 区块 (TICKET-0068). */
 export type PanelSection = 'tickets' | 'runs'
@@ -179,6 +186,7 @@ export interface Notice {
 /** One non-terminal run holding a ticket (get.runs member, TICKET-0068/0070). */
 export interface DocRunLink {
   readonly id: string
+  readonly homeId: string
   readonly title?: string
   readonly status: RunStatus
   /** The ticket's item state inside this run (awaiting_confirmation 标识). */

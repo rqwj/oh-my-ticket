@@ -34,7 +34,7 @@ function makeController(extra?: Record<string, RpcResultLike>): OmtController {
     async call(_channel: string, endpoint: string, payload: any): Promise<RpcResultLike> {
       calls.push({ endpoint, payload })
       if (extra !== undefined && endpoint in extra) return extra[endpoint]
-      if (endpoint === 'run-list') return { ok: true, value: { runs: listValue } }
+      if (endpoint === 'run-list') return { ok: true, value: { homeId: 'run-home', runs: listValue } }
       if (endpoint === 'run-show') return { ok: true, value: RUN_DETAIL }
       if (endpoint === 'get') {
         return {
@@ -126,7 +126,7 @@ describe('runControl / runConfirm', () => {
     await controlled.openRun('RUN-1', 's1')
     calls = []
     await controlled.runControl('RUN-1', 'pause', undefined, 's1')
-    expect(calls).toEqual([{ endpoint: 'run-control', payload: { id: 'RUN-1', action: 'pause', sessionId: 's1' } }])
+    expect(calls).toEqual([{ endpoint: 'run-control', payload: { id: 'RUN-1', action: 'pause', sessionId: 's1', expectedHomeId: 'run-home' } }])
     // Response-driven stores: no manual list/detail refetch (SSE covers it).
     const list = controlled.runs.getSnapshot()
     if (list.status !== 'ready') throw new Error('expected ready')
@@ -150,7 +150,7 @@ describe('runControl / runConfirm', () => {
     await controller.runConfirm('RUN-1', 'TICKET-0002', 'confirm', 's1')
     expect(calls[0]).toEqual({
       endpoint: 'run-confirm',
-      payload: { id: 'RUN-1', nodeId: 'TICKET-0002', decision: 'confirm', sessionId: 's1' },
+      payload: { id: 'RUN-1', nodeId: 'TICKET-0002', decision: 'confirm', sessionId: 's1', expectedHomeId: 'run-home' },
     })
     // Response-driven stores: no manual list/detail refetch (SSE covers it).
     expect(calls.some(call => call.endpoint === 'run-show')).toBe(false)
@@ -174,7 +174,7 @@ describe('joinRun flow (TICKET-0067)', () => {
     await controller.joinRun('TICKET-0001', 's1')
     const create = calls.find(call => call.endpoint === 'run-create')
     expect(create).toBeDefined()
-    expect(create?.payload).toMatchObject({ nodeIds: ['TICKET-0001'], sessionId: 's1' })
+    expect(create?.payload).toMatchObject({ nodeIds: ['TICKET-0001'], sessionId: 's1', expectedHomeId: 'run-home' })
     expect(calls.some(call => call.endpoint === 'run-add')).toBe(false)
     expect(controller.runPicker.getSnapshot()).toBeUndefined()
     expect(controller.notice.getSnapshot()).toMatchObject({ kind: 'ok' })
@@ -184,7 +184,7 @@ describe('joinRun flow (TICKET-0067)', () => {
     listValue = [run('RUN-1', 'running'), run('RUN-2', 'completed')]
     await controller.joinRun('TICKET-0001', 's1')
     const add = calls.find(call => call.endpoint === 'run-add')
-    expect(add?.payload).toEqual({ id: 'RUN-1', nodeIds: ['TICKET-0001'], sessionId: 's1' })
+    expect(add?.payload).toEqual({ id: 'RUN-1', nodeIds: ['TICKET-0001'], sessionId: 's1', expectedHomeId: 'run-home' })
     expect(controller.runPicker.getSnapshot()).toBeUndefined()
   })
 
@@ -203,7 +203,7 @@ describe('joinRun flow (TICKET-0067)', () => {
     const rpc = {
       async call(_c: string, endpoint: string, payload: any): Promise<RpcResultLike> {
         calls.push({ endpoint, payload })
-        if (endpoint === 'run-list') return { ok: true, value: { runs: listValue } }
+        if (endpoint === 'run-list') return { ok: true, value: { homeId: 'run-home', runs: listValue } }
         if (endpoint === 'run-add') {
           return {
             ok: true,
@@ -223,8 +223,10 @@ describe('joinRun flow (TICKET-0067)', () => {
     controller = new OmtController(rpc, { openDetails: () => {}, closeDetails: () => {} })
     await controller.joinRun('TICKET-0001', 's1')
     expect(controller.runPicker.getSnapshot()).toBeDefined()
+    await controller.pickRun('RUN-2', 's1', 'another-home')
+    expect(calls.some(call => call.endpoint === 'run-add')).toBe(false)
     await controller.pickRun('RUN-2', 's1')
-    expect(calls.some(call => call.endpoint === 'run-add' && call.payload.id === 'RUN-2')).toBe(true)
+    expect(calls.find(call => call.endpoint === 'run-add')?.payload).toMatchObject({ id: 'RUN-2', expectedHomeId: 'run-home' })
     expect(controller.runPicker.getSnapshot()).toBeUndefined()
     const notice = controller.notice.getSnapshot()
     expect(notice).toMatchObject({ kind: 'ok', key: 'run.noticeAdded' })
