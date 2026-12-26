@@ -62,10 +62,17 @@ type Link = {
   project: Project
 }
 type Status = { attempt: Attempt; patchPath?: string; patchUnavailable?: boolean }
+const reviewActions = {
+  configure: { label: '启用项目', next: 'import' },
+  disable: { label: '停用项目', next: 'config' },
+  unlink: { label: '解绑', next: 'links' },
+  localize: { label: '覆盖并转为本地工单', next: 'links' },
+} as const
+type ReviewAction = keyof typeof reviewActions
 type Mode =
   | { kind: 'list'; existingAttemptId?: string }
   | { kind: 'link'; link: Link; params: Params }
-  | { kind: 'review'; params: Params; receipt: string; warning: string; project?: Project }
+  | { kind: 'review'; action: ReviewAction; params: Params; receipt: string; warning: string; project?: Project }
   | { kind: 'draft'; target: Target; issue: Issue }
   | { kind: 'consent'; target: Target; issue: Issue; preview: Plan; project: Project; warning: string }
   | { kind: 'status'; result: Status; stopping?: boolean }
@@ -319,13 +326,13 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
     onChanged()
     await load(false, at)
   }
-  async function review(action: string, params: Params) {
+  async function review(action: ReviewAction, params: Params) {
     const { warning, project, receipt } = await ask<{ warning: string; project?: Project; receipt: string }>(
       action,
       params,
     )
     if (!receipt) throw new Error('缺少核对回执，请检查桌面和命令行版本')
-    change({ kind: 'review', params: { action, ...params }, warning, project, receipt })
+    change({ kind: 'review', action, params, warning, project, receipt })
   }
   async function preview(params: Params) {
     const link = await ask<Link>('preview', params)
@@ -767,17 +774,8 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
           ],
         }
       case 'review': {
-        const { action, ...args } = stage.params
-        const op = String(action)
-        const p = stage.project
-        const label = (
-          {
-            configure: '启用项目',
-            disable: '停用项目',
-            unlink: '解绑',
-            localize: '覆盖并转为本地工单',
-          } as Record<string, string>
-        )[op]
+        const { action, params: args, project: p } = stage
+        const { label, next } = reviewActions[action]
         return {
           title: '确认' + label + '？',
           hint: home.path ?? home.homeId,
@@ -805,13 +803,13 @@ export function createGitHubDesk({ home, call, selectedId, onChanged, openTicket
             button(
               '确认' + label,
               async () => {
-                await ask(op, { ...args, confirm: stage.receipt })
+                await ask(action, { ...args, confirm: stage.receipt })
                 draft = initial()
-                list(op === 'configure' ? 'import' : op === 'disable' ? 'config' : 'links')
+                list(next)
                 message = label + '成功'
                 await reloadAfterWrite()
               },
-              op === 'configure' ? 'primary' : 'danger',
+              action === 'configure' ? 'primary' : 'danger',
             ),
             cancel,
           ],
