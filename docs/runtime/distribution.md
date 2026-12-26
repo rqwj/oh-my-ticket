@@ -31,7 +31,9 @@ sh scripts/install.sh --version v0.7.1 --bin-dir "$HOME/.local/bin"
 
 v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-rc.4 中接口可以工作，浏览器仍会等待缺失的配置服务。不要将公开的 0.7.0 插件用于这两个环境。CLI、daemon 和桌面不依赖 DSH Web。
 
-下列命令需要 v0.7.1 的插件包，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。CLI 和 daemon 也建议同时更新至 0.7.1。若没有 npm 平台包，按上文下载并解压它们。先把首行改成插件包的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
+当官方 npm 注册表已提供两个 0.7.1 包时，可用 `dsh plugin --profile web add dsh-oh-my-ticket@0.7.1`，然后重启对应实例。请按实际配置替换 `web`。Apple 芯片 Mac 上，找不到显式指定、PATH 或常用安装目录中的 daemon 时，插件会尝试使用可选平台包里的程序。如果镜像未同步或 [pnpm 的新版本等待期](https://pnpm.io/settings/dependency-resolution#minimumreleaseage)尚未结束，可以使用下方的离线试用步骤，保留现有的安装策略。
+
+下列命令需要 v0.7.1 的插件归档，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。按上文下载同版 CLI 和 daemon。把 `plugin` 改成归档的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
 
 ```sh
 (
