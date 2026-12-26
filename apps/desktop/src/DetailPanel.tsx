@@ -71,7 +71,12 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function DetailPanel({ home, nodeId, onUpdated, onSelect, onChanged, onDispatch, onGitHub }: Props) {
+export function DetailPanel(props: Props) {
+  // 每次切换都隔离详情、草稿和操作状态，旧请求只能更新已卸载的实例。
+  return <TicketDetail key={`${props.home.homeId}:${props.nodeId}`} {...props} />
+}
+
+function TicketDetail({ home, nodeId, onUpdated, onSelect, onChanged, onDispatch, onGitHub }: Props) {
   const [wire, setWire] = useState<NodeDetailWire | null>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -90,9 +95,6 @@ export function DetailPanel({ home, nodeId, onUpdated, onSelect, onChanged, onDi
   }
 
   useEffect(() => {
-    setEditing(false)
-    setConfirmArchive(false)
-    setWire(null)
     void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [home.homeId, nodeId])
