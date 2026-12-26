@@ -4,7 +4,7 @@
  * 打回 = node/update open（daemon 联动 item → interrupted）。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react'
 
 afterEach(cleanup)
 
@@ -39,6 +39,55 @@ beforeEach(() => {
 })
 
 describe('RunsPanel 信任门裁决 (U14)', () => {
+  const pair = [...runs, { id: 'RUN-2', status: 'pending' }]
+  const details = (id: string): RunDetail => ({
+    run: { id, status: 'running' },
+    executionRestricted: id === 'RUN-1',
+    canCancel: true,
+    items: [{ nodeId: id + '-ticket', state: 'running', attempts: 1 }],
+  })
+
+  it('drops an open cancellation when another run is selected', async () => {
+    render(<RunsPanel home={home} runs={pair} fetchRun={async id => details(id)} onChanged={vi.fn()} />)
+    fireEvent.click(screen.getByText('RUN-1'))
+    fireEvent.click(await screen.findByText('cancel'))
+    expect(screen.getByText('是')).toBeTruthy()
+    fireEvent.click(screen.getByText('RUN-2'))
+    await screen.findByText('RUN-2-ticket')
+    expect(screen.queryByText('是')).toBeNull()
+    expect(screen.getByText('cancel')).toBeTruthy()
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('a late ordinary response cannot replace the selected restricted run', async () => {
+    let resolve!: (v: RunDetail) => void
+    const first = new Promise<RunDetail>(done => { resolve = done })
+    const fetchRun = async (id: string) => id === 'RUN-2' ? first : details(id)
+    render(<RunsPanel home={home} runs={pair} fetchRun={fetchRun} onChanged={vi.fn()} />)
+    fireEvent.click(screen.getByText('RUN-2'))
+    fireEvent.click(screen.getByText('RUN-1'))
+    await screen.findByText('RUN-1-ticket')
+    await act(async () => { resolve(details('RUN-2')) })
+    expect(screen.getByText('RUN-1-ticket')).toBeTruthy()
+    expect(screen.queryByText('resume')).toBeNull()
+  })
+
+  it('a late control receipt refreshes the list without reopening its old run', async () => {
+    let done!: () => void
+    invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { done = resolve }))
+    const changed = vi.fn()
+    render(<RunsPanel home={home} runs={pair} fetchRun={async id => details(id)} onChanged={changed} />)
+    fireEvent.click(screen.getByText('RUN-1'))
+    fireEvent.click(await screen.findByText('cancel'))
+    fireEvent.click(screen.getByText('是'))
+    fireEvent.click(screen.getByText('RUN-2'))
+    await screen.findByText('RUN-2-ticket')
+    await act(async () => { done() })
+    expect(changed).toHaveBeenCalledOnce()
+    expect(screen.getByText('RUN-2-ticket')).toBeTruthy()
+    expect(invokeMock.mock.calls[0][1].params.runId).toBe('RUN-1')
+  })
+
   const setup = (detail: RunDetail) => {
     let current = detail
     invokeMock.mockImplementation(async (_cmd: string, args?: { method?: string }) => {

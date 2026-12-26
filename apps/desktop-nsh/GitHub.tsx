@@ -7,7 +7,7 @@ import {
   type GitHubField,
   type Section,
 } from '../desktop-shared/github'
-import type { Call } from './bridge'
+import { BridgeTransportError, type Call } from './bridge'
 import type { Store } from './store'
 import { Button, caption, Empty, ink, mono, muted, row, rule, title, wrap } from './ui'
 import { theme } from './theme'
@@ -51,6 +51,7 @@ export function GitHub(p: { s: Store; call: Call }) {
   const home = s.home()!
   if (s.session()?.sample)
     return <Empty label="演示模式不接入 GitHub" hint="在独立工作区使用本机 gh 登录读取 Issue。" />
+  const disconnected = signal(false)
   const desk = createGitHubDesk({
     home,
     selectedId: s.detail()?.node.nodeId,
@@ -59,13 +60,27 @@ export function GitHub(p: { s: Store; call: Call }) {
       // Cleanup may need the original home after the user has switched away.
       if (params.homeId !== home.homeId || (params.action !== 'discard' && s.home()?.homeId !== home.homeId))
         throw new Error('工作区已切换，请重新预览')
-      return p.call('github/operator', params)
+      try {
+        return await p.call('github/operator', params)
+      } catch (error) {
+        if (error instanceof BridgeTransportError) disconnected.set(true)
+        throw error
+      }
     },
     // Returning to the ticket list reloads the selected workspace.
     onChanged: () => {},
     openTicket: (id) => void s.act(() => s.openNode(id)),
   })
   const page = signal(desk.read())
+  function reconnect() {
+    const { tab } = page()
+    void s.act(async () => {
+      await s.connect()
+      // Reopen local records only in the original home. Never replay the failed operation.
+      if (s.home()?.homeId === home.homeId)
+        await s.navigate('GitHub', tab === 'history' || tab === 'links' ? tab : undefined)
+    })
+  }
   let scroll: ScrollRef | undefined
   let previous = desk.read()
   cleanup(
@@ -124,6 +139,11 @@ export function GitHub(p: { s: Store; call: Call }) {
           <Text role="alert" style={{ ...caption, color: '#9c3721', userSelect: 'text' }}>
             {page().error}
           </Text>
+        )}
+        {disconnected() && !s.error() && (
+          <View style={row}>
+            <Button label="重新连接" disabled={s.busy() || page().busy} on={reconnect} />
+          </View>
         )}
         {!!page().message && <Text style={{ ...caption, color: theme().accent }}>{page().message}</Text>}
         {page().fields?.map((field) => (

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'process'
 
 export type Call = <T>(method: string, params?: object) => Promise<T>
+export class BridgeTransportError extends Error {}
 
 // One long-lived desktop enrollment. A dead bridge rejects outstanding calls,
 // including writes with an unknown outcome. Only explicit reconnect starts another.
@@ -16,7 +17,7 @@ export function createBridge() {
     child = undefined
     buffer = ''
     for (const request of pending.values()) {
-      request.reject(new Error('桌面连接中断，写入结果未知。请重新连接后检查。'))
+      request.reject(new BridgeTransportError('桌面连接中断，写入结果未知。请重新连接后检查。'))
     }
     pending.clear()
     try {
@@ -56,14 +57,14 @@ export function createBridge() {
   const call: Call = <T>(method: string, params: object = {}) =>
     new Promise<T>((resolve, reject) => {
       if (!child && method === 'session/open') connect()
-      if (!child) throw new Error('请重新连接桌面服务')
+      if (!child) throw new BridgeTransportError('请重新连接桌面服务')
       const id = ++sequence
       pending.set(id, { resolve: (value) => resolve(value as T), reject })
       try {
         child.write(JSON.stringify({ id, method, params }) + '\n')
       } catch {
         pending.delete(id)
-        reject(new Error('请求未送达，请检查连接和输入长度。'))
+        reject(new BridgeTransportError('请求未送达，请检查连接和输入长度。'))
       }
     })
   return { call, disconnect }
