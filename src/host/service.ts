@@ -29,6 +29,7 @@ import type {
   NodeSummary as ProtoNodeSummary,
   NodeView,
   Progress,
+  RunGetResult,
   RunItemView,
   RunStatus as ProtoRunStatus,
   RunView,
@@ -401,7 +402,7 @@ export class ChangeHub {
 
 // ── the service ──────────────────────────────────────────────────────────
 
-interface RunSnapshot {
+export interface RunSnapshot extends Pick<RunGetResult, 'executionRestricted' | 'canCancel'> {
   run: OmtRun
   items: OmtRunItem[]
 }
@@ -754,10 +755,9 @@ export class OmtService {
     try {
       const snapshot = await this.fetchRun(homeId, runId)
       const item = nodeId !== undefined ? snapshot.items.find(candidate => candidate.node_id === nodeId) : undefined
-      const event: OmtRunEvent =
-        item !== undefined
-          ? { kind: 'item', run: snapshot.run, item, items: snapshot.items }
-          : { kind: 'run', run: snapshot.run, items: snapshot.items }
+      const event: OmtRunEvent = item !== undefined
+        ? { kind: 'item', ...snapshot, item }
+        : { kind: 'run', ...snapshot }
       for (const listener of [...this.runListeners]) {
         try {
           listener(event)
@@ -1249,8 +1249,10 @@ export class OmtService {
     await this.ready()
     const homeId = typeof homeOrId === 'string' ? homeOrId : homeOrId.homeId
     try {
-      const result = await this.rpc<{ run: RunView; items: RunItemView[] }>('run/get', { homeId, runId })
+      const result = await this.rpc<RunGetResult>('run/get', { homeId, runId })
       return {
+        executionRestricted: result.executionRestricted,
+        canCancel: result.canCancel,
         run: runOf(result.run),
         items: (result.items ?? [])
           .map(item => itemOf(item, this.actorNamespace, this.executors))
@@ -1404,6 +1406,7 @@ export class OmtService {
     for (const run of await this.listRuns(home)) {
       if (run.status !== 'running' || !run.config.autoContinue) continue
       const snapshot = await this.fetchRun(home, run.id)
+      if (snapshot.executionRestricted) continue
       if (!snapshot.items.some(item => this.sessionOfItem(home.homeId, item) === sessionId)) continue
       const next = snapshot.items
         .slice()

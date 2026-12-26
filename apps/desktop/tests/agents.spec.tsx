@@ -381,10 +381,18 @@ describe('U5 store: claimed 判定', () => {
       { executorActor: 'mcp:4242/exec:exec-a' }, // 嵌套命名空间：命中
       { executorActor: 'mcp:9/exec:exec-ab' },   // 前缀撞名：不得计入
       { executorActor: 'exec:exec-a' },          // 裸 actor（无命名空间）：不命中
+      { executorActor: 'exec-a' },
       { executorActor: 'cli:1' },
       {},
     ]
     expect(claimedCountForExec(items, 'exec-a')).toBe(1)
+  })
+
+  it('GitHub 单票只认完整 exec-gh ID', async () => {
+    const { claimedCountForExec } = await import('../src/store')
+    const execId = 'exec-gh-12ab34cd56ef12ab34cd56ef'
+    const actors = [execId, execId + '0', 'mcp:9/exec:' + execId, 'other-' + execId]
+    expect(claimedCountForExec(actors.map(executorActor => ({ executorActor })), execId)).toBe(1)
   })
 })
 
@@ -1557,6 +1565,56 @@ describe('U5 AgentsPanel 列表', () => {
     expect(screen.getByText(/完成 1 \/ 失败 0/)).toBeTruthy()
   })
 
+  it.each([
+    ['verified', 'exited', 'completed', 'done', '完成 1 / 失败 0'],
+    ['verificationFailed', 'failed', 'completed_with_failures', 'failed', '完成 0 / 失败 1'],
+  ] as const)('GitHub %s 使用 run/get 的原始 executorActor 统计', async (_, status, runStatus, state, progress) => {
+    const execId = 'exec-gh-12ab34cd56ef12ab34cd56ef'
+    const agent = makeAgent('agent-' + execId, execId, {
+      harness: 'pi', status, attachment: 'none', execs: [makeExec(execId, 'RUN-1')],
+    })
+    await renderPanel({
+      agents: [agent],
+      fetchRun: async () => ({
+        run: { id: 'RUN-1', status: runStatus },
+        executionRestricted: true, canCancel: false,
+        items: [{ nodeId: 'T-1', state, attempts: 1, executorActor: execId }],
+      }),
+    })
+    expect(await screen.findByText(progress)).toBeTruthy()
+    expect(screen.queryByText('未认领任何项')).toBeNull()
+  })
+
+  it('GitHub 独立验收不触发信任门弹窗或选中 Agent 的流尾提示', async () => {
+    const execId = 'exec-gh-12ab34cd56ef12ab34cd56ef'
+    const agent = makeAgent('agent-' + execId, execId, { execs: [makeExec(execId, 'RUN-1')] })
+    await renderPanel({
+      agents: [agent], selectedAgentId: agent.id, homeId: 'h1',
+      eventsOf: () => [raw(execId, 1, 'checking')],
+      fetchRun: async () => ({
+        ...runDetail([{ state: 'awaiting_confirmation', executorActor: execId }]),
+        executionRestricted: true, canCancel: false,
+      }),
+    })
+    await screen.findByText('完成 0 / 失败 0')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(screen.queryByText(/待人工确认/)).toBeNull()
+  })
+
+  it('信任门打开后重新核对受限状态，不能直接重开工单', async () => {
+    const approval = runDetail([{ state: 'awaiting_confirmation' }])
+    const fetchRun = vi.fn().mockResolvedValueOnce(approval)
+      .mockResolvedValue({ ...approval, executionRestricted: true, canCancel: true })
+    await renderPanel({
+      agents: [makeAgent('a1', 'exec-a', { execs: [makeExec('exec-a', 'RUN-1')] })],
+      homeId: 'h1', fetchRun,
+    })
+    fireEvent.click(await screen.findByRole('button', { name: '打回' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(fetchRun).toHaveBeenCalledTimes(2)
+    expect(invokeMock).not.toHaveBeenCalledWith('omt_call', expect.objectContaining({ method: 'node/update' }))
+  })
+
   it('终止两段式：首击显示 N 且不调用 stop；二击调用', async () => {
     const onStopAgent = vi.fn()
     await renderPanel({
@@ -2470,6 +2528,7 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
       const fetchRun = vi.fn()
         .mockResolvedValueOnce(approval)
         .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(approval) // 打回前独立核对，不能借用轮询中尚未返回的结果
         .mockResolvedValue(runDetail([{ state: 'interrupted' }]))
       render(
         <AgentsPanel
@@ -2487,7 +2546,7 @@ describe('F-TERM-147/151：run 统计刷新与跨工作区键控', () => {
       expect(invokeMock).toHaveBeenCalledWith('omt_call', {
         method: 'node/update', params: { homeId: 'h_far', nodeId: 'T-1', changes: { status: 'open' } },
       })
-      expect(fetchRun).toHaveBeenCalledTimes(3)
+      expect(fetchRun).toHaveBeenCalledTimes(4)
       expect(screen.queryByRole('alertdialog')).toBeNull()
       await act(async () => { late.resolve(approval) })
       expect(screen.queryByRole('alertdialog')).toBeNull()

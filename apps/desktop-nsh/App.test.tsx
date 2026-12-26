@@ -163,6 +163,35 @@ test('rejecting a run item leaves it interrupted and retryable', async () => {
   expect(app.shows('暂停')).toBe(true)
 })
 
+test('GitHub verification drops the worker review prompt and refuses a stale reject', async () => {
+  const runId = 'run-1'
+  const nodeId = 'TICKET-0001'
+  const execId = 'exec-gh-12ab34cd56ef12ab34cd56ef'
+  let restricted = false
+  const writes: string[] = []
+  const s = createStore(async <T,>(method: string) => {
+    if (method === 'exec/list') return { execs: [{ execId, runId, mode: 'headless' }] } as T
+    if (method === 'exec/tail') return [] as T
+    if (method === 'run/get') return {
+      run: { runId, homeId: 'A', status: 'running', progress: { awaitingConfirmation: 1 } },
+      executionRestricted: restricted,
+      items: [{ runId, nodeId, homeId: 'A', state: 'awaiting_confirmation', canReview: !restricted }],
+    } as T
+    writes.push(method)
+    throw new Error('unexpected write')
+  })
+  s.home.set({ homeId: 'A', kind: 'workspace', name: 'Test' })
+  await s.navigate('Agents')
+  expect(s.awaitingCount(execId)).toBe(1)
+  await s.openRun(runId)
+  restricted = true
+  await s.control(runId, 'reject', nodeId)
+  expect(writes).toEqual([])
+  expect(s.run()?.executionRestricted).toBe(true)
+  await s.refresh()
+  expect(s.awaitingCount(execId)).toBe(0)
+})
+
 test('worker picker restores, searches and dispatches a model', async () => {
   const app = await open('./tests/Fixture.tsx', options)
   await app.press('执行')

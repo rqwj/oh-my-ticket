@@ -37,7 +37,7 @@ import {
   savedFiltersSchema,
   type SavedFilters,
 } from './ui-state.ts'
-import { checkTicketHome, DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService } from './service.ts'
+import { checkTicketHome, DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService, type RunSnapshot } from './service.ts'
 import type { RecentRegistry } from './recent.ts'
 import { endsExecution, lineageOfHeader, type RunningRegistry } from './running.ts'
 import { describeBoundCatalog, type SkillCatalogEntry } from './prompt-settings.ts'
@@ -173,7 +173,9 @@ export interface RunSummaryValue {
   readonly homeId: string
   readonly title?: string
   readonly status: OmtRun['status']
-  /** 加入-run picker eligibility (TICKET-0067): pending/running/paused. */
+  readonly executionRestricted?: boolean
+  readonly canCancel?: boolean
+  /** 加入-run picker eligibility (TICKET-0067): unrestricted pending/running/paused. */
   readonly active: boolean
   /** Folds into the 历史 group (TICKET-0068); interrupted stays in the main list. */
   readonly history: boolean
@@ -196,7 +198,7 @@ function progressFromCounts(counts: Record<string, number>): RunProgress {
  * Summary from a run + its items (single membership scan; stalled derives
  * from the nudge ledger overlay the service applies).
  */
-function runSummary(home: HomeRef, run: OmtRun, items: readonly OmtRunItem[]): RunSummaryValue {
+function runSummary(home: HomeRef, { run, items, executionRestricted, canCancel }: RunSnapshot): RunSummaryValue {
   const progress = emptyProgress()
   let stalled = 0
   for (const item of items) {
@@ -209,7 +211,9 @@ function runSummary(home: HomeRef, run: OmtRun, items: readonly OmtRunItem[]): R
     homeId: home.homeId,
     ...(run.title !== undefined ? { title: run.title } : {}),
     status: run.status,
-    active: isRunActive(run.status),
+    executionRestricted,
+    canCancel,
+    active: !executionRestricted && isRunActive(run.status),
     history: isRunHistory(run.status),
     created_at: run.created_at,
     ...(run.finished_at !== undefined ? { finished_at: run.finished_at } : {}),
@@ -657,11 +661,10 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const home = await homeFor(parsed.data.sessionId)
           // Active + interrupted + history in one list; the client groups by
           // the active/history flags (TICKET-0068 layout).
-          const summaries = await service.listRunSummaries(home)
           const runs = []
-          for (const { run, progress } of summaries) {
+          for (const run of await service.listRuns(home)) {
             const snapshot = await service.fetchRun(home, run.id)
-            runs.push({ ...runSummary(home, run, snapshot.items), progress: progressFromCounts(progress) })
+            runs.push(runSummary(home, snapshot))
           }
           return ok({ homeId: home.homeId, runs })
         }
@@ -672,7 +675,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           // One membership fetch feeds both the summary and the item views.
           const snapshot = await service.fetchRun(home, parsed.data.id)
           return ok({
-            run: { ...runSummary(home, snapshot.run, snapshot.items), config: snapshot.run.config },
+            run: { ...runSummary(home, snapshot), config: snapshot.run.config },
             items: await Promise.all(snapshot.items.map(item => runItemView(home, item))),
           })
         }
@@ -710,7 +713,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const fresh = await service.fetchRun(home, id)
           const controlledItem = result.item ?? fresh.items.find(candidate => candidate.node_id === nodeId)
           return ok({
-            run: runSummary(home, fresh.run, fresh.items),
+            run: runSummary(home, fresh),
             ...(controlledItem !== undefined ? { item: await runItemView(home, controlledItem) } : {}),
           })
         }
@@ -740,7 +743,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             nodeIds: collected.members.map(member => member.nodeId),
           })
           return ok({
-            run: runSummary(baseline, created.run, created.items),
+            run: runSummary(baseline, created),
             added: collected.members.map(member => member.nodeId),
             addedRunning: [] as string[],
             skippedDone: collected.skippedDone,
@@ -761,7 +764,13 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           if (!parsed.success) return badRequest('invalid run-confirm payload', parsed.error.issues)
           const { id, nodeId, decision } = parsed.data
           const home = await runHome(parsed.data)
-          const current = (await service.fetchRun(home, id)).items.find(item => item.node_id === nodeId)
+          // Reject reopens the ticket via node/update, outside the daemon's
+          // run/control guard. Never infer permission from item state alone.
+          const snapshot = await service.fetchRun(home, id)
+          if (snapshot.executionRestricted) {
+            throw new OmtError('CONFLICT', `run ${id} 限制普通执行，不能在此确认或打回。请核对 GitHub 派工记录和父项。`)
+          }
+          const current = snapshot.items.find(item => item.node_id === nodeId)
           if (current === undefined) throw new OmtError('NOT_FOUND', `run ${id} has no item for node: ${nodeId}`)
           if (current.state !== 'awaiting_confirmation') {
             throw new OmtError('CONFLICT', `item ${nodeId} is ${current.state}; only awaiting_confirmation items can be confirmed/rejected`)
@@ -782,7 +791,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           }
           // The item transition already reached the hub through the event bridge.
           const fresh = await service.fetchRun(home, id)
-          return ok({ run: runSummary(home, fresh.run, fresh.items), item: await runItemView(home, item) })
+          return ok({ run: runSummary(home, fresh), item: await runItemView(home, item) })
         }
         case 'filters-get': {
           const parsed = filtersGetPayloadSchema.safeParse(payload ?? {})

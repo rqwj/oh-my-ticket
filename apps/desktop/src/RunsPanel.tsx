@@ -3,8 +3,9 @@
  * flows. Lease semantics are server-fenced — the UI presents fence
  * rejections (expired lease) as readable banners rather than hiding them.
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { omtCall } from './bridge'
+import { reviewableItems } from './runReview'
 import type { HomeInfo, RunDetail, RunSummary } from './types'
 
 interface Props {
@@ -20,6 +21,7 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
   const [banner, setBanner] = useState<string | null>(null)
   const [confirming, setConfirming] = useState<{ runId: string; action: string } | null>(null)
   const selection = useRef(0)
+  useEffect(() => () => { selection.current++ }, [])
 
   const open = async (runId: string) => {
     const at = ++selection.current
@@ -31,6 +33,7 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
       if (at !== selection.current) return
       if (next.run.id !== runId) throw new Error('返回的 Run 编号与所选任务不符，请重新选择')
       setDetail(next)
+      return next
     } catch (error) {
       if (at === selection.current) setBanner(String(error))
     }
@@ -73,15 +76,19 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
 
   /** U14 信任门打回：ticket 重开（node open）——daemon 联动把 item 转
    * Interrupted（等待重新派发认领），不认可 agent 的完成主张。 */
-  const rejectItem = (runId: string, nodeId: string) =>
-    mutate(runId, () =>
+  const rejectItem = async (runId: string, nodeId: string) => {
+    const current = await open(runId)
+    if (!current || !reviewableItems(current, home.homeId, runId).some(item => item.nodeId === nodeId)) return
+    await mutate(runId, () =>
       omtCall('node/update', {
         homeId: home.homeId,
         nodeId,
         changes: { status: 'open' },
       }),
     )
+  }
 
+  const reviewable = new Set(detail ? reviewableItems(detail, home.homeId, detail.run.id) : [])
   const actions = detail?.executionRestricted
     ? detail.canCancel ? ['cancel'] : []
     : ['pause', 'resume', 'cancel']
@@ -132,7 +139,7 @@ export function RunsPanel({ home, runs, fetchRun, onChanged, onGitHub }: Props) 
                 <tr key={item.nodeId} className={item.stalled ? 'stalled-row' : ''}>
                   <td><span className="node-id">{item.nodeId}</span>{item.title ? ` ${item.title}` : ''}</td>
                   <td>
-                    {!detail.executionRestricted && item.state === 'awaiting_confirmation' ? (
+                    {reviewable.has(item) ? (
                       // U14 信任门：agent 绕过 run/report 的完成主张，需人工
                       // 裁决——确认（report done）或打回（ticket 重开→interrupted）
                       <span className="trust-gate-cell">

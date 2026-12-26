@@ -79,7 +79,7 @@ function RunRow({ run, onOpen, onResume, t }: { run: RunSummary; onOpen: () => v
       <span className={css.runProgress}>{progressText(run)}</span>
       {run.progress.failed > 0 && <span className={css.runFailed}>{t('run.failedCount', { count: run.progress.failed })}</span>}
       {run.stalled > 0 && <span className={css.runStalled}>{t('run.stalledCount', { count: run.stalled })}</span>}
-      {run.status === 'interrupted' && onResume !== undefined && (
+      {!run.executionRestricted && run.status === 'interrupted' && onResume !== undefined && (
         <button
           type="button"
           className={css.inlineAction}
@@ -147,12 +147,16 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
   sessionId: string | undefined
   t: Translate
 }) {
-  const stalled = item.stalled === true
+  const restricted = run.executionRestricted === true
+  const stalled = !restricted && item.stalled === true
+  const stateKey = restricted && item.state === 'awaiting_confirmation'
+    ? 'run.itemState.restricted'
+    : ITEM_STATE_KEY[item.state]
   return (
     <div className={`${css.itemRow} ${item.state === 'interrupted' ? css.itemRowInterrupted : ''}`}>
       <div className={css.itemMain}>
         <span className={`omt-dot omt-itemstate-${item.state}`} />
-        <span className={css.itemState}>{t(ITEM_STATE_KEY[item.state])}</span>
+        <span className={css.itemState}>{t(stateKey)}</span>
         <button
           type="button"
           className={css.itemNode}
@@ -173,12 +177,12 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
       {stalled && (
         <span className={css.stalledBadge} title={t('run.item.stalledTitle')}>{t('run.item.stalled')}</span>
       )}
-      {item.state === 'interrupted' && (
+      {!restricted && item.state === 'interrupted' && (
         <span className={css.reviewBadge} title={t('run.item.interruptedTitle')}>{t('run.item.interruptedBadge')}</span>
       )}
       {item.last_error !== undefined && <div className={css.itemError} title={item.last_error}>{item.last_error}</div>}
       <div className={css.itemActions}>
-        {canConfirmItem(item) && (
+        {!restricted && canConfirmItem(item) && (
           <>
             <button
               type="button"
@@ -196,7 +200,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
             </button>
           </>
         )}
-        {canRetryItem(item) && (
+        {!restricted && canRetryItem(item) && (
           <button
             type="button"
             className={css.inlineAction}
@@ -206,7 +210,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
             {t('run.action.retry')}
           </button>
         )}
-        {canRemoveItem(item) && (
+        {!restricted && canRemoveItem(item) && (
           <button
             type="button"
             className={css.removeAction}
@@ -248,6 +252,7 @@ function RunDetail({ detail, bindings, select, sessionId, t }: {
         {t('run.createdAt', { time: formatRelative(t, run.created_at) })}
         {run.finished_at !== undefined && ` · ${t('run.finishedAt', { time: formatRelative(t, run.finished_at) })}`}
       </div>
+      {run.executionRestricted && <div className={css.detailTimes}>{t('run.executionRestricted')}</div>}
       <div className={css.controls}>
         {runControlActions(run).map(action => (
           <button

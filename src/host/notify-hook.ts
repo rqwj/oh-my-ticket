@@ -175,7 +175,7 @@ export function createOmtRunNotifier(ctx: Context): {
         }
         return
       }
-      if (item.state === 'awaiting_confirmation') {
+      if (!event.executionRestricted && item.state === 'awaiting_confirmation') {
         enqueue(item.executor_session_id, [awaitingLine(event.run, item)], false)
       }
       return

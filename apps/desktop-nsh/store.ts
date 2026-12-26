@@ -66,6 +66,16 @@ interface RunDetail extends RunGetResult {
   allowedControls?: RunControl[]
   items: (RunItemView & { canReview?: boolean; canRetry?: boolean })[]
 }
+
+// The bridge distinguishes ordinary human review from GitHub verification.
+function reviewableItems(detail: RunDetail, homeId: string, runId: string) {
+  if (detail.executionRestricted || detail.run.runId !== runId
+    || (detail.run.homeId !== undefined && detail.run.homeId !== homeId)) return []
+  return detail.items.filter((item) =>
+    item.canReview && item.runId === runId && (item.homeId === undefined || item.homeId === homeId),
+  )
+}
+
 interface DispatchPreferences {
   defaultHarness?: string
   models?: Record<string, string>
@@ -272,9 +282,9 @@ export function createStore(call: Call) {
           tail.set({ execId, events })
         }
         if (runId && revision === token) {
-          const batch = await here<RunGetResult>('run/get', { runId }).catch(() => undefined)
+          const batch = await here<RunDetail>('run/get', { runId }).catch(() => undefined)
           if (revision === token)
-            awaiting.set({ execId, count: batch?.run.progress.awaitingConfirmation ?? 0 })
+            awaiting.set({ execId, count: batch ? reviewableItems(batch, home()!.homeId, runId).length : 0 })
         }
         break
       }
@@ -417,8 +427,15 @@ export function createStore(call: Call) {
     nodeId?: string,
   ) {
     if (action === 'approve') await here('run/report', { runId, nodeId, outcome: 'done', note: '人工确认' })
-    else if (action === 'reject') await here('node/update', { nodeId, changes: { status: 'open' } })
-    else await here('run/control', { runId, action, nodeId })
+    else if (action === 'reject') {
+      const homeId = home()!.homeId
+      const current = await here<RunDetail>('run/get', { runId })
+      if (home()?.homeId !== homeId || run()?.run.runId !== runId || current.run.runId !== runId
+        || (current.run.homeId !== undefined && current.run.homeId !== homeId)) return
+      run.set(current)
+      if (!reviewableItems(current, homeId, runId).some((item) => item.nodeId === nodeId)) return
+      await here('node/update', { nodeId, changes: { status: 'open' } })
+    } else await here('run/control', { runId, action, nodeId })
     await refresh()
   }
   async function loadHarnesses() {

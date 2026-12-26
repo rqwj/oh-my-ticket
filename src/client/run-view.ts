@@ -32,7 +32,8 @@ export type RunControlCommand = RunControlAction | 'retry' | 'remove'
  * pending; pause only while running; resume from paused/interrupted;
  * cancel from every non-terminal status.
  */
-export function runControlActions(run: Pick<RunSummary, 'status'>): readonly RunControlAction[] {
+export function runControlActions(run: Pick<RunSummary, 'status' | 'executionRestricted' | 'canCancel'>): readonly RunControlAction[] {
+  if (run.executionRestricted) return run.canCancel === true ? ['cancel'] : []
   switch (run.status) {
     case 'pending':
       return ['start', 'cancel']

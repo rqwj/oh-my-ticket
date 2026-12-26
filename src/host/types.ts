@@ -299,6 +299,7 @@ export interface ReportResult {
  */
 export interface OmtRunEvent {
   readonly kind: 'item' | 'run'
+  readonly executionRestricted?: boolean
   readonly run: OmtRun
   readonly item?: OmtRunItem
   /** Post-change membership (present when the synthesizing fetch succeeded). */
