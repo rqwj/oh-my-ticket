@@ -106,6 +106,8 @@ export function apply(ctx: ClientContextLike): void {
   // exactly one renders at a time, so switching modes mid-session swaps the
   // shell while the tree/filter state carries over. The shared inject
   // compartment below feeds both shells.
+  const archive = (id: string, sessionId?: string, expectedHomeId?: string) =>
+    controller.setArchived(id, true, sessionId, undefined, expectedHomeId)
   const overlayInject = () => {
     const run = runInject()
     return {
@@ -132,7 +134,7 @@ export function apply(ctx: ClientContextLike): void {
       loadFilters: controller.loadFilters,
       saveFilters: controller.saveFilters,
       select: controller.select,
-      archive: (id: string, sessionId?: string) => controller.setArchived(id, true, sessionId),
+      archive,
       createNode: controller.createNode,
       expandIds: controller.expandIds,
       ...run.callbacks,
@@ -187,7 +189,7 @@ export function apply(ctx: ClientContextLike): void {
             loadFilters: controller.loadFilters,
             saveFilters: controller.saveFilters,
             select: controller.select,
-            archive: (id: string, sessionId?: string) => controller.setArchived(id, true, sessionId),
+            archive,
             createNode: controller.createNode,
             expandIds: controller.expandIds,
             setPanelMode: controller.setPanelMode,

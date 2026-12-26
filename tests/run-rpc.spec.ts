@@ -18,6 +18,7 @@ import { createOmtRpcHandler } from '../src/host/rpc.ts'
 import type { ChangeHub, OmtChangeEvent, OmtService } from '../src/host/service.ts'
 import { RunningRegistry } from '../src/host/running.ts'
 import { NUDGE_BUDGET } from '../src/host/types.ts'
+import { ticketFixture } from './mocks/fixtures.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -59,7 +60,7 @@ async function storyFixture(count: number) {
 }
 
 beforeEach(async () => {
-  fixture = await createRuntimeFixture({ label: 'run-rpc' })
+  fixture = await createRuntimeFixture({ label: 'run-rpc', workspace: true })
   service = fixture.service
   hub = service.hub
   running = new RunningRegistry()
@@ -92,6 +93,7 @@ describe('run-list', () => {
     const result = await handler('run-list', { sessionId: SESSION })
     expect(result.ok).toBe(true)
     const first = result.value.runs.find((r: any) => r.id === created.run.id)
+    expect(first.homeId).toBe(fixture.globalHome.homeId)
     expect(first.title).toBe('批次A')
     expect(first.status).toBe('running')
     expect(first.active).toBe(true)
@@ -145,6 +147,7 @@ describe('run-show', () => {
 
     const result = await handler('run-show', { id: created.run.id })
     expect(result.ok).toBe(true)
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
     expect(result.value.run.config).toEqual({ stopOnFailure: true, autoContinue: true, autoVerify: false, concurrency: 1 })
     const [first, second] = result.value.items
     expect(first.node_id).toBe(tickets[0]!.id)
@@ -178,6 +181,7 @@ describe('run-control', () => {
 
     const result = await handler('run-control', { id: created.run.id, action: 'start', sessionId: SESSION })
     expect(result.ok).toBe(true)
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
     expect(result.value.run.status).toBe('running')
     const bump = events.find(event => event.run?.id === created.run.id)
     expect(bump?.run).toMatchObject({ id: created.run.id, kind: 'run' })
@@ -232,6 +236,24 @@ describe('run-control', () => {
 })
 
 describe('run-create', () => {
+  it('guards a Run creation against a workspace appearing after an empty list was displayed', async () => {
+    const { tickets } = await storyFixture(1)
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    expect(other!.id).toBe(tickets[0]!.id)
+    const listed = await handler('run-list', { sessionId: SESSION })
+    expect(listed.value).toEqual({ homeId: fixture.globalHome.homeId, runs: [] })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const args = { nodeIds: [other!.id], sessionId: SESSION }
+    const stale = await handler('run-create', { ...args, expectedHomeId: listed.value.homeId })
+    expect(stale.ok).toBe(false)
+    expect(stale.error.message).toContain('home changed')
+    expect(await service.listRuns(local)).toHaveLength(0)
+    expect(await service.listRuns(fixture.globalHome)).toHaveLength(0)
+    const created = await handler('run-create', { ...args, expectedHomeId: local.homeId })
+    expect(created.value.run.homeId).toBe(local.homeId)
+  })
+
   it('collects the subtree and skips done/archived members', async () => {
     // REWRITTEN for U7a: in_progress members join as PENDING on this daemon
     // build (no per-member state override), so addedRunning is always [] and
@@ -302,14 +324,6 @@ describe('run-create', () => {
   it('rejects members from different homes', async () => {
     // Two homes on ONE daemon (workspace fixture): ids count per home, so
     // ownership resolution must split the members and refuse the mix.
-    await fixture.stop()
-    fixture = await createRuntimeFixture({ label: 'run-rpc-ws', workspace: true })
-    service = fixture.service
-    hub = service.hub
-    events = []
-    hub.subscribe(event => events.push(event))
-    handler = createOmtRpcHandler(service, { agents, changes: hub, running })
-
     const globalStory = await storyFixture(1)
     const wsRoot = fixture.root + '/workspace'
     const wsEpic = await service.createNode(fixture.workspaceHome!, { type: 'epic', title: '本地占位' })
@@ -362,6 +376,57 @@ describe('run-confirm', () => {
     expect(snapshot.items[0]?.state).toBe('awaiting_confirmation')
     return { runId: created.run.id, ticket: tickets[0]! }
   }
+
+  it('rejects only the owning Run ticket when the workspace has a namesake but no Run', async () => {
+    const { runId, ticket } = await awaitingFixture()
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    expect(other!.id).toBe(ticket.id)
+    await service.updateNodeIn(local, { id: ticket.id, status: 'blocked' })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const result = await handler('run-confirm', { id: runId, nodeId: ticket.id, decision: 'reject', sessionId: SESSION })
+    expect(result.ok).toBe(true)
+    expect((await service.getNodeIn(local, ticket.id))?.status).toBe('blocked')
+    expect((await service.getNodeIn(fixture.globalHome, ticket.id))?.status).toBe('open')
+    expect(result.value.item.state).toBe('interrupted')
+    expect(result.value.run.homeId).toBe(fixture.globalHome.homeId)
+  })
+
+  it('refuses stale Run reads, controls and decisions after a workspace appears or disappears', async () => {
+    const { runId, ticket } = await awaitingFixture()
+    const local = fixture.workspaceHome!
+    const [other] = await ticketFixture(service, local, 1)
+    const localRun = await service.createRun(local, { nodeIds: [other!.id] })
+    expect(localRun.run.id).toBe(runId)
+    const global = await handler('run-show', { id: runId, sessionId: SESSION })
+    agentCwd.set(SESSION, fixture.root + '/workspace')
+    const payload = { id: runId, sessionId: SESSION, expectedHomeId: global.value.run.homeId }
+    const control = await handler('run-control', { ...payload, action: 'start' })
+    expect(control.ok).toBe(false)
+    expect(control.error.message).toContain('home changed')
+    expect(followups).toHaveLength(0)
+    const listed = await handler('run-list', { sessionId: SESSION })
+    expect(listed.value.runs[0].homeId).toBe(local.homeId)
+    const shown = await handler('run-show', { ...payload, expectedHomeId: listed.value.runs[0].homeId })
+    expect(shown.value.run.status).toBe('pending')
+
+    agentCwd.set(SESSION, '/nonexistent-omt-run-rpc-ws')
+    const stale = { ...payload, expectedHomeId: shown.value.run.homeId }
+    for (const [endpoint, args] of [
+      ['run-show', stale],
+      ['run-add', { ...stale, nodeIds: [ticket.id] }],
+      ['run-control', { ...stale, action: 'cancel' }],
+      ['run-confirm', { ...stale, nodeId: ticket.id, decision: 'confirm' }],
+      ['run-confirm', { ...stale, nodeId: ticket.id, decision: 'reject' }],
+    ] as const) {
+      const result = await handler(endpoint, args)
+      expect(result.ok).toBe(false)
+      expect(result.error.message).toContain('home changed')
+    }
+    const unchanged = await service.fetchRun(fixture.globalHome, runId)
+    expect(unchanged.run.status).toBe('running')
+    expect(unchanged.items[0]?.state).toBe('awaiting_confirmation')
+  })
 
   it('confirm lands item done and ticket done, clearing the running mark', async () => {
     const { runId, ticket } = await awaitingFixture()
@@ -443,6 +508,7 @@ describe('get run memberships (TICKET-0068 ticket detail run links)', () => {
     expect(result.value.runs).toHaveLength(1)
     expect(result.value.runs[0]).toMatchObject({
       id: active.run.id,
+      homeId: fixture.globalHome.homeId,
       title: '进行中的批次',
       status: 'pending',
       itemState: 'pending',

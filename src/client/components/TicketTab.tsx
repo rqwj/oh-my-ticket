@@ -9,7 +9,7 @@ import type { PanelMode } from '../controller.ts'
 import type { ActiveInfo, TreeState } from '../store.ts'
 import type { SavedFilters } from '../saved-filters.ts'
 import type { Translate } from '../locales.ts'
-import { TicketPanel, type Selector } from './TicketPanel.tsx'
+import { TicketPanel, type Selector, type TicketPanelProps } from './TicketPanel.tsx'
 import type { RunBindings } from './RunsView.tsx'
 import css from './TicketTab.module.css'
 
@@ -24,9 +24,9 @@ export interface TicketTabProps extends RunBindings {
   readonly reindex: (sessionId?: string) => void
   readonly loadFilters: (sessionId?: string) => Promise<SavedFilters>
   readonly saveFilters: (sessionId: string | undefined, filters: SavedFilters) => Promise<void>
-  readonly select: (id: string, sessionId?: string) => void
-  readonly archive: (id: string, sessionId?: string) => void
-  readonly createNode: import('./TicketPanel.tsx').TicketPanelProps['createNode']
+  readonly select: TicketPanelProps['select']
+  readonly archive: TicketPanelProps['archive']
+  readonly createNode: TicketPanelProps['createNode']
   readonly expandIds: (ids: readonly string[]) => void
   /** Pop-out seats: switch the overlay to float mode and open it. */
   readonly setPanelMode: (mode: PanelMode) => void

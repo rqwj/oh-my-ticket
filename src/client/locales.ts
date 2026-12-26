@@ -83,7 +83,7 @@ export const zh = {
   'doc.execute': '执行',
   'doc.executeTitle': '在对话框中引用并提交执行',
   'doc.executionRestricted': '此工单限制普通执行。请在 OMT 桌面或 CLI 中核对 GitHub 派工和父项。',
-  'doc.executeFailed': '执行未确认。请刷新工单并核对会话后重试。',
+  'doc.executeFailed': '执行未确认，消息可能已提交。请先查看会话和工单状态，确认没有重复执行的风险后再重试。',
   'doc.executeArchived': '已归档节点不可执行',
   'doc.globalRunUnavailable': '全局节点暂不支持会话内执行或加入 run',
   'doc.locked': '执行中，完成后可操作',
@@ -175,6 +175,7 @@ export const zh = {
   'show.empty': '（无内容）',
 
   'serialize.sessionChanged': '请回到原会话，确认引用 {ref} 后再发送。',
+  'serialize.unverified': '无法确认 {ref} 所属的工单库。请删除引用并重新选择工单。',
   'serialize.failed': '无法序列化 ticket 引用 {ref}: {message}',
   'serialize.parentLine': '父节点: {id} {title}',
   'serialize.parentRoot': '父节点: （根节点）',
@@ -304,7 +305,7 @@ export const en: Record<OmtKey, string> = {
   'doc.execute': 'Execute',
   'doc.executeTitle': 'Reference in the composer and submit to execute',
   'doc.executionRestricted': 'Standard execution is restricted. Check GitHub dispatch and the parent ticket in OMT Desktop or the CLI.',
-  'doc.executeFailed': 'Execution was not confirmed. Refresh the ticket and check the session before retrying.',
+  'doc.executeFailed': 'Execution is unconfirmed. The message may already have been sent. Check the conversation and ticket before retrying.',
   'doc.executeArchived': 'Archived nodes cannot be executed',
   'doc.globalRunUnavailable': 'Global nodes cannot be executed or joined to runs from a workspace session yet',
   'doc.locked': 'Running; available when it finishes',
@@ -396,6 +397,7 @@ export const en: Record<OmtKey, string> = {
   'show.empty': '(No content)',
 
   'serialize.sessionChanged': 'Return to the session and check {ref} before sending.',
+  'serialize.unverified': 'Could not verify the ticket library for {ref}. Remove the reference and select the ticket again.',
   'serialize.failed': 'Failed to serialize ticket reference {ref}: {message}',
   'serialize.parentLine': 'Parent: {id} {title}',
   'serialize.parentRoot': 'Parent: (root)',

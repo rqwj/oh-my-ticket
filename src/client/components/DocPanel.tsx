@@ -30,18 +30,18 @@ export interface DocPanelProps extends RunBindings {
   readonly sessionId?: string
   /** Composer actions from the session kit (used by the Execute button). */
   readonly inputActions?: InputActionsLike
-  /** Execute RPC: in_progress + running mark + broadcast (instant refresh). */
-  readonly executeTicket: (id: string, sessionId?: string) => Promise<boolean>
+  /** The controller calls submit synchronously only for an acknowledged, current claim. */
+  readonly executeTicket: (id: string, sessionId: string, expectedHomeId: string | undefined, submit: () => boolean) => Promise<boolean>
   readonly useDoc: Selector<DocState>
   readonly closeDoc: () => void
-  readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly setArchived: (id: string, archived: boolean, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly rename: (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly setPriority: (id: string, priority: number, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly appendNote: (id: string, text: string, sessionId?: string, scope?: 'workspace' | 'global') => void
-  readonly saveBody: (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global') => Promise<void>
+  readonly setStatus: (id: string, status: OmtTreeNode['status'], sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly setArchived: (id: string, archived: boolean, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly rename: (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly setPriority: (id: string, priority: number, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly appendNote: (id: string, text: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
+  readonly saveBody: (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => Promise<void>
   readonly setBodyEditing: (editing: boolean) => void
-  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global') => void
+  readonly select: (id: string, sessionId?: string, scope?: 'workspace' | 'global', expectedHomeId?: string) => void
   /** NOT_FOUND cleanup: unpin + drop from related + close. */
   readonly forget: (id: string, sessionId?: string) => void
   /** Framework-injected translate seat (registration declares locale: NS). */
@@ -121,7 +121,7 @@ export function DocPanel(props: DocPanelProps) {
   const sessionId = doc.sessionId ?? props.sessionId
   // Reuse drafts only for exactly the same document. IDs repeat across homes.
   const identity = doc.status === 'ready'
-    ? JSON.stringify([sessionId, doc.data.home, doc.data.scope, doc.data.node.id])
+    ? JSON.stringify([sessionId, doc.data.homeId, doc.data.home, doc.data.scope, doc.data.node.id])
     : doc.status
   return <DocumentContent key={identity} {...props} sessionId={sessionId} doc={doc} />
 }
@@ -182,7 +182,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           <div className={css.errorTitle}>{notFound ? t('doc.notFound') : t('doc.loadFailed')}</div>
           <div className={css.errorDetail}>{doc.message}</div>
           <div className={css.errorActions}>
-            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId, doc.scope)}>
+            <button type="button" className={css.action} onClick={() => props.select(doc.id, props.sessionId, doc.scope, doc.homeId)}>
               {t('doc.retry')}
             </button>
             {notFound && (
@@ -219,7 +219,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           value={node.status}
           disabled={node.archived}
           title={node.archived ? t('doc.statusReadonly') : undefined}
-          onChange={event => props.setStatus(node.id, event.target.value as OmtTreeNode['status'], props.sessionId, doc.data.scope)}
+          onChange={event => props.setStatus(node.id, event.target.value as OmtTreeNode['status'], props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {STATUS_OPTIONS.map(option => (
             <option key={option.value} value={option.value}>{option.icon} {t(STATUS_KEY[option.value])}</option>
@@ -230,7 +230,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           value={node.priority}
           disabled={node.archived}
           title={t('priority.selectTitle')}
-          onChange={event => props.setPriority(node.id, Number(event.target.value), props.sessionId, doc.data.scope)}
+          onChange={event => props.setPriority(node.id, Number(event.target.value), props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {[0, 1, 2, 3].map(p => (
             <option key={p} value={p}>{priorityOptionLabel(t, p)}</option>
@@ -247,7 +247,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           autoFocus
           onKeyDown={event => {
             if (event.key === 'Enter') {
-              props.rename(node.id, event.currentTarget.value, props.sessionId, doc.data.scope)
+              props.rename(node.id, event.currentTarget.value, props.sessionId, doc.data.scope, doc.data.homeId)
               setEditingTitle(false)
             }
             if (event.key === 'Escape') setEditingTitle(false)
@@ -286,7 +286,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
             {ancestors.map((item, index) => (
               <span key={item.id}>
                 {index > 0 ? <span aria-hidden> › </span> : null}
-                <RelationChip node={item} onSelect={id => props.select(id, props.sessionId, doc.data.scope)} t={t} />
+                <RelationChip node={item} onSelect={id => props.select(id, props.sessionId, doc.data.scope, doc.data.homeId)} t={t} />
               </span>
             ))}
           </div>
@@ -296,7 +296,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
         <div className={css.relation}>
           <span className={css.relationLabel}>{t('doc.children')}</span>
           <div className={css.chipRow}>
-            {children.map(child => <RelationChip key={child.id} node={child} onSelect={id => props.select(id, props.sessionId, doc.data.scope)} t={t} />)}
+            {children.map(child => <RelationChip key={child.id} node={child} onSelect={id => props.select(id, props.sessionId, doc.data.scope, doc.data.homeId)} t={t} />)}
           </div>
         </div>
       )}
@@ -305,7 +305,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           <span className={css.relationLabel}>{t('doc.runs')}</span>
           <div className={css.chipRow}>
             {doc.data.runs.map(link => (
-              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId)} t={t} />
+              <RunLinkChip key={link.id} link={link} blockedReason={blockedReason} onOpen={id => props.showRunInPanel(id, props.sessionId, link.homeId)} t={t} />
             ))}
           </div>
         </div>
@@ -326,15 +326,14 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
             claim.current = request
             setExecution('pending')
             try {
-              const accepted = await props.executeTicket(node.id, sessionId)
-              if (claim.current !== request) return
-              if (!accepted) {
-                setExecution('failed')
-                return
-              }
-              inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
-              inputActions.submit()
-              setExecution('idle')
+              const accepted = await props.executeTicket(node.id, sessionId, doc.data.homeId, () => {
+                if (claim.current !== request) return false
+                inputActions.setDraft(`@${node.id} ${t('doc.executeDraft')}`)
+                if (claim.current !== request) return false
+                inputActions.submit()
+                return true
+              })
+              if (claim.current === request) setExecution(accepted ? 'idle' : 'failed')
             } catch {
               if (claim.current === request) setExecution('failed')
             } finally {
@@ -349,7 +348,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           className={css.action}
           disabled={node.archived || blockedReason !== undefined}
           title={blockedReason ?? (node.archived ? t('run.joinArchived') : t('run.joinTitle'))}
-          onClick={() => props.joinRun(node.id, props.sessionId)}
+          onClick={() => props.joinRun(node.id, props.sessionId, doc.data.homeId)}
         >
           {t('run.join')}
         </button>
@@ -358,7 +357,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           className={css.action}
           disabled={!node.archived && doc.data.running !== undefined}
           title={!node.archived && doc.data.running !== undefined ? lockReason : undefined}
-          onClick={() => props.setArchived(node.id, !node.archived, props.sessionId, doc.data.scope)}
+          onClick={() => props.setArchived(node.id, !node.archived, props.sessionId, doc.data.scope, doc.data.homeId)}
         >
           {node.archived ? t('doc.restore') : t('doc.archive')}
         </button>
@@ -379,13 +378,13 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
       <div className={css.bodyScroll}>
         {editingBody && !locked ? (
           <>
-            <textarea className={css.appendInput} value={bodyDraft} rows={12} onChange={event => setBodyDraft(event.target.value)} />
+            <textarea className={css.appendInput} value={bodyDraft} rows={12} disabled={bodySavePending} onChange={event => setBodyDraft(event.target.value)} />
             <div className={css.actions}>
               <button type="button" className={css.actionPrimary} disabled={bodySavePending} onClick={() => {
                 const requestId = ++bodySaveRequestRef.current
                 setBodySavePending(true)
                 setBodySaveError('')
-                void props.saveBody(node.id, bodyDraft, node.revision, props.sessionId, doc.data.scope).then(() => {
+                void props.saveBody(node.id, bodyDraft, node.revision, props.sessionId, doc.data.scope, doc.data.homeId).then(() => {
                   if (requestId !== bodySaveRequestRef.current) return
                   setEditingBody(false)
                   setBodyDraft('')
@@ -437,7 +436,7 @@ function DocumentContent(props: DocPanelProps & { doc: Exclude<DocState, { statu
           title={appendBlockReason}
           onClick={() => {
             if (appendDisabled) return
-            props.appendNote(node.id, draft, props.sessionId, doc.data.scope)
+            props.appendNote(node.id, draft, props.sessionId, doc.data.scope, doc.data.homeId)
             setDraft('')
           }}
         >

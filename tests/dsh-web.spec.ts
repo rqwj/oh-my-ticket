@@ -5,8 +5,14 @@ import { omtWebRpc } from '../src/client/web-rpc.ts'
 import { registerOmtRpc } from '../src/host/rpc.ts'
 import { registerOmtEvents } from '../src/host/events.ts'
 import { ChangeHub } from '../src/host/service.ts'
+import type { OmtTreeNode } from '../src/host/types.ts'
 
 type Send = (request: Request, peer?: HostConnectionService['browserPeer']) => Promise<Response>
+
+const rootEpic: OmtTreeNode = {
+  id: 'EPIC-0001', type: 'epic', title: 'Web', status: 'open', archived: false, priority: 0,
+  path: 'tickets/EPIC-0001-web/epic.md', created_at: '2026-01-01', updated_at: '2026-01-01', children: [],
+}
 
 async function withWebProfile(run: (send: Send, tree: ReturnType<typeof vi.fn>, stop: () => Promise<void>) => Promise<void>) {
   const root = new Context()
@@ -19,7 +25,7 @@ async function withWebProfile(run: (send: Send, tree: ReturnType<typeof vi.fn>, 
     // inject it. A mock of rpc.handle would hide this Cordis receiver boundary.
     let connection!: HostConnectionService
     await root.plugin(ctx => { connection = new HostConnectionService(ctx, [], {} as never) })
-    const tree = vi.fn().mockResolvedValue(['ok'])
+    const tree = vi.fn().mockResolvedValue([rootEpic])
     const service = { homeFor: async () => ({ homeId: 'home' }), tree }
     const plugin = await root.plugin(Object.assign((ctx: Context) => {
       registerOmtRpc(ctx, service as never)
@@ -56,7 +62,9 @@ it('routes the browser RPC and event stream through the injected DSH connection 
         return reply.result
       },
     })
-    expect(await client.call('/omt', 'tree', {}, abort.signal)).toEqual({ ok: true, value: ['ok'] })
+    expect(await client.call('/omt', 'tree', {}, abort.signal)).toEqual({
+      ok: true, value: [{ ...rootEpic, homeId: 'home' }],
+    })
     expect(tree).toHaveBeenCalledTimes(1)
     const stream = await send(events())
     expect(stream.headers.get('content-type')).toContain('text/event-stream')

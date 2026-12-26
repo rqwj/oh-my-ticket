@@ -4,7 +4,7 @@
  *
  *  1. 未收尾提醒 — the session's RunningRegistry still lists running tickets
  *     → one followup reminding to omt_update 收尾/说明进度. Debounced once per
- *     (session, ticket) in memory (execution state is transient by nature, so
+ *     (session, home, ticket) in memory (execution state is transient by nature, so
  *     the reminder log is too — a host restart simply re-allows reminders).
  *  2. run 续跑 nudge — the session executes a RUNNING, autoContinue run with
  *     a pending item → followup 「继续下一项」. Paused runs are never nudged
@@ -96,9 +96,9 @@ export function registerOmtIdleHook(ctx: Context, service: OmtService, running: 
   const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms))
   const clearTimer = options.clearTimer ?? ((handle: unknown) => { clearTimeout(handle as Parameters<typeof clearTimeout>[0]) })
 
-  /** Once-per-(session, ticket) reminder log (in-memory; see module doc). */
-  const reminded = new Set<string>()
-  /** Armed backoff timers, keyed `${runId}:${nodeId}` (latest wins). */
+  /** Each session remembers the home-qualified tickets it has seen. */
+  const reminded = new Map<string, Set<string>>()
+  /** One timer per (home, run, node), latest wins. */
   const timers = new Map<string, unknown>()
 
   const warn = (message: string, error: unknown): void => {
@@ -112,13 +112,13 @@ export function registerOmtIdleHook(ctx: Context, service: OmtService, running: 
   const recordNudge = async (home: HomeRef, runId: string, nodeId: string): Promise<OmtRunItem> =>
     service.recordItemNudge(home, runId, nodeId, new Date(now()).toISOString())
 
-  const armBackoff = (agent: AgentLike, runId: string, nodeId: string, waitMs: number): void => {
-    const key = `${runId}:${nodeId}`
+  const armBackoff = (agent: AgentLike, homeId: string, runId: string, nodeId: string, waitMs: number): void => {
+    const key = `${homeId}:${runId}:${nodeId}`
     const existing = timers.get(key)
     if (existing !== undefined) clearTimer(existing)
     const handle = setTimer(() => {
       timers.delete(key)
-      void onBackoffTimer(agent, runId, nodeId).catch((error: unknown) => warn('backoff timer failed', error))
+      void onBackoffTimer(agent, homeId, runId, nodeId).catch((error: unknown) => warn('backoff timer failed', error))
     }, waitMs)
     // Never keep the host process alive for a nudge.
     ;(handle as { unref?: () => void }).unref?.()
@@ -134,7 +134,7 @@ export function registerOmtIdleHook(ctx: Context, service: OmtService, running: 
     const decision = nudgeDecision(item, now(), baseMs)
     if (decision.kind === 'stalled') return undefined
     if (decision.kind === 'backoff') {
-      armBackoff(agent, run.id, item.node_id, decision.waitMs)
+      armBackoff(agent, home.homeId, run.id, item.node_id, decision.waitMs)
       return undefined
     }
     await recordNudge(home, run.id, item.node_id)
@@ -142,51 +142,48 @@ export function registerOmtIdleHook(ctx: Context, service: OmtService, running: 
   }
 
   /** Timer path: revalidate everything before spending budget. */
-  const onBackoffTimer = async (agent: AgentLike, runId: string, nodeId: string): Promise<void> => {
+  const onBackoffTimer = async (agent: AgentLike, homeId: string, runId: string, nodeId: string): Promise<void> => {
     // Not idle anymore → drop; the next idle event re-evaluates from scratch.
     if (agent.status !== 'idle') return
-    const home = await service.homeFor(agent.session.header.cwd)
-    let run: OmtRun | undefined
-    try {
-      run = (await service.fetchRun(home, runId)).run
-    } catch {
-      return
-    }
+    const cwd = agent.session.header.cwd
+    const home = await service.homeFor(cwd)
+    if (home.homeId !== homeId) return
+    const snapshot = await service.fetchRun(home, runId).catch(() => undefined)
+    if (snapshot === undefined || agent.session.header.cwd !== cwd) return
+    const { run, items } = snapshot
     if (run.status !== 'running' || !run.config.autoContinue) return
-    const item = (await service.fetchRun(home, runId)).items.find(entry => entry.node_id === nodeId)
+    const item = items.find(entry => entry.node_id === nodeId)
     if (item === undefined || item.state !== 'pending') return
     const text = await applyNudgeDecision(agent, home, run, item)
-    if (text !== undefined) followup(agent, text)
+    if (text !== undefined && agent.session.header.cwd === cwd) followup(agent, text)
   }
 
   const onIdle = async (agent: AgentLike): Promise<void> => {
     const sessionId = agent.id
     const lines: string[] = []
 
-    // 1. 未收尾提醒 — once per (session, ticket); keys are pruned once the
-    // ticket leaves the running registry so the set stays bounded.
-    const runningEntries = running.forSession(sessionId)
-    const activeKeys = new Set(runningEntries.map(({ id }) => `${sessionId}:${id}`))
-    for (const key of reminded) {
-      if (key.startsWith(`${sessionId}:`) && !activeKeys.has(key)) reminded.delete(key)
+    // 1. 未收尾提醒 — drop keys when tickets leave the running registry.
+    const previous = reminded.get(sessionId)
+    const active = new Set<string>()
+    for (const { id, homeId } of running.forSession(sessionId)) {
+      const key = JSON.stringify([homeId, id])
+      active.add(key)
+      if (!previous?.has(key)) lines.push(reminderLine(id))
     }
-    for (const { id } of runningEntries) {
-      const key = `${sessionId}:${id}`
-      if (reminded.has(key)) continue
-      reminded.add(key)
-      lines.push(reminderLine(id))
-    }
+    if (active.size > 0) reminded.set(sessionId, active)
+    else reminded.delete(sessionId)
 
     // 2. run 续跑 nudge — running runs only (paused excluded inside
     // continuationCandidates), autoContinue honored, budget enforced.
-    const home = await service.homeFor(agent.session.header.cwd)
-    for (const { run, item } of await service.continuationCandidates(sessionId, agent.session.header.cwd)) {
+    const cwd = agent.session.header.cwd
+    for (const { home, run, item } of await service.continuationCandidates(sessionId, cwd)) {
+      if (agent.session.header.cwd !== cwd) return
       const text = await applyNudgeDecision(agent, home, run, item)
       if (text !== undefined) lines.push(text)
     }
 
     // One merged followup per idle event (TICKET-0065 owns further merging).
-    if (lines.length > 0) followup(agent, lines.join('\n'))
+    if (lines.length > 0 && agent.session.header.cwd === cwd) followup(agent, lines.join('\n'))
   }
 
   const events = ctx as unknown as AgentStatusEvents

@@ -3,10 +3,13 @@
  * candidate mapping, pick → ReferenceInsert, lexicon caching, and codec
  * serialization (including failure blocking the send).
  */
-import { describe, expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import {
   createTicketSource,
   OMT_REF_SOURCE,
+  parseTicketRef,
+  type InputTriggerCandidate,
+  type InputTriggerSource,
   type RpcResultLike,
 } from '../src/client/trigger/source.ts'
 import { zh, type Translate } from '../src/client/locales.ts'
@@ -39,7 +42,7 @@ const SEARCH_OK: RpcResultLike = {
   ],
 }
 
-const GET_OK: RpcResultLike = {
+const GET_OK = {
   ok: true,
   value: {
     node: { id: 'TICKET-0001', type: 'ticket', title: '登录接口', status: 'in_progress', path: 'tickets/x/ticket.md' },
@@ -47,6 +50,15 @@ const GET_OK: RpcResultLike = {
     children: [{ id: 'SUBTICKET-0001', type: 'subticket', title: '参数校验', status: 'open' }],
     body: '## 描述\n\n支持 OAuth 授权码模式\n\n<!-- omt:children -->\n## 子节点\n\n- x\n<!-- /omt:children -->\n',
   },
+} satisfies RpcResultLike
+
+function pick(source: InputTriggerSource, candidate: InputTriggerCandidate) {
+  const outcome = source.onPick({
+    candidate, session: SESSION, position: 'inline', via: 'menu',
+    span: { start: 0, end: 1, draftRev: 0 },
+  })
+  if (typeof outcome !== 'object' || !('insert' in outcome)) throw new Error('missing reference')
+  return outcome.insert
 }
 
 it('candidates maps search results and caches the lexicon', async () => {
@@ -139,6 +151,68 @@ it('serializes in the staged session even when another session searched for the 
   expect(rpc.calls.at(-1)?.payload.sessionId).toBe(SESSION.sessionId)
 })
 
+it('pins the picked home across a new search, replacement and draft restore in the same session', async () => {
+  const id = 'TICKET-0001'
+  const original = 'h_global,@%1'
+  let homeId = original
+  const rpc = stubRpc({
+    search: () => ({ ok: true, value: [{ ...GET_OK.value.node, title: homeId === original ? '旧票' : '新票', homeId }] }),
+    get: () => ({ ok: true, value: { ...GET_OK.value, homeId } }),
+  })
+  const serialized = vi.fn()
+  const makeSource = () => createTicketSource(rpc, serialized, t, () => SESSION.sessionId)
+  const source = makeSource()
+  const request = { query: '', position: 'inline' as const, signal: new AbortController().signal }
+  const [first] = await source.candidates(SESSION, request)
+  const draft = pick(source, first!)
+  expect(first).toMatchObject({ name: id, value: draft.ref })
+  expect(draft).toMatchObject({ label: `${id} 旧票`, clipboardText: `@${id}` })
+  expect(draft.ref).not.toContain(',')
+  expect(draft.ref).not.toContain(GET_OK.value.node.path)
+  expect(parseTicketRef(draft.ref)).toEqual({ id, homeId: original })
+  expect(source.codec!.clipboardText(draft.ref)).toBe(`@${id}`)
+
+  homeId = 'h_workspace'
+  const [replacement] = await source.candidates(SESSION, request)
+  const latePick = pick(source, first!)
+  expect(latePick.ref).toBe(draft.ref)
+  expect(latePick.label).not.toContain('新票')
+  const restored = makeSource()
+  await expect(restored.codec!.serialize(draft.ref, request.signal)).rejects.toThrow('重新选择')
+  expect(rpc.calls.at(-1)).toEqual({ endpoint: 'get', payload: { sessionId: SESSION.sessionId, id, expectedHomeId: original } })
+  expect(serialized).not.toHaveBeenCalled()
+
+  const next = pick(source, replacement!)
+  expect(next.ref).not.toBe(draft.ref)
+  const text = await restored.codec!.serialize(next.ref, request.signal)
+  expect(text).toContain(`<omt-ticket id="${id}"`)
+  expect(text).not.toContain(homeId)
+  expect(serialized).toHaveBeenCalledOnce()
+})
+
+it('asks for a new pick on host rejection, missing owner, wrong node or an unbound legacy draft on a modern host', async () => {
+  const id = 'TICKET-0001'
+  const candidate = { ...GET_OK.value.node, homeId: 'h_one' }
+  const signal = new AbortController().signal
+  const serialized = vi.fn()
+  let get: RpcResultLike = { ok: false, error: { message: 'INVALID_INPUT: home changed' } }
+  const rpc = stubRpc({ search: { ok: true, value: [candidate] }, get: () => get })
+  const source = createTicketSource(rpc, serialized, t, () => SESSION.sessionId)
+  const [result] = await source.candidates(SESSION, { query: '', position: 'inline', signal })
+  const { ref } = pick(source, result!)
+  await expect(source.codec!.serialize(ref, signal)).rejects.toThrow('重新选择')
+  get = GET_OK
+  await expect(source.codec!.serialize(ref, signal)).rejects.toThrow('重新选择')
+  get = { ok: true, value: { ...GET_OK.value, homeId: candidate.homeId, node: { ...candidate, id: 'TICKET-0002' } } }
+  await expect(source.codec!.serialize(ref, signal)).rejects.toThrow('重新选择')
+  get = { ok: true, value: { ...GET_OK.value, homeId: candidate.homeId } }
+  await expect(source.codec!.serialize(id, signal)).rejects.toThrow('重新选择')
+  const count = rpc.calls.length
+  await expect(source.codec!.serialize(`${id}@%broken`, signal)).rejects.toThrow('重新选择')
+  expect(rpc.calls).toHaveLength(count)
+  expect(serialized).not.toHaveBeenCalled()
+})
+
 it('blocks serialization without a staged session or when the user switches during the read', async () => {
   const rpc = stubRpc({ get: GET_OK })
   let session: string | undefined
@@ -167,8 +241,7 @@ it('codec serializes a reference into model-readable ticket content', async () =
 })
 
 it('blocks a restricted reference before reading the body into a message or recording a relation', async () => {
-  if (!GET_OK.ok) throw new Error('invalid fixture')
-  const get = { ok: true as const, value: { ...GET_OK.value as object, executionRestricted: true } }
+  const get = { ok: true as const, value: { ...GET_OK.value, executionRestricted: true } }
   const serialized: Array<string | undefined> = []
   const source = createTicketSource(stubRpc({ get }), sessionId => serialized.push(sessionId), t, () => SESSION.sessionId)
   await expect(source.codec!.serialize('TICKET-0001', new AbortController().signal))

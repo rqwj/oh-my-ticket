@@ -36,6 +36,7 @@ export function runFixture(id: string, status: RunSummary['status'], options: Ru
   const { title = `Run ${id}`, createdAt = '2026-08-19T09:00:00.000Z', progress: progressOverrides, ...overrides } = options
   return {
     id,
+    homeId: 'run-home',
     title,
     status,
     active: ['pending', 'running', 'paused'].includes(status),

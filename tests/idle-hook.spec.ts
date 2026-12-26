@@ -7,6 +7,7 @@
  * exhaustion → stalled marker, retry budget reset, and loop prevention.
  * U7a: runs against a REAL omt-daemon through the runtime fixture.
  */
+import { dirname } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerOmtIdleHook } from '../src/host/idle-hook.ts'
 import { RunningRegistry } from '../src/host/running.ts'
@@ -106,16 +107,16 @@ async function waitForCount(min: number): Promise<void> {
 }
 
 /** Two-ticket run, started, first item claimed+reported done by `sessionId`. */
-async function runFixture(sessionId: string, config?: Partial<RunConfig>): Promise<{ run: OmtRun; ticketIds: string[] }> {
-  const tickets = await ticketFixture(service, globalHome, 2)
+async function runFixture(sessionId: string, config?: Partial<RunConfig>, home = globalHome): Promise<{ run: OmtRun; ticketIds: string[] }> {
+  const tickets = await ticketFixture(service, home, 2)
   const ticketIds = tickets.map(ticket => ticket.id)
-  const created = await service.createRun(globalHome, {
+  const created = await service.createRun(home, {
     nodeIds: ticketIds,
     ...(config !== undefined ? { config } : {}),
   })
-  await service.controlRun(globalHome, created.run.id, 'start')
-  await service.claimItem(globalHome, created.run.id, sessionId)
-  await service.reportItem(globalHome, created.run.id, ticketIds[0]!, 'done')
+  await service.controlRun(home, created.run.id, 'start')
+  await service.claimItem(home, created.run.id, sessionId)
+  await service.reportItem(home, created.run.id, ticketIds[0]!, 'done')
   return { run: created.run, ticketIds }
 }
 
@@ -124,7 +125,7 @@ async function itemOf(runId: string, nodeId: string): Promise<OmtRunItem> {
 }
 
 beforeEach(async () => {
-  fixture = await createRuntimeFixture({ label: 'idle-hook' })
+  fixture = await createRuntimeFixture({ label: 'idle-hook', workspace: true })
   service = fixture.service
   globalHome = fixture.globalHome
   running = new RunningRegistry()
@@ -161,6 +162,21 @@ afterEach(async () => {
 })
 
 describe('未收尾提醒', () => {
+  it('reminds the same session again for a different home with the same ticket number', async () => {
+    const agent = fakeAgent('s1')
+    const local = fixture.workspaceHome!
+    running.start('TICKET-0042', agent.id, 'global', {}, globalHome.homeId)
+    emitIdle(agent)
+    expect(await messageCount()).toBe(1)
+
+    running.stop('TICKET-0042', globalHome.homeId)
+    agent.session.header.cwd = dirname(local.path)
+    running.start('TICKET-0042', agent.id, 'local', {}, local.homeId)
+    emitIdle(agent)
+    await waitForCount(2)
+    expect(texts()[1]).toContain('TICKET-0042')
+  })
+
   it('reminds once when a running ticket is still open at idle', async () => {
     running.start('TICKET-0042', 's1', 'demo 的会话')
     const agent = fakeAgent('s1')
@@ -258,6 +274,50 @@ describe('run 续跑 nudge', () => {
 })
 
 describe('nudge 预算与退避', () => {
+  it('isolates the budget, backoff timer and retry for identical run items in different homes', async () => {
+    const local = fixture.workspaceHome!
+    const first = fakeAgent('global-session')
+    const second = fakeAgent('local-session')
+    second.session.header.cwd = dirname(local.path)
+    const { run, ticketIds } = await runFixture(first.id)
+    const other = await runFixture(second.id, undefined, local)
+    expect(other.run.id).toBe(run.id)
+    expect(other.ticketIds).toEqual(ticketIds)
+    const nodeId = ticketIds[1]!
+
+    emitIdle(first)
+    expect(await messageCount()).toBe(1)
+    expect((await requireItem(service, local, run.id, nodeId)).nudge_count).toBe(0)
+    emitIdle(second)
+    await waitForCount(2)
+    expect((await requireItem(service, local, run.id, nodeId)).nudge_count).toBe(1)
+    emitIdle(first)
+    emitIdle(second)
+    await waitFor(() => scheduled.length === 2)
+    expect(scheduled.filter(entry => !entry.cleared)).toHaveLength(2)
+
+    await service.controlRun(globalHome, run.id, 'retry', nodeId)
+    expect((await itemOf(run.id, nodeId)).nudge_count).toBe(0)
+    expect((await requireItem(service, local, run.id, nodeId)).nudge_count).toBe(1)
+  })
+
+  it('drops an armed timer after the session switches to another home with matching IDs', async () => {
+    const local = fixture.workspaceHome!
+    const agent = fakeAgent('s1')
+    const { run, ticketIds } = await runFixture(agent.id)
+    await runFixture(agent.id, undefined, local)
+    emitIdle(agent)
+    expect(await messageCount()).toBe(1)
+    emitIdle(agent)
+    await waitFor(() => scheduled.length === 1)
+    agent.session.header.cwd = dirname(local.path)
+    nowMs += BACKOFF_BASE_MS
+    fireLastTimer()
+    await settle()
+    expect(texts()).toHaveLength(1)
+    expect((await requireItem(service, local, run.id, ticketIds[1]!)).nudge_count).toBe(0)
+  })
+
   it('backs off exponentially between nudges and stalls when the budget is exhausted', async () => {
     const { run, ticketIds } = await runFixture('s1')
     const agent = fakeAgent('s1')

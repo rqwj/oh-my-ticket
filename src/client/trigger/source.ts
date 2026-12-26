@@ -22,6 +22,8 @@ export interface ClientSessionContext {
 /** One menu candidate (display data). */
 export interface InputTriggerCandidate {
   readonly name: string
+  /** Opaque source-owned payload returned unchanged on pick. */
+  readonly value?: string
   readonly description?: string
   readonly icon?: string
   readonly hint?: string
@@ -90,7 +92,12 @@ export interface RpcCaller {
 
 export type RpcResultLike = { ok: true; value: unknown } | { ok: false; error: { message: string } }
 
+interface SearchResult extends NodeSummary {
+  readonly homeId?: string
+}
+
 interface GetResult {
+  readonly homeId?: string
   readonly executionRestricted?: boolean
   readonly node: { id: string; type: NodeSummary['type']; title: string; status: NodeSummary['status']; archived: boolean; priority: number; path: string }
   readonly parent?: NodeSummary
@@ -105,6 +112,25 @@ const CHANNEL = '/omt'
  * via `roster.all().find(s => s.name === occurrence.source)`.
  */
 export const OMT_REF_SOURCE = 'ticket'
+
+// Node ids are local to a home. Bind the draft to the search result itself,
+// never to the last search in this session. Escape the opaque owner so the
+// reference bar can still batch refs using a comma-separated key.
+function ticketRef({ id, homeId }: SearchResult): string {
+  return homeId === undefined ? id : `${id}@${encodeURIComponent(homeId)}`
+}
+
+export function parseTicketRef(ref: string): { id: string; homeId?: string } {
+  const separator = ref.indexOf('@')
+  if (separator === -1) return { id: ref } // legacy draft
+  const id = ref.slice(0, separator)
+  try {
+    return { id, homeId: decodeURIComponent(ref.slice(separator + 1)) }
+  } catch {
+    // A damaged reference must never degrade to an unbound legacy lookup.
+    return { id, homeId: '' }
+  }
+}
 
 const CHILDREN_BEGIN = '<!-- omt:children -->'
 const CHILDREN_END = '<!-- /omt:children -->'
@@ -157,14 +183,14 @@ export function createTicketSource(
   // Per-session id roll backing the synchronous lexicon hook (chip
   // decoration); refreshed on warm and after every candidates fetch.
   const lexiconCache = new Map<string, readonly string[]>()
-  // Session → id → title, refreshed on each candidates fetch so the
+  // Session → ref → title, refreshed on each candidates fetch so the
   // chip's hover tooltip (title={label}) shows the full ticket name.
   const titles = new Map<string, Map<string, string>>()
 
-  const fetchCandidates = async (sessionId: string, query: string, signal: AbortSignal): Promise<readonly NodeSummary[]> => {
+  const fetchCandidates = async (sessionId: string, query: string, signal: AbortSignal): Promise<readonly SearchResult[]> => {
     const result = await rpc.call(CHANNEL, 'search', { sessionId, query, limit: 20 }, signal)
     if (!result.ok) return []
-    return result.value as readonly NodeSummary[]
+    return result.value as readonly SearchResult[]
   }
 
   return {
@@ -176,13 +202,14 @@ export function createTicketSource(
     async candidates(session: ClientSessionContext, req: CandidateRequest): Promise<readonly InputTriggerCandidate[]> {
       const nodes = await fetchCandidates(session.sessionId, req.query, req.signal)
       lexiconCache.set(session.sessionId, nodes.map(node => node.id))
-      titles.set(session.sessionId, new Map(nodes.map(node => [node.id, node.title])))
+      titles.set(session.sessionId, new Map(nodes.map(node => [ticketRef(node), node.title])))
       // Archived nodes are never offered (TICKET-0004); of the rest,
       // active first (relevance order preserved), done last.
       const visible = nodes.filter(node => !node.archived)
       const sorted = [...visible].sort((a, b) => statusRank(a.status) - statusRank(b.status))
       return sorted.map(node => ({
         name: node.id,
+        ...(node.homeId !== undefined ? { value: ticketRef(node) } : {}),
         description: `[${node.type} · ${node.status}] ${node.title}`,
         icon: STATUS_ICON[node.status],
       }))
@@ -190,11 +217,12 @@ export function createTicketSource(
 
     onPick(pick: InputTriggerPick): PickOutcome {
       const id = pick.candidate.name
-      const title = titles.get(pick.session.sessionId)?.get(id)
+      const ref = pick.candidate.value ?? id
+      const title = titles.get(pick.session.sessionId)?.get(ref)
       return {
         insert: {
           source: OMT_REF_SOURCE,
-          ref: id,
+          ref,
           // label doubles as the chip's hover tooltip — include the title so
           // hovering reveals the full ticket name (the cell itself clips).
           label: title !== undefined ? `${id} ${title}` : id,
@@ -220,21 +248,28 @@ export function createTicketSource(
     },
 
     codec: {
-      clipboardText: (ref: string): string => `@${ref}`,
+      clipboardText: (ref: string): string => `@${parseTicketRef(ref).id}`,
       async serialize(ref: string, signal: AbortSignal): Promise<string> {
         // serialize receives no session. A restored draft can follow a menu
         // search in another workspace, so never infer ownership from search.
+        const { id, homeId } = parseTicketRef(ref)
         const sessionId = currentSession()
-        if (!sessionId) throw new Error(t('serialize.sessionChanged', { ref }))
-        const result = await rpc.call(CHANNEL, 'get', { sessionId, id: ref }, signal)
+        if (!sessionId) throw new Error(t('serialize.sessionChanged', { ref: id }))
+        if (homeId === '') throw new Error(t('serialize.unverified', { ref: id }))
+        const result = await rpc.call(CHANNEL, 'get', { sessionId, id, expectedHomeId: homeId }, signal)
         if (signal.aborted || currentSession() !== sessionId) {
-          throw new Error(t('serialize.sessionChanged', { ref }))
+          throw new Error(t('serialize.sessionChanged', { ref: id }))
         }
         if (!result.ok) {
           // Serialization failure blocks the send (contract) — surface why.
-          throw new Error(t('serialize.failed', { ref, message: result.error.message }))
+          if (homeId !== undefined) throw new Error(t('serialize.unverified', { ref: id }))
+          throw new Error(t('serialize.failed', { ref: id, message: result.error.message }))
         }
         const data = result.value as GetResult
+        // A legacy id-only reference is usable only with an id-only host.
+        if (data.homeId !== homeId || data.node.id !== id) {
+          throw new Error(t('serialize.unverified', { ref: id }))
+        }
         if (data.executionRestricted) throw new Error(t('doc.executionRestricted'))
         const { node, parent, children, body } = data
         // The reference survived into a submitted message — it is related to

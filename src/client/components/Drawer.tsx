@@ -39,8 +39,8 @@ export interface DrawerProps extends RunBindings {
   readonly reindex: (sessionId?: string) => void
   readonly loadFilters: (sessionId?: string) => Promise<SavedFilters>
   readonly saveFilters: (sessionId: string | undefined, filters: SavedFilters) => Promise<void>
-  readonly select: (id: string, sessionId?: string) => void
-  readonly archive: (id: string, sessionId?: string) => void
+  readonly select: TicketPanelProps['select']
+  readonly archive: TicketPanelProps['archive']
   readonly createNode: TicketPanelProps['createNode']
   readonly expandIds: (ids: readonly string[]) => void
   readonly useDrawerWidth: Selector<number>
