@@ -6,6 +6,7 @@ use omt_domain::github::{IssueSource, Project, Repository};
 use omt_storage::github as links;
 use omt_storage::PreparedMutation;
 use serde::Serialize;
+use std::io::{BufRead, BufReader};
 
 fn conflict(message: impl Into<String>) -> Problem {
     conflict_rule("github", message, json!({}))
@@ -45,6 +46,71 @@ pub(super) fn file_restricted(storage: &Storage, node: &NodeRow) -> Result<bool>
         Some(raw) => links::marked(&raw),
         None => Ok(node.node_type == NodeType::Subticket),
     }
+}
+
+// Run details are polled frequently, even on v4 homes. Keep checkout
+// detection fresh without reading the same parent once per Subticket.
+pub(super) fn run_files_restricted(storage: &Storage, run_id: &str) -> Result<bool> {
+    // Group the relevant edges first. A v4 home has no child_id index, so
+    // joining edges directly would scan the tree for every member. A child
+    // with multiple parents is just as unresolved as one with no parent.
+    let mut stmt = storage
+        .conn()
+        .prepare(
+            "WITH members AS (
+                 SELECT i.node_id, n.type, n.path FROM run_items i
+                 LEFT JOIN nodes n ON n.id = i.node_id WHERE i.run_id = ?1
+             ), parents AS (
+                 SELECT child_id, MIN(parent_id) AS parent_id FROM edges
+                 WHERE child_id IN (SELECT node_id FROM members WHERE type = 'subticket')
+                 GROUP BY child_id HAVING COUNT(*) = 1
+             )
+             SELECT CASE WHEN type = 'ticket' THEN path END FROM members WHERE type IS NOT 'subticket'
+             UNION
+             SELECT p.path FROM members n
+             LEFT JOIN parents e ON e.child_id = n.node_id
+             LEFT JOIN nodes p ON p.id = e.parent_id AND p.type = 'ticket'
+             WHERE n.type = 'subticket'",
+        )
+        .map_err(store_sql("run ticket paths"))?;
+    let paths = stmt
+        .query_map([run_id], |row| row.get::<_, Option<String>>(0))
+        .map_err(store_sql("run ticket paths"))?;
+    for path in paths {
+        // A missing member or unresolved parent cannot establish approval.
+        let Some(path) = path.map_err(store_sql("run ticket path"))? else {
+            return Ok(true);
+        };
+        if ticket_header_marked(storage, &path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ticket_header_marked(storage: &Storage, path: &str) -> Result<bool> {
+    let unreadable = |_| Problem::new(error::IO, "cannot read ticket frontmatter");
+    let file = std::fs::File::open(storage.files().resolve(path)?).map_err(unreadable)?;
+    let mut reader = BufReader::new(file);
+    let mut header = String::new();
+    loop {
+        let start = header.len();
+        if reader.read_line(&mut header).map_err(unreadable)? == 0 {
+            break;
+        }
+        let line = &header[start..];
+        if start == 0 {
+            let opening = line.strip_prefix('\u{feff}').unwrap_or(line);
+            if !matches!(opening, "---\n" | "---\r\n") {
+                return Ok(false);
+            }
+        } else if line.starts_with("---")
+            && omt_domain::markdown::split_frontmatter(&header).is_some()
+        {
+            break;
+        }
+    }
+    links::marked(&header)
 }
 
 fn restricted_member(storage: &Storage, node: &NodeRow) -> Result<bool> {

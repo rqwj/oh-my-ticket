@@ -267,10 +267,28 @@ pub fn dispatch_cancellable(
         }
     }
 
-    // A failed confirmation or transition can leave an absolute ledger and
-    // Run patch awaiting replay. Resolve it on this actor before any GitHub
-    // request observes or supersedes that state, including compensation.
-    if method.starts_with("github/") {
+    // An interrupted GitHub write may already own a file, node or Run ID
+    // whose counter and reservation have yet to commit. Replay before even
+    // the ordinary guards read that state. Only opted-in homes can have
+    // these writes (and have the index for the pending journal scan).
+    let ordinary_write = matches!(
+        method,
+        "node/create"
+            | "node/update"
+            | "node/move"
+            | "node/archive"
+            | "node/execute"
+            | "run/create"
+            | "run/control"
+            | "run/claim"
+            | "run/report"
+            | "run/add-members"
+            | "run/nudge-record"
+            | "run/interrupt"
+    );
+    if method.starts_with("github/")
+        || (ordinary_write && omt_storage::github::enabled(storage.conn())?)
+    {
         storage.recover_pending()?;
     }
 
@@ -1589,6 +1607,9 @@ fn home_reindex(ctx: &mut Ctx, params: &Value) -> Result<Value> {
         ));
     }
     let _ = params;
+    // Never import a marker or allocate a node from a partially applied
+    // journal. Recovery is itself a write, so it follows the admin check.
+    ctx.storage.recover_pending()?;
     // Dedicated short-lived connection (reindex::execute wants &mut
     // Connection; the daemon owns this home exclusively so no second
     // writer can race the actor's main handle).
@@ -1634,17 +1655,26 @@ fn run_view_full(ctx: &mut Ctx, home_id: &str, run_id: &str) -> Result<Value> {
     let run = store::get_run(conn, run_id)?.ok_or_else(|| error::not_found_run(run_id))?;
     let items = store::list_run_items(conn, run_id)?;
     let counts = state_counts(conn, run_id)?;
-    let mut item_views = Vec::new();
     let dedicated = github::work::dedicated_run(conn, run_id)?;
-    let mut restricted = dedicated || omt_storage::github::protected_run(conn, run_id)?;
-    for item in &items {
-        let node = store::get_node(conn, &item.node_id)?;
-        if let Some(node) = node.as_ref().filter(|_| !restricted) {
-            restricted = github::file_restricted(ctx.storage, node)?;
-        }
-        let title = node.as_ref().map(|n| n.title.as_str());
-        item_views.push(crate::views::run_item_view(home_id, item, title));
-    }
+    // A broken checkout cannot authorize execution, but must not hide a Run
+    // or turn a committed ordinary cancellation into a failed response.
+    let restricted = dedicated
+        || omt_storage::github::protected_run(conn, run_id)?
+        || github::run_files_restricted(ctx.storage, run_id).unwrap_or(true);
+    let titles = conn
+        .prepare("SELECT n.id, n.title FROM run_items i JOIN nodes n ON n.id = i.node_id WHERE i.run_id = ?1")
+        .map_err(store_sql("run titles"))?
+        .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(store_sql("run titles"))?
+        .collect::<rusqlite::Result<BTreeMap<String, String>>>()
+        .map_err(store_sql("run titles"))?;
+    let item_views: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let title = titles.get(&item.node_id).map(String::as_str);
+            crate::views::run_item_view(home_id, item, title)
+        })
+        .collect();
     let mut result = json!({
         "run": crate::views::run_view(home_id, &run, &counts, &items),
         "items": item_views,

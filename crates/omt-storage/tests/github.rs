@@ -52,6 +52,63 @@ fn ticket(i: usize) -> NodeRow {
     node_row(&id, "ticket", "local", "open", &path)
 }
 
+#[test]
+fn v4_create_preserves_unindexed_checkout_before_journaling_and_during_recovery() {
+    let clock = fixed_clock();
+    let node = ticket(1);
+    let original = format!(
+        "---\nid: TICKET-0001\ntype: ticket\ntitle: local\ngithubIssue: v1:linked:{}:{}\n---\nlocal notes",
+        "0".repeat(64), "1".repeat(64)
+    );
+    assert!(github::marked(&original).unwrap());
+    let (_dir, home) = temp_home();
+    let mut s = open_storage(&home, &clock);
+    let plan = s.plan_create("local", &node, None, "new", true).unwrap();
+    s.files()
+        .atomic_write(&node.path, &original, "checkout")
+        .unwrap();
+    expect_problem(s.execute(&plan), "REINDEX_REQUIRED");
+    assert_eq!(s.files().read(&node.path).unwrap(), original);
+    assert_eq!(
+        s.conn()
+            .query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(store::get_user_version(s.conn()).unwrap(), 4);
+    assert!(store::get_node(s.conn(), &node.id).unwrap().is_none());
+
+    // A checkout can also land between the preflight and the file publication.
+    let dest = home.join(&node.path);
+    std::fs::remove_file(&dest).unwrap();
+    let prepared = std::cell::Cell::new(false);
+    expect_problem(
+        s.execute_cancellable(&plan, &|| {
+            if prepared.replace(true) {
+                std::fs::write(&dest, &original).unwrap();
+            }
+            false
+        }),
+        "REINDEX_REQUIRED",
+    );
+    assert_eq!(s.files().read(&node.path).unwrap(), original);
+    drop(s);
+    expect_problem(
+        Storage::open(omt_storage::OpenConfig::new(&home)),
+        "REINDEX_REQUIRED",
+    );
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), original);
+    std::fs::remove_file(&dest).unwrap();
+    let mut s = open_storage(&home, &clock);
+    assert_eq!(
+        store::get_node(s.conn(), &node.id).unwrap(),
+        Some(node.clone())
+    );
+    // Lost acknowledgement retries must still succeed with an occupied path.
+    s.execute(&plan).unwrap();
+    assert_eq!(store::counter_value_of(s.conn(), "TICKET").unwrap(), 1);
+}
+
 fn create(storage: &Storage, key: &str, node: &NodeRow, issue: &IssueSource) -> PreparedMutation {
     let mut plan = storage
         .plan_create(key, node, None, "local notes", true)
@@ -97,6 +154,68 @@ fn assert_bound(s: &Storage, node: &NodeRow, issue: &IssueSource, detached: bool
         &format!("#{}", issue.number),
     ] {
         assert!(!file.contains(forbidden), "private metadata in Markdown");
+    }
+}
+
+#[test]
+fn link_and_inbox_creation_write_the_committed_story_children() {
+    use omt_domain::markdown::{parse_node_file, path_for};
+
+    let (_dir, home) = temp_home();
+    let mut s = open_storage(&home, &fixed_clock());
+    github::enable(s.conn()).unwrap();
+    let epic = node_row(
+        "EPIC-0001",
+        "epic",
+        "root",
+        "open",
+        "tickets/EPIC-0001-root/epic.md",
+    );
+    let story = node_row(
+        "STORY-0001",
+        "story",
+        "story",
+        "open",
+        &path_for("story", "STORY-0001", "story", Some(&epic.path)),
+    );
+    execute_simple(&mut s, "epic", &epic, None, "epic notes");
+    execute_simple(&mut s, "story", &story, Some(&epic), "story notes");
+    let mut issue = source();
+    for (i, command) in [(1, "link"), (2, "inbox")] {
+        let mut node = ticket(i);
+        node.title = issue.ticket_title();
+        node.path = path_for("ticket", &node.id, &node.title, Some(&story.path));
+        let mut plan = s
+            .plan_create(command, &node, Some(&story), "local notes", true)
+            .unwrap();
+        github::attach(&s, &mut plan, &node, &issue, false).unwrap();
+        if command == "inbox" {
+            // The inbox confirmation embeds the ticket writes in a Run plan.
+            let run = run_row("RUN-0001", "pending");
+            let item = item_row(&run.id, &node.id, 0);
+            let mut dispatch = s
+                .plan_run_create("dispatch", &run, &[item], s.home_id().unwrap())
+                .unwrap();
+            dispatch.files = plan.files;
+            dispatch.changes.extend(plan.changes);
+            dispatch.events.extend(plan.events);
+            plan = dispatch;
+        }
+        s.execute(&plan).unwrap();
+        assert_bound(&s, &node, &issue, false);
+        let parent = parse_node_file(&s.files().read(&story.path).unwrap()).unwrap();
+        assert_eq!(parent.attrs.parent.as_deref(), Some(epic.id.as_str()));
+        assert!(parent.body.contains("story notes"));
+        assert!(parent
+            .body
+            .contains(&s.render_children_block_for(&story).unwrap()));
+        assert_eq!(parent.body.matches(&format!("[{} ", node.id)).count(), 1);
+        if command == "link" {
+            // Existing ordinals may have gaps after siblings move away.
+            store::insert_edge(s.conn(), &story.id, &node.id, 7).unwrap();
+            issue.issue_id = "9007199254740994".into();
+            issue.number += 1;
+        }
     }
 }
 

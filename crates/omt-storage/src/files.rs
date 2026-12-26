@@ -100,6 +100,29 @@ impl DiskFiles {
             .map(|content| sha256_hex(&content)))
     }
 
+    /// Only recovery may accept an existing creation, and only the exact
+    /// regular file this journal entry would have published.
+    pub(crate) fn check_create_target(
+        &self,
+        rel_path: &str,
+        replay_sha: Option<&str>,
+    ) -> Result<()> {
+        let path = self.resolve(rel_path)?;
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(io_problem(rel_path, &err)),
+            Ok(meta) => {
+                if let Some(expected) = replay_sha.filter(|_| meta.is_file()) {
+                    let bytes = std::fs::read(path).map_err(|err| io_problem(rel_path, &err))?;
+                    if sha256_hex_bytes(&bytes) == expected {
+                        return Ok(());
+                    }
+                }
+                Err(occupied_target(rel_path))
+            }
+        }
+    }
+
     /// ATOMIC write: temp file in the SAME directory → fsync → rename over →
     /// fsync parent directory. Crash-safe at every boundary; readers never
     /// observe partial content. Returns the after-hash.
@@ -143,6 +166,23 @@ impl DiskFiles {
         std::fs::rename(tmp_abs, &path).map_err(|err| {
             let _ = std::fs::remove_file(tmp_abs);
             io_problem(rel_path, &err)
+        })
+    }
+
+    /// Publish the fully synced temp without replacing a checkout that
+    /// arrived after preflight. Both names are in the same directory.
+    pub(crate) fn promote_new(&self, tmp_abs: &Path, rel_path: &str) -> Result<()> {
+        let path = self.resolve(rel_path)?;
+        // Use the native no-replace rename when supported. TempPath also
+        // cleans up on failure, without touching the competing file.
+        let staged =
+            tempfile::TempPath::try_from_path(tmp_abs).map_err(|err| io_problem(rel_path, &err))?;
+        staged.persist_noclobber(path).map_err(|failure| {
+            if failure.error.kind() == std::io::ErrorKind::AlreadyExists {
+                occupied_target(rel_path)
+            } else {
+                io_problem(rel_path, &failure.error)
+            }
         })
     }
 
@@ -412,6 +452,17 @@ pub(crate) fn fsync_dir(_dir: &Path) -> Result<()> {
 
 fn file_name_of(rel_path: &str) -> &str {
     rel_path.rsplit('/').next().unwrap_or(rel_path)
+}
+
+fn occupied_target(rel_path: &str) -> Problem {
+    Problem::with_details(
+        error::REINDEX_REQUIRED,
+        "create target already exists. Reindex before creating, or preserve the conflicting file separately before recovering a pending write.",
+        |d| {
+            d.insert("driftedPath".into(), rel_path.into());
+            d.insert("requiresReindex".into(), true.into());
+        },
+    )
 }
 
 fn io_problem(rel_path: &str, err: &std::io::Error) -> Problem {

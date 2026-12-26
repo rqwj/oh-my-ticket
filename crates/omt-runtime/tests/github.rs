@@ -516,6 +516,80 @@ fn marker_from_checkout_blocks_existing_run_before_reindex() {
     assert_eq!(view["executionRestricted"], true);
 }
 
+#[test]
+fn sibling_run_polls_only_the_current_parent_frontmatter() {
+    let ctx = TestCtx::spawn();
+    let (_proc, _, mut c) = start(&ctx);
+    let epic = c.node("epic", &Value::Null);
+    let story = c.node("story", &epic);
+    let ticket = c.node("ticket", &story);
+    let first = c.node("subticket", &ticket);
+    let second = c.node("subticket", &ticket);
+    let path = ctx
+        .home
+        .join(c.detail(&ticket)["node"]["path"].as_str().unwrap());
+    let run = c.call("run/create", json!({"nodeIds":[second,first]}))["run"]["runId"].clone();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let markdown = format!("\u{feff}{}", original.replace('\n', "\r\n"));
+    // A detail poll should neither decode the body nor cache a negative
+    // marker result across requests. A checkout can replace it at any time.
+    let mut body = markdown.as_bytes().to_vec();
+    body.push(0xff);
+    std::fs::write(&path, body).unwrap();
+    let view = c.call("run/get", json!({"runId":run}));
+    assert!(view["executionRestricted"].is_null());
+    assert_eq!(view["items"][0]["nodeId"], second);
+    assert_eq!(view["items"][1]["nodeId"], first);
+    assert_eq!(view["items"][1]["title"], "local");
+    let marker = format!(
+        "---\r\ngithubIssue: v1:linked:{}:{}\r\n",
+        "ee".repeat(32),
+        "ff".repeat(32)
+    );
+    std::fs::write(&path, markdown.replacen("---\r\n", &marker, 1)).unwrap();
+    let view = c.call("run/get", json!({"runId":run}));
+    assert_eq!(view["executionRestricted"], true);
+    assert_eq!(view["canCancel"], true);
+    std::fs::write(&path, markdown).unwrap();
+    assert!(c.call("run/get", json!({"runId":run}))["executionRestricted"].is_null());
+}
+
+#[test]
+fn unreadable_or_malformed_marker_allows_ordinary_cancel_and_publishes_the_change() {
+    let ctx = TestCtx::spawn();
+    let (_proc, endpoint, mut c, story, _) = setup(&ctx);
+    let ticket = c.node("ticket", &story);
+    let path = ctx
+        .home
+        .join(c.detail(&ticket)["node"]["path"].as_str().unwrap());
+    let original = std::fs::read_to_string(&path).unwrap();
+    let malformed = original.replacen("---\n", "---\ngithubIssue: invalid\n", 1);
+    for bytes in [malformed.as_bytes(), &[0xff]] {
+        let run = c.call("run/create", json!({"nodeIds":[ticket]}))["run"]["runId"].clone();
+        c.call("run/control", json!({"runId":run,"action":"start"}));
+        std::fs::write(&path, bytes).unwrap();
+        let view = c.call("run/get", json!({"runId":run}));
+        assert_eq!(view["executionRestricted"], true);
+        assert_eq!(view["canCancel"], true);
+        assert!(matches!(
+            c.request("run/claim", json!({"runId":run})),
+            Err(RpcError::Problem { .. })
+        ));
+        let mut observer = Client::new(&endpoint, "desktop");
+        observer.call("events/resume", json!({"cursor":0}));
+        let canceled = c.call("run/control", json!({"runId":run,"action":"cancel"}));
+        assert_eq!(canceled["run"]["status"], "canceled");
+        assert_eq!(canceled["canCancel"], false);
+        let event = observer
+            .socket
+            .wait_notification("omt/event", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(event["type"], "run.changed");
+        assert_eq!(event["payload"]["ref"]["runId"], run);
+        std::fs::write(&path, &original).unwrap();
+    }
+}
+
 fn ticket_spec() -> Value {
     json!({"goal":"Fix visible counter after switching sessions","paths":["src/counter.js"],
             "check":"tests/counter.sh","maxDurationSec":120})
@@ -1209,14 +1283,77 @@ fn lost_ack_or_restart_never_resends_approved_work() {
     c.advance(step(&a, "stopped"), "stopped");
 }
 
-#[test]
-fn pending_report_is_recovered_before_compensation_on_the_same_handle() {
+fn direct_cli(
+    config: &omt_storage::OpenConfig,
+    home: &Value,
+) -> impl Fn(&mut omt_storage::Storage, &str, Value) -> omt_storage::Result<Value> {
     use omt_runtime::{
         auth::{ClientKind, Registry},
         dispatch::dispatch,
         events::Hub,
         ipc::PeerId,
     };
+    let home = home.as_str().unwrap().to_owned();
+    let (_, auth) = Registry::new()
+        .issue(
+            PeerId {
+                pid: i64::from(std::process::id()),
+                uid: None,
+            },
+            ClientKind::Cli,
+            &json!({}),
+            std::slice::from_ref(&home),
+            &config.clock,
+        )
+        .unwrap();
+    let hub = Hub::new();
+    move |storage, method, mut args: Value| {
+        args["homeId"] = json!(home);
+        dispatch(storage, &hub, method, args, &auth, None)
+    }
+}
+
+#[test]
+fn ordinary_run_recovers_a_pending_confirmation_before_allocating_its_id() {
+    use omt_storage::{FaultSchedule, OpenConfig, Storage};
+
+    let ctx = TestCtx::spawn();
+    let (proc, _, mut c, story, project) = setup(&ctx);
+    let local = c.node("ticket", &story);
+    let linked = c.call("github/link", create(&project, &issue()))["nodeId"].clone();
+    let home = c.home.clone();
+    shutdown(proc, c);
+
+    let mut config = OpenConfig::new(&ctx.home);
+    config.fault = FaultSchedule::at(0);
+    let call = direct_cli(&config, &home);
+    let mut storage = Storage::open(config).unwrap();
+    // Previews are valid only in the daemon generation that issued them.
+    let preview = call(
+        &mut storage,
+        "github/plan",
+        preview_req(&project, &issue(), Some(&linked)),
+    )
+    .unwrap()["preview"]
+        .clone();
+    let fault = call(&mut storage, "github/confirm", confirm(&preview)).unwrap_err();
+    assert_eq!(fault.details.unwrap()["step"], "TxnCommit");
+    let ordinary = call(&mut storage, "run/create", json!({"nodeIds":[local]})).unwrap();
+    assert_eq!(ordinary["run"]["runId"], "RUN-0002");
+    drop(storage);
+
+    let mut reopened = Storage::open(OpenConfig::new(&ctx.home)).unwrap();
+    let replay = call(&mut reopened, "github/confirm", confirm(&preview)).unwrap();
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["attempt"]["runId"], "RUN-0001");
+    for (id, node) in [("RUN-0001", linked), ("RUN-0002", local)] {
+        let view = call(&mut reopened, "run/get", json!({"runId":id})).unwrap();
+        assert_eq!(view["items"][0]["nodeId"], node);
+    }
+}
+
+#[test]
+fn pending_report_is_recovered_before_compensation_on_the_same_handle() {
     use omt_storage::{store, FaultSchedule, OpenConfig, Storage};
 
     let ctx = TestCtx::spawn();
@@ -1231,24 +1368,7 @@ fn pending_report_is_recovered_before_compensation_on_the_same_handle() {
     // set to fail just before committing its transaction.
     let mut config = OpenConfig::new(&ctx.home);
     config.fault = FaultSchedule::at(0);
-    let home = a["homeId"].as_str().unwrap().to_owned();
-    let (_, auth) = Registry::new()
-        .issue(
-            PeerId {
-                pid: i64::from(std::process::id()),
-                uid: None,
-            },
-            ClientKind::Cli,
-            &json!({}),
-            std::slice::from_ref(&home),
-            &config.clock,
-        )
-        .unwrap();
-    let hub = Hub::new();
-    let call = |storage: &mut Storage, method: &str, mut args: Value| {
-        args["homeId"] = json!(home);
-        dispatch(storage, &hub, method, args, &auth, None)
-    };
+    let call = direct_cli(&config, &a["homeId"]);
     let mut storage = Storage::open(config).unwrap();
     let fault = call(&mut storage, "github/attempt", report(&a)).unwrap_err();
     assert_eq!(fault.details.unwrap()["step"], "TxnCommit");
@@ -1363,6 +1483,45 @@ fn grant_reindex(ctx: &TestCtx, c: &Client) {
         json!({"principalIds":[c.credential["principalId"]]}).to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn online_reindex_recovers_a_pending_first_link_only_after_admin_grant() {
+    let ctx = TestCtx::spawn();
+    let (proc, _, mut c, story, project) = setup(&ctx);
+    let conn = rusqlite::Connection::open(ctx.home.join(omt_storage::DB_FILE_NAME)).unwrap();
+    // Fail the last transaction after the new ticket and its marker reached disk.
+    conn.execute_batch(
+        "CREATE TRIGGER abort_link BEFORE INSERT ON github_bindings
+         BEGIN SELECT RAISE(ABORT, 'cannot finalize link'); END;",
+    )
+    .unwrap();
+    assert!(
+        matches!(c.request("github/link", create(&project, &issue())),
+        Err(RpcError::Problem { code, .. }) if code == "IO")
+    );
+    assert!(
+        matches!(c.request("node/create", json!({"type":"ticket","title":"local","parentId":story})),
+        Err(RpcError::Problem { code, .. }) if code == "IO")
+    );
+    conn.execute_batch("DROP TRIGGER abort_link").unwrap();
+    assert!(matches!(c.request("home/reindex", json!({})),
+        Err(RpcError::Problem { code, .. }) if code == "FORBIDDEN"));
+    assert!(omt_storage::github::list(&conn).unwrap().is_empty());
+    grant_reindex(&ctx, &c);
+    assert_eq!(c.call("home/reindex", json!({}))["nodes"], 3);
+    drop(conn);
+    shutdown(proc, c);
+
+    let (_reopened, _, mut c) = start(&ctx);
+    let state = c.call("github/state", json!({"source":issue()}));
+    assert_eq!(state["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(state["match"]["source"], issue());
+    assert_eq!(state["match"]["missing"], false);
+    assert_eq!(
+        c.detail(&state["match"]["nodeId"])["parent"]["nodeId"],
+        story
+    );
 }
 
 #[test]
