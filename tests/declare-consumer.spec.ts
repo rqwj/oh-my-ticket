@@ -5,9 +5,8 @@
  * feature-gate fallback for pre-U5 daemons and the defensive
  * requiresRehandshake re-handshake layer for stale home grants.
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OmtProtocolError } from '../packages/client-ts/src/transport.ts'
@@ -90,6 +89,65 @@ describe('U6 declare consumer wiring', () => {
     const second = await fixture.service.homeFor(wsRoot)
     expect(second.homeId).toBe(first.homeId)
     expect(declareSpy).toHaveBeenCalledTimes(1) // idempotent reentry
+  })
+
+  it('resolves an already opened project through a symlink and rechecks it after retargeting', async () => {
+    const { root, service } = fixture
+    const project = join(root, 'project')
+    const alias = join(root, 'alias')
+    mkdirSync(join(project, '.omt'), { recursive: true })
+    symlinkSync(project, alias, 'junction')
+    const home = await service.homeFor(project)
+    const epic = await service.createNode(home, { type: 'epic', title: 'Project' })
+    const declare = vi.spyOn(clientOf(service), 'declareHome')
+    expect((await service.resolveNodeHome(epic.id, alias)).home).toEqual(home)
+    expect(await service.homeForScope(alias, 'workspace')).toEqual(home)
+    expect(declare).toHaveBeenCalledTimes(1)
+
+    renameSync(alias, join(root, 'old-alias'))
+    mkdirSync(join(alias, '.omt'), { recursive: true })
+    expect((await service.homeFor(alias)).homeId).not.toBe(home.homeId)
+  })
+
+  it('rejects a declared home ID that belongs to another directory', async () => {
+    const { root, service, globalHome } = fixture
+    const cwd = join(root, 'project')
+    mkdirSync(join(cwd, '.omt'), { recursive: true })
+    vi.spyOn(clientOf(service), 'declareHome').mockResolvedValueOnce({
+      homeId: globalHome.homeId,
+      requiresRehandshake: false,
+    })
+    await expect(service.homeFor(cwd)).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      details: { rule: 'home-path-mismatch' },
+    })
+    expect((await service.homeFor(cwd)).kind).toBe('workspace')
+  })
+
+  it('rejects explicit workspace access when the session .omt is the global home', async () => {
+    const { root, service, globalHome } = fixture
+    symlinkSync(globalHome.path, join(root, '.omt'), 'junction')
+    for (const intent of ['create', 'existing'] as const) {
+      await expect(service.homeForScope(root, 'workspace', intent)).rejects.toMatchObject({
+        code: 'INVALID_INPUT',
+        details: { rule: 'workspace-is-global' },
+      })
+    }
+    expect((await service.homeFor(root)).homeId).toBe(globalHome.homeId)
+    expect((await service.homeForScope(root, 'global')).homeId).toBe(globalHome.homeId)
+  })
+
+  it('rejects a known workspace path when its ID is the fallback global home', async () => {
+    const { root, service } = fixture
+    const home = await service.homeForScope(root, 'workspace', 'create')
+    // Older handshakes can omit the global kind, so the first home becomes
+    // the fallback global home even though it is labelled as a workspace.
+    expect(home.kind).toBe('workspace')
+    vi.spyOn(service, 'globalHome').mockReturnValue(home)
+    await expect(service.homeForScope(root, 'workspace', 'create')).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      details: { rule: 'workspace-is-global' },
+    })
   })
 
   it('falls back to the legacy hard error when the daemon lacks features.homeDeclare (F4)', async () => {

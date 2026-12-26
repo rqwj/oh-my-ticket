@@ -74,18 +74,18 @@ async function waitForMarkers(get: () => string[], markers: string[]): Promise<s
   }
 }
 
-async function runFixture(count: number, config?: Partial<RunConfig>): Promise<{ run: OmtRun; ticketIds: string[] }> {
-  const tickets = await ticketFixture(service, globalHome, count)
-  const created = await service.createRun(globalHome, {
+async function runFixture(count: number, config?: Partial<RunConfig>, home = globalHome): Promise<{ run: OmtRun; ticketIds: string[] }> {
+  const tickets = await ticketFixture(service, home, count)
+  const created = await service.createRun(home, {
     nodeIds: tickets.map(ticket => ticket.id),
     ...(config !== undefined ? { config } : {}),
   })
-  await service.controlRun(globalHome, created.run.id, 'start')
+  await service.controlRun(home, created.run.id, 'start')
   return { run: created.run, ticketIds: tickets.map(ticket => ticket.id) }
 }
 
 beforeEach(async () => {
-  fixture = await createRuntimeFixture({ label: 'notify-hook' })
+  fixture = await createRuntimeFixture({ label: 'notify-hook', workspace: true })
   service = fixture.service
   globalHome = fixture.globalHome
   liveAgents = new Map()
@@ -163,6 +163,41 @@ describe('item 完成进度', () => {
 })
 
 describe('paused 待决通知', () => {
+  it('isolates the same run and ticket numbers across global and workspace homes', async () => {
+    const local = fixture.workspaceHome!
+    const { run, ticketIds } = await runFixture(2, { stopOnFailure: true })
+    const other = await runFixture(2, { stopOnFailure: true }, local)
+    expect(other.run.id).toBe(run.id)
+    expect(other.ticketIds).toEqual(ticketIds)
+    const first = makeAgent('global-session')
+    const second = makeAgent('workspace-session')
+    await service.claimItem(globalHome, run.id, first.id)
+    await service.claimItem(local, run.id, second.id)
+    await service.reportItem(globalHome, run.id, ticketIds[0]!, 'failed', 'global detail')
+    await service.reportItem(local, run.id, ticketIds[0]!, 'failed', 'workspace detail')
+
+    await waitForMarkers(
+      () => textsOf([...first.followups, ...second.followups]), ['global detail', 'workspace detail'],
+    )
+    expect(textsOf(first.followups).join('\n')).toContain('global detail')
+    expect(textsOf(first.followups).join('\n')).not.toContain('workspace detail')
+    expect(textsOf(second.followups).join('\n')).toContain('workspace detail')
+    expect(textsOf(second.followups).join('\n')).not.toContain('global detail')
+  })
+
+  it('keeps manual in_progress attribution independent of execute in another home', async () => {
+    const local = fixture.workspaceHome!
+    const { run, ticketIds } = await runFixture(1)
+    const other = await runFixture(1, undefined, local)
+    expect(other.ticketIds).toEqual(ticketIds)
+    const id = ticketIds[0]!
+    await service.executeNode(id, { sessionId: 'global-executor' })
+    await service.updateNodeIn(local, { id, status: 'in_progress' }, { sessionId: 'local-executor' })
+    await service.updateNodeIn(local, { id, status: 'in_progress' }, { sessionId: 'bystander' })
+    expect((await service.fetchRun(globalHome, run.id)).items[0]?.executor_session_id).toBe('global-executor')
+    expect((await service.fetchRun(local, other.run.id)).items[0]?.executor_session_id).toBe('local-executor')
+  })
+
   it('stop-on-failure pause wakes the executor with failure detail and options', async () => {
     const { run, ticketIds } = await runFixture(2, { stopOnFailure: true })
     const agent = makeAgent('s1')

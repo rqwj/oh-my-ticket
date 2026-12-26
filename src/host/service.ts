@@ -11,15 +11,13 @@
  * learned at connect, then every wire reference is qualified with a homeId
  * (R4).
  *
- * Adapter-owned state with no dedicated protocol channel in this daemon
- * build:
- *  - executor map: nodeId → DSH session id for items THIS adapter claimed or
+ * Adapter-owned state:
+ *  - executor map: (homeId, nodeId) → DSH session id for items THIS adapter claimed or
  *    dispatched (the daemon records only its own connection actor namespace),
  *    feeding the idle/disposed/notify hooks' session attribution;
- *  - nudge ledger: continuation-nudge bookkeeping (TICKET-0062), kept
- *    in-memory because no nudge-record RPC exists yet (U7b open item).
+ *  - nudge ledger: local mirror of run/nudge-record per home, run and item.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { OmtClient, OmtProtocolError } from '@omt/client-ts'
 import type {
@@ -121,6 +119,18 @@ export interface HomeRef {
   readonly name?: string
   readonly kind?: 'workspace' | 'global'
   readonly path?: string
+}
+
+/** home/declare deduplicates canonical paths but the handshake retains the
+ * original spelling. Aliases must still point to that directory on reuse. */
+function matchesHomePath(home: HomeRef, local: string): boolean {
+  if (home.path === undefined) return false
+  if (home.path === local) return true
+  try {
+    return realpathSync.native(home.path) === realpathSync.native(local)
+  } catch {
+    return false
+  }
 }
 
 export interface NodeUpdateInput {
@@ -244,11 +254,18 @@ function progressOf(progress: Progress): Record<string, number> {
   }
 }
 
+function executorKey(homeId: string, nodeId: string): string {
+  return `${homeId}:${nodeId}`
+}
+
+function nudgeKey(homeId: string, runId: string, nodeId: string): string {
+  return `${homeId}:${runId}:${nodeId}`
+}
+
 /** Convert one protocol run item; executor sessions come from the local map. */
 function itemOf(view: RunItemView, actorNamespace: string | undefined, executors: Map<string, string>): OmtRunItem {
-  const key = `${view.homeId}:${view.nodeId}`
   const mappedSession = view.executorActor !== undefined && view.executorActor === actorNamespace
-    ? executors.get(key) ?? executors.get(view.nodeId)
+    ? executors.get(executorKey(view.homeId, view.nodeId))
     : undefined
   return {
     run_id: view.runId,
@@ -272,8 +289,8 @@ function itemOf(view: RunItemView, actorNamespace: string | undefined, executors
 /** Overlay the adapter-side nudge ledger onto a converted item. The count
  * is historical bookkeeping: it stays visible across state transitions
  * (pre-daemon rows kept it too); only an explicit retry/report clears it. */
-function applyLedger(item: OmtRunItem, ledger: Map<string, { count: number; at?: string }>): OmtRunItem {
-  const entry = ledger.get(`${item.run_id}:${item.node_id}`)
+function applyLedger(homeId: string, item: OmtRunItem, ledger: Map<string, { count: number; at?: string }>): OmtRunItem {
+  const entry = ledger.get(nudgeKey(homeId, item.run_id, item.node_id))
   if (entry === undefined || entry.count === 0) return item
   return {
     ...item,
@@ -380,9 +397,9 @@ export class OmtService {
   /** Change broadcast (SSE route); fed by daemon event envelopes. */
   readonly hub = new ChangeHub()
   private readonly runListeners = new Set<(event: OmtRunEvent) => void>()
-  /** nodeId → DSH session attribution for items this adapter dispatched. */
+  /** (homeId, nodeId) → DSH session attribution for items this adapter dispatched. */
   private readonly executors = new Map<string, string>()
-  /** `${runId}:${nodeId}` → nudge bookkeeping (TICKET-0062), adapter-side. */
+  /** (homeId, runId, nodeId) → nudge bookkeeping (TICKET-0062), adapter-side. */
   private readonly nudges = new Map<string, { count: number; at?: string }>()
   /** Lookup by homeId AND by absolute path (workspace routing). */
   private homeRegistry = new Map<string, HomeRef>()
@@ -769,7 +786,12 @@ export class OmtService {
     if (cwd === undefined) return undefined
     const local = join(cwd, '.omt')
     if (!existsSync(local)) return undefined
-    return this.homeRegistry.get(local)
+    return this.knownWorkspaceHome(local)
+  }
+
+  private knownWorkspaceHome(local: string): HomeRef | undefined {
+    const home = this.homeRegistry.get(local)
+    return home !== undefined && matchesHomePath(home, local) ? home : undefined
   }
 
   /**
@@ -789,7 +811,7 @@ export class OmtService {
       if (this.openingHome.path === local) return this.openingHome.result
       await this.openingHome.result.catch(() => {})
     }
-    const known = this.homeRegistry.get(local)
+    const known = this.knownWorkspaceHome(local)
     if (known !== undefined) return known
     if (this.client.features['homeDeclare'] !== true) return undefined
     const result = this.openWorkspaceHome(local)
@@ -806,7 +828,13 @@ export class OmtService {
     if (result.requiresRehandshake) {
       await this.client.forceReconnect()
     }
-    return this.homeRegistry.get(local)
+    const home = this.homeRegistry.get(result.homeId)
+    if (home === undefined) return undefined
+    if (!matchesHomePath(home, local)) {
+      throw new OmtError('INVALID_INPUT', 'Declared home does not match the session working directory', { rule: 'home-path-mismatch' })
+    }
+    this.homeRegistry.set(local, home)
+    return home
   }
 
   /** Resolution rule (pool.ts carried over): workspace wins, global falls back. */
@@ -842,9 +870,8 @@ export class OmtService {
       throw new OmtError('INVALID_INPUT', 'Workspace scope requires an absolute session working directory')
     }
     const local = join(cwd, '.omt')
-    const known = this.homeRegistry.get(local)
     if (!existsSync(local)) {
-      if (known || intent !== 'create') throw new OmtError('NOT_FOUND', 'Workspace has no OMT home')
+      if (this.homeRegistry.has(local) || intent !== 'create') throw new OmtError('NOT_FOUND', 'Workspace has no OMT home')
       if (this.client.features['homeDeclare'] !== true) {
         throw new OmtError('INVALID_INPUT', 'The running daemon cannot open a new workspace home')
       }
@@ -858,8 +885,15 @@ export class OmtService {
       }
     }
     const declared = await this.declareWorkspaceHome(local)
-    if (declared !== undefined) return declared
-    throw new OmtError('INVALID_INPUT', 'Workspace home could not be opened by this daemon', { rule: 'home-not-opened' })
+    if (declared === undefined) {
+      throw new OmtError('INVALID_INPUT', 'Workspace home could not be opened by this daemon', { rule: 'home-not-opened' })
+    }
+    if (declared.kind === 'global' || declared.homeId === this.globalHome().homeId) {
+      throw new OmtError('INVALID_INPUT',
+        'This directory is already used as the global OMT home. Choose global scope or another workspace.',
+        { rule: 'workspace-is-global' })
+    }
+    return declared
   }
 
   /** A direct reference may arrive before the tree discovers the project.
@@ -1026,8 +1060,8 @@ export class OmtService {
       // shared actor namespace, so record the session locally. Claim wins
       // (TICKET-0061): an existing entry — a live claim — is never
       // overwritten by a later manual in_progress flip.
-      if (context.sessionId !== undefined && input.status === 'in_progress' && !this.executors.has(input.id)) {
-        this.noteExecutor(input.id, context.sessionId)
+      if (context.sessionId !== undefined && input.status === 'in_progress' && !this.executors.has(executorKey(home.homeId, input.id))) {
+        this.noteExecutor(home.homeId, input.id, context.sessionId)
       }
       return { node: nodeOf(result.node), home }
     } catch (error) {
@@ -1043,7 +1077,7 @@ export class OmtService {
     }
     try {
       const result = await this.rpc<{ node: NodeView }>('node/execute', { homeId: home.homeId, nodeId: id })
-      if (context.sessionId !== undefined) this.noteExecutor(id, context.sessionId)
+      if (context.sessionId !== undefined) this.noteExecutor(home.homeId, id, context.sessionId)
       return { node: nodeOf(result.node), home }
     } catch (error) {
       throw wrap(error)
@@ -1203,7 +1237,7 @@ export class OmtService {
         run: runOf(result.run),
         items: (result.items ?? [])
           .map(item => itemOf(item, this.actorNamespace, this.executors))
-          .map(item => applyLedger(item, this.nudges)),
+          .map(item => applyLedger(homeId, item, this.nudges)),
       }
     } catch (error) {
       throw wrap(error)
@@ -1228,8 +1262,8 @@ export class OmtService {
         action,
         ...(nodeId !== undefined ? { nodeId } : {}),
       })
-      if ((action === 'retry' || action === 'remove') && nodeId !== undefined) this.nudges.delete(`${runId}:${nodeId}`)
-      const items = (result.items ?? []).map(view => applyLedger(itemOf(view, this.actorNamespace, this.executors), this.nudges))
+      if ((action === 'retry' || action === 'remove') && nodeId !== undefined) this.nudges.delete(nudgeKey(homeId, runId, nodeId))
+      const items = (result.items ?? []).map(view => applyLedger(homeId, itemOf(view, this.actorNamespace, this.executors), this.nudges))
       const controlled = nodeId !== undefined ? items.find(item => item.node_id === nodeId) : undefined
       return {
         run: runOf(result.run),
@@ -1259,8 +1293,8 @@ export class OmtService {
     }
     // Record the session BEFORE mapping: itemOf translates the daemon's
     // actor-namespace executor into the local session id.
-    this.noteExecutor(result.item.nodeId, sessionId)
-    const item = applyLedger(itemOf(result.item, this.actorNamespace, this.executors), this.nudges)
+    this.noteExecutor(homeId, result.item.nodeId, sessionId)
+    const item = applyLedger(homeId, itemOf(result.item, this.actorNamespace, this.executors), this.nudges)
     const ticket = result.ticket !== undefined ? nodeOf(result.ticket) : undefined
     return {
       homeId,
@@ -1293,7 +1327,7 @@ export class OmtService {
         ...(note !== undefined ? { note } : {}),
         ...(leaseToken !== undefined ? { leaseToken } : {}),
       })
-      this.nudges.delete(`${runId}:${nodeId}`)
+      this.nudges.delete(nudgeKey(homeId, runId, nodeId))
       // Pre-daemon parity (core.reportRunItem): a failed note lands in
       // last_error AND the ticket's progress record. The daemon appends
       // notes only on node-transitioning outcomes (done/blocked/skipped),
@@ -1358,7 +1392,7 @@ export class OmtService {
         .slice()
         .sort((a, b) => a.position - b.position)
         .find(item => item.state === 'pending')
-      if (next !== undefined) candidates.push({ home, run: snapshot.run, item: applyLedger(next, this.nudges) })
+      if (next !== undefined) candidates.push({ home, run: snapshot.run, item: next })
     }
     return candidates
   }
@@ -1374,7 +1408,7 @@ export class OmtService {
     }
     const recorded = result.nudged?.find(entry => entry.nodeId === nodeId)
     const count = recorded?.nudgeCount ?? 1
-    this.nudges.set(`${runId}:${nodeId}`, { count, at })
+    this.nudges.set(nudgeKey(homeId, runId, nodeId), { count, at })
     const snapshot = await this.fetchRun(homeId, runId)
     const item = snapshot.items.find(candidate => candidate.node_id === nodeId)
     if (item === undefined) {
@@ -1386,13 +1420,13 @@ export class OmtService {
   private sessionOfItem(homeId: string, item: OmtRunItem): string | undefined {
     if (item.executor_session_id === undefined) return undefined
     if (item.executor_session_id === this.actorNamespace) {
-      return this.executors.get(`${homeId}:${item.node_id}`) ?? this.executors.get(item.node_id)
+      return this.executors.get(executorKey(homeId, item.node_id))
     }
     return item.executor_session_id
   }
 
-  private noteExecutor(nodeId: string, sessionId: string): void {
-    this.executors.set(nodeId, sessionId)
+  private noteExecutor(homeId: string, nodeId: string, sessionId: string): void {
+    this.executors.set(executorKey(homeId, nodeId), sessionId)
   }
 
   // ── ui bags ───────────────────────────────────────────────────────────
