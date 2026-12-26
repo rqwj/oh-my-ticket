@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OmtClient, type ClientOptions } from '../packages/client-ts/src/client.ts'
+import { Transport } from '../packages/client-ts/src/transport.ts'
 
 type Request = { id: number; method: string; params: Record<string, any> }
 type Reply = (result: unknown) => void
 type Reject = (code?: string, reason?: string, extra?: object) => void
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
+  vi.useRealTimers()
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
   vi.restoreAllMocks()
 })
@@ -56,7 +58,8 @@ async function fixture(options: ClientOptions = {}) {
     })
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
-  vi.spyOn(OmtClient, 'discoverOrSpawn').mockResolvedValue({ schemaVersion: 1, endpoint, generation: 1, pid: process.pid, bootToken: 'test', startedAt: '' })
+  const descriptor = { schemaVersion: 1, endpoint, generation: 1, pid: process.pid, bootToken: 'test', startedAt: '' }
+  vi.spyOn(OmtClient, 'discoverOrSpawn').mockResolvedValue(descriptor)
   const client = new OmtClient({ noSpawn: true, requestTimeoutMs: 1000, reconnect: { enabled: false }, ...options })
   cleanups.push(async () => {
     client.close()
@@ -65,7 +68,7 @@ async function fixture(options: ClientOptions = {}) {
     rmSync(dir, { recursive: true, force: true })
   })
   await client.connect('dsh', { actorNamespace: 'actor', homes: ['h'], operations: ['node/*'] }, 'test-client', 'session')
-  return { client, calls, handshakes, outcome, get connections() { return connections }, set accept(value: typeof accept) { accept = value }, set enroll(value: typeof enroll) { enroll = value } }
+  return { client, calls, handshakes, outcome, descriptor, get connections() { return connections }, set accept(value: typeof accept) { accept = value }, set enroll(value: typeof enroll) { enroll = value } }
 }
 
 function deferred<T>() {
@@ -163,6 +166,56 @@ describe('credential renewal', () => {
     expect(fx.calls).toHaveLength(1)
   })
 
+  it.each(['backoff', 'discovery', 'handshake'])('close during reconnect %s stops the old connection', async phase => {
+    const onReconnected = vi.fn()
+    const fx = await fixture({ reconnect: { initialDelayMs: 100 }, onReconnected })
+    const connect = vi.spyOn(Transport, 'connect')
+    const discovery = deferred<typeof fx.descriptor>()
+    const handshake = deferred<Reply>()
+    if (phase === 'discovery') vi.mocked(OmtClient.discoverOrSpawn).mockReturnValueOnce(discovery.promise)
+    if (phase === 'handshake') fx.enroll = (_r, reply) => handshake.resolve(reply)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    fx.accept = (_r, _reply, _reject, socket) => socket.destroy()
+    await expect(fx.client.call('node/list')).rejects.toThrow('connection closed')
+    if (phase !== 'backoff') await vi.advanceTimersByTimeAsync(100)
+    const reply = phase === 'handshake' ? await handshake.promise : undefined
+    expect(OmtClient.discoverOrSpawn).toHaveBeenCalledTimes(phase === 'backoff' ? 1 : 2)
+    fx.client.close()
+    discovery.resolve(fx.descriptor)
+    reply?.(fx.outcome('stale'))
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(connect).toHaveBeenCalledTimes(phase === 'handshake' ? 1 : 0)
+    expect(onReconnected).not.toHaveBeenCalled()
+    expect(fx.client.connected).toBe(false)
+    expect(fx.client.credential).toBeNull()
+  })
+
+  it('retires a late reconnect socket without clearing a deliberately reopened client', async () => {
+    const onReconnected = vi.fn()
+    const fx = await fixture({ reconnect: { initialDelayMs: 1 }, onReconnected })
+    const connected = deferred<Transport>()
+    const release = deferred<Transport>()
+    const connect = Transport.connect
+    vi.spyOn(Transport, 'connect').mockImplementationOnce(async (...args) => {
+      connected.resolve(await connect(...args))
+      return release.promise
+    })
+    fx.accept = (_r, _reply, _reject, socket) => socket.destroy()
+    await expect(fx.client.call('node/list')).rejects.toThrow('connection closed')
+    const stale = await connected.promise
+    fx.client.close()
+    const fresh = await fx.client.connect('dsh')
+    fx.accept = (_r, reply) => reply('ok')
+    release.resolve(stale)
+    await fx.client.call('node/list')
+    expect(stale.isConnected).toBe(false)
+    expect(fx.client.credential).toEqual(fresh.credential)
+    expect(fx.handshakes).toHaveLength(2)
+    expect(onReconnected).not.toHaveBeenCalled()
+  })
+
   it('home-scope recovery stays opt-in and retries with the reconnected token', async () => {
     const fx = await fixture({ rehandshakeOnHomeScopeHint: true, reconnect: { initialDelayMs: 1, maxDelayMs: 1 } })
     fx.accept = (r, reply, reject) => r.params.credential.token === 'token-1' ? reject('FORBIDDEN', 'home-not-scoped', { requiresRehandshake: true }) : reply('ok')
@@ -200,6 +253,89 @@ describe('credential renewal', () => {
     offB()
     await fx.client.call('node/list')
     expect([first, second, other]).toEqual([[1], [1, 2], [1, 2, 3]])
+  })
+
+  it('orders replay before a later live frame for each same-home listener', async () => {
+    const fx = await fixture()
+    const held = deferred<Reply>()
+    const all: number[] = []
+    const tail: number[] = []
+    let page = false
+    fx.accept = (r, reply, _reject, socket) => {
+      if (r.method === 'events/resume') {
+        if (r.params.cursor === 0 && !page) {
+          page = true
+          held.resolve(reply)
+          return
+        }
+        return reply({ cursor: r.params.cursor, events: [] })
+      }
+      if (r.method === 'node/list') {
+        for (const cursor of [3, 3]) {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'omt/event', params: { homeId: 'A', cursor } }) + '\n')
+        }
+      }
+      reply('ok')
+    }
+    const off = fx.client.events('A', e => all.push(e.cursor))
+    const offTail = fx.client.events('A', e => tail.push(e.cursor), { since: 2 })
+    const reply = await held.promise
+    await fx.client.call('node/list')
+    reply({ cursor: 2, events: [1, 2].map(cursor => ({ homeId: 'A', cursor })) })
+    await fx.client.call('node/get')
+    expect(all).toEqual([1, 2, 3])
+    expect(tail).toEqual([3])
+    off()
+    offTail()
+  })
+
+  it('finishes all replay pages before draining live cursors once in order', async () => {
+    const fx = await fixture()
+    const received: number[] = []
+    const cursors: number[] = []
+    const events = Array.from({ length: 504 }, (_, i) => ({ homeId: 'A', cursor: i + 1 }))
+    fx.accept = (r, reply, _reject, socket) => {
+      if (r.method !== 'events/resume') return reply('ok')
+      const { cursor } = r.params
+      cursors.push(cursor)
+      if (cursor === 0 || cursor === 500) {
+        for (const n of cursor === 0 ? [504, 500] : [502, 503, 504]) {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', method: 'omt/event', params: events[n - 1] }) + '\n')
+        }
+      }
+      const page = events.slice(cursor, Math.min(cursor + 500, 502))
+      reply({ cursor: page.at(-1)?.cursor ?? cursor, events: page })
+    }
+    const off = fx.client.events('A', e => received.push(e.cursor))
+    // Each barrier follows one page request on the same socket.
+    await fx.client.call('node/list')
+    await fx.client.call('node/get')
+    expect(cursors.slice(0, 2)).toEqual([0, 500])
+    expect(received).toEqual(events.map(e => e.cursor))
+    off()
+  })
+
+  it('reads a fresh tail from the replay cursor if live events overflow the buffer', async () => {
+    const fx = await fixture()
+    const received: number[] = []
+    const cursors: number[] = []
+    const events = Array.from({ length: 502 }, (_, i) => ({ homeId: 'A', cursor: i + 1 }))
+    fx.accept = (r, reply, _reject, socket) => {
+      if (r.method !== 'events/resume') return reply('ok')
+      const { cursor, limit } = r.params
+      cursors.push(cursor)
+      if (cursor === 0) {
+        socket.write(events.slice(1).map(params => JSON.stringify({ jsonrpc: '2.0', method: 'omt/event', params }) + '\n').join(''))
+        return reply({ cursor: 1, events: events.slice(0, 1) })
+      }
+      const page = events.slice(cursor, cursor + limit)
+      reply({ cursor: page.at(-1)?.cursor ?? cursor, events: page })
+    }
+    const off = fx.client.events('A', e => received.push(e.cursor))
+    for (let i = 0; i < 3; i++) await fx.client.call('node/list')
+    expect(cursors).toEqual([0, 1, 501])
+    expect(received).toEqual(events.map(e => e.cursor))
+    off()
   })
 
   it('does not deliver a page or request another after unsubscribing during replay', async () => {
