@@ -16,6 +16,7 @@ import { formatRelative } from '../relative-time.ts'
 import { ITEM_STATE_KEY, RUN_STATUS_KEY, type Translate } from '../locales.ts'
 import { canConfirmItem, canRemoveItem, canRetryItem, groupRuns, runControlActions, type RunControlAction, type RunControlCommand } from '../run-view.ts'
 import type {
+  DocData,
   Notice,
   PanelSection,
   RunDetailState,
@@ -49,7 +50,7 @@ export interface RunBindings {
   readonly runControl: (id: string, action: RunControlCommand, nodeId?: string, sessionId?: string, expectedHomeId?: string) => void
   readonly runConfirm: (id: string, nodeId: string, decision: 'confirm' | 'reject', sessionId?: string, expectedHomeId?: string) => void
   /** 加入 run entry (tree row + doc panel): collect node + subtree. */
-  readonly joinRun: (nodeId: string, sessionId?: string) => void
+  readonly joinRun: (nodeId: string, sessionId?: string, expectedHomeId?: string) => void
   readonly pickRun: (runId: string, sessionId?: string, expectedHomeId?: string) => void
   readonly cancelRunPicker: () => void
 }
@@ -57,7 +58,7 @@ export interface RunBindings {
 export interface RunsViewProps {
   readonly bindings: RunBindings
   /** Open the ticket doc for an item row. */
-  readonly select: (id: string, sessionId?: string) => void
+  readonly select: (id: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string) => void
   readonly sessionId: string | undefined
   readonly t: Translate
 }
@@ -142,7 +143,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
   item: RunItemView
   run: RunSummary
   bindings: RunBindings
-  select: (id: string, sessionId?: string) => void
+  select: RunsViewProps['select']
   sessionId: string | undefined
   t: Translate
 }) {
@@ -156,7 +157,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
           type="button"
           className={css.itemNode}
           title={item.node !== undefined ? `${item.node_id} ${item.node.title}` : item.node_id}
-          onClick={() => select(item.node_id, sessionId)}
+          onClick={() => select(item.node_id, sessionId, undefined, run.homeId)}
         >
           {item.node_id}{item.node !== undefined ? ` ${item.node.title}` : ''}
         </button>
@@ -223,7 +224,7 @@ function ItemRow({ item, run, bindings, select, sessionId, t }: {
 function RunDetail({ detail, bindings, select, sessionId, t }: {
   detail: Extract<RunDetailState, { status: 'ready' }>
   bindings: RunBindings
-  select: (id: string, sessionId?: string) => void
+  select: RunsViewProps['select']
   sessionId: string | undefined
   t: Translate
 }) {

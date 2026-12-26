@@ -9,10 +9,10 @@
  *
  * Endpoints (mutations bump the change hub so SSE clients refetch):
  *   tree        { rootId? }                        → OmtTreeNode[] (full forest or subtree)
- *   search      { query?, limit? }                 → NodeSummary[] (@-trigger candidates)
- *   get         { id }                             → { node, parent?, children, body, runs }
- *   update      { id, ...changes }                 → NodeSummary
- *   execute     { id, sessionId, expectedHome? }                  → NodeSummary (claim + running mark)
+ *   search      { query?, limit? }                 → (NodeSummary & { homeId })[] (@-trigger candidates)
+ *   get         { id, scope?, expectedHomeId? }    → { homeId, node, parent?, children, body, runs }
+ *   update      { id, scope?, expectedHomeId?, ...changes } → NodeSummary
+ *   execute     { id, sessionId, expectedHome?, expectedHomeId? } → NodeSummary (claim + running mark)
  *   recent      { sessionId }                      → NodeSummary[]
  *   reindex     {}                                 → { nodes, edges, skipped }
  *   run-list    {}                                 → { homeId, runs: RunSummary[] } (progress/stalled/grouping flags)
@@ -35,7 +35,7 @@ import {
   savedFiltersSchema,
   type SavedFilters,
 } from './ui-state.ts'
-import { DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService } from './service.ts'
+import { checkTicketHome, DSH_FILTERS_KEY, type ChangeHub, type HomeRef, type OmtService } from './service.ts'
 import type { RecentRegistry } from './recent.ts'
 import { endsExecution, lineageOfHeader, type RunningRegistry } from './running.ts'
 import { describeBoundCatalog, type SkillCatalogEntry } from './prompt-settings.ts'
@@ -73,9 +73,13 @@ const searchPayloadSchema = z.object({
   limit: z.number().int().min(1).max(100).default(20),
   ...sessionField,
 }).strict()
-const getPayloadSchema = z.object({ id: z.string().min(1), scope: z.enum(['workspace', 'global']).optional(), ...sessionField }).strict()
-const updatePayloadSchema = z.object({
+const getPayloadSchema = z.object({
   id: z.string().min(1),
+  scope: z.enum(['workspace', 'global']).optional(),
+  expectedHomeId: z.string().min(1).optional(),
+  ...sessionField,
+}).strict()
+const updatePayloadSchema = getPayloadSchema.extend({
   title: z.string().min(1).optional(),
   status: z.enum(['open', 'in_progress', 'done', 'blocked', 'skipped']).optional(),
   archived: z.boolean().optional(),
@@ -83,9 +87,7 @@ const updatePayloadSchema = z.object({
   append: z.string().min(1).optional(),
   body: z.string().optional(),
   expectedRevision: z.number().int().nonnegative().optional(),
-  scope: z.enum(['workspace', 'global']).optional(),
-  ...sessionField,
-}).strict()
+})
 const reindexPayloadSchema = z.object({ ...sessionField }).strict()
 const skillsPayloadSchema = z.object({ ...sessionField }).strict()
 const recentPayloadSchema = z.object({ sessionId: z.string().min(1) }).strict()
@@ -93,6 +95,7 @@ const executePayloadSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   expectedHome: z.string().min(1).optional(),
+  expectedHomeId: z.string().min(1).optional(),
 }).strict()
 const createPayloadSchema = z.object({
   type: z.enum(['epic', 'story', 'substory', 'ticket', 'subticket']),
@@ -418,7 +421,8 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const { query, limit } = parsed.data
           const home = await homeFor(parsed.data.sessionId)
           // Empty query backs the just-typed-'@' candidate list: latest nodes first.
-          return ok(await service.search(home, query.trim(), limit))
+          const nodes = await service.search(home, query.trim(), limit)
+          return ok(nodes.map(node => ({ ...node, homeId: home.homeId })))
         }
         case 'get': {
           const parsed = getPayloadSchema.safeParse(payload)
@@ -430,6 +434,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const result = parsed.data.scope === undefined
             ? await service.showNode(parsed.data.id, cwd)
             : await service.showNodeIn(await service.homeForScope(cwd, parsed.data.scope), parsed.data.id)
+          checkTicketHome(result.home, parsed.data.expectedHomeId)
           recent?.touch(parsed.data.sessionId, parsed.data.id)
           const runningInfo = running?.get(parsed.data.id, result.home.homeId)
           // 所属 run 链接 (TICKET-0068): every non-terminal run holding
@@ -444,6 +449,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             progress: progressFromCounts(link.progress),
           }))
           return ok({
+            homeId: result.home.homeId,
             ...(result.home.path !== undefined ? { home: result.home.path } : {}),
             ...(result.home.kind !== undefined ? { scope: result.home.kind } : {}),
             ...(runningInfo !== undefined ? { running: runningInfo } : {}),
@@ -473,7 +479,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
             return badRequest('workspace scope requires a live session with a cwd', [])
           }
           const input = { id: parsed.data.id, title, status, archived, priority, append, body, expectedRevision }
-          const context = { cwd, sessionId: parsed.data.sessionId }
+          const context = { cwd, sessionId: parsed.data.sessionId, expectedHomeId: parsed.data.expectedHomeId }
           const { node, home } = scope === undefined
             ? await service.updateNode(input, context)
             : await service.updateNodeIn(await service.homeForScope(cwd, scope), input, context)
@@ -522,6 +528,7 @@ export function createOmtRpcHandler(service: OmtService, options: HandlerOptions
           const { node, home } = await service.executeNode(parsed.data.id, {
             cwd: cwdOf(parsed.data.sessionId),
             expectedHome: parsed.data.expectedHome,
+            expectedHomeId: parsed.data.expectedHomeId,
             sessionId: parsed.data.sessionId,
           })
           running?.start(

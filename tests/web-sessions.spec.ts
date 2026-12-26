@@ -43,6 +43,65 @@ afterEach(() => {
 })
 
 describe('DSH Web workspace changes', () => {
+  it('reads and caches qualified references by owner and rejects mismatched replies', async () => {
+    const original = id + '@old%2Chome'
+    const replacement = id + '@new'
+    let homeId = 'old,home'
+    const { controller, calls } = setup(method => method === 'get'
+      ? Promise.resolve(ok({ homeId, scope: 'workspace', node: { id, title: homeId } })) : undefined)
+    controller.noteSession('A')
+    await controller.ensureSummaries('A', [original, replacement, id, id + '@bad%'])
+    expect(calls.map(c => c.args.expectedHomeId)).toEqual(['old,home', 'new', undefined])
+    expect(controller.summaries.getSnapshot()).toMatchObject({ [original]: { id, title: 'old,home' } })
+    expect(controller.summaries.getSnapshot()[replacement]).toBeUndefined()
+    expect(controller.summaries.getSnapshot()[id]).toBeUndefined()
+    homeId = 'new'
+    await controller.ensureSummaries('A', [original, replacement])
+    expect(calls).toHaveLength(4)
+    expect(controller.summaries.getSnapshot()[replacement]?.title).toBe('new')
+    expect(controller.summaries.getSnapshot()[original]?.title).toBe('old,home')
+    await controller.select(original, 'A')
+    expect(calls.at(-1)?.args).toMatchObject({ id, expectedHomeId: 'old,home' })
+    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'error', id, homeId: 'old,home' })
+    expect(controller.active.getSnapshot()).toBeUndefined()
+    await controller.select(replacement, 'A')
+    expect(controller.active.getSnapshot()).toMatchObject({ id, homeId: 'new' })
+    controller.dispose()
+  })
+
+  it('uses the opened document owner on updates, execution and run joins at a reused path', async () => {
+    const ack = deferred()
+    const homeId = 'original'
+    const { controller, calls } = setup(method => {
+      if (method === 'get') return Promise.resolve(ok({ homeId, home: '/same', scope: 'workspace', body: 'v1', node: { id, revision: 1 } }))
+      if (method === 'execute') return ack.result
+      if (method === 'run-list') return Promise.resolve(ok({ homeId: 'replacement', runs: [] }))
+    })
+    controller.noteSession('A')
+    await controller.select(id, 'A', 'workspace')
+    expect(controller.active.getSnapshot()).toMatchObject({ id, homeId })
+    await controller.setPriority(id, 1, 'A', 'workspace')
+    await controller.setStatus(id, 'open', 'A', 'workspace')
+    await controller.rename(id, 'title', 'A', 'workspace')
+    await controller.appendNote(id, 'note', 'A', 'workspace')
+    await controller.setArchived(id, false, 'A', 'workspace')
+    await controller.saveBody(id, 'draft', 1, 'A', 'workspace')
+    expect(calls.filter(c => c.method === 'update').map(c => c.args.expectedHomeId)).toEqual(Array(6).fill(homeId))
+    expect(calls.filter(c => c.method === 'get').slice(1).every(c => c.args.expectedHomeId === homeId)).toBe(true)
+    await controller.joinRun(id, 'A', homeId)
+    expect(calls.some(c => c.method === 'run-create')).toBe(false)
+    const result = controller.executeTicket(id, 'A')
+    expect(calls.at(-1)?.args).toMatchObject({ id, expectedHome: '/same', expectedHomeId: homeId })
+    const current = controller.doc.getSnapshot()
+    if (current.status !== 'ready') throw new Error('document not ready')
+    controller.doc.set({ ...current, data: { ...current.data, homeId: 'replacement' } })
+    ack.resolve(ok({ id }))
+    expect(await result).toBe(false)
+    expect(await controller.executeTicket(id, 'A', homeId)).toBe(false)
+    expect(calls.filter(c => c.method === 'execute')).toHaveLength(1)
+    controller.dispose()
+  })
+
   it.each(['accepted', 'denied', 'offline', 'same-id', 'session', 'closed', 'disposed', 'wrong-id'])(
     'only hands a confirmed execution for the current document to the composer (%s)', async outcome => {
       const ack = deferred()
@@ -279,6 +338,46 @@ function eventStream(controller: OmtController) {
 }
 
 describe('DSH Web document refresh', () => {
+  it.each(['offline', 'body', 'home'] as const)('protects the base if editing begins during a same-ticket read (%s)', async change => {
+    const reply = deferred()
+    const base = { homeId: 'one', home: '/same', scope: 'workspace', body: 'v1', node: { id, revision: 1 } }
+    let reads = 0
+    const { controller } = setup(method => method === 'get' ? (++reads === 1 ? Promise.resolve(ok(base)) : reply.result) : undefined)
+    await controller.select(id, 'A', 'workspace')
+    const before = controller.doc.getSnapshot()
+    const pin = controller.active.getSnapshot()
+    const read = controller.select(id, 'A', undefined, 'one')
+    controller.setBodyEditing(true)
+    if (change === 'offline') reply.resolve({ ok: false, error: { message: 'offline' } })
+    if (change === 'body') reply.resolve(ok({ ...base, body: 'v1\n', node: { id, revision: 2 } }))
+    if (change === 'home') reply.resolve(ok({ ...base, homeId: 'two' }))
+    await read
+    expect(controller.doc.getSnapshot()).toBe(before)
+    expect(controller.active.getSnapshot()).toBe(pin)
+    controller.dispose()
+  })
+
+  it('ignores a reselect reply that predates an acknowledged save', async () => {
+    const old = deferred()
+    const base = { homeId: 'one', home: '/same', scope: 'workspace', body: 'v1', node: { id, revision: 1 } }
+    let reads = 0
+    const { controller } = setup(method => {
+      if (method !== 'get') return
+      if (++reads === 1) return Promise.resolve(ok(base))
+      if (reads === 2) return old.result
+      return Promise.resolve(ok({ ...base, body: 'saved', node: { id, revision: 2 } }))
+    })
+    await controller.select(id, 'A', 'workspace')
+    controller.setBodyEditing(true)
+    const reselection = controller.select(id, 'A', 'workspace', 'one')
+    await controller.saveBody(id, 'saved', 1, 'A', 'workspace', 'one')
+    controller.setBodyEditing(false)
+    old.resolve(ok(base))
+    await reselection
+    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'ready', data: { body: 'saved', node: { revision: 2 } } })
+    controller.dispose()
+  })
+
   it('leaves a new draft untouched if an earlier save finishes after closing and reopening', async () => {
     const reply = deferred()
     const { controller, calls } = setup(method => method === 'update' ? reply.result : undefined)

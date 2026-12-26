@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createOmtRpcHandler } from '../src/host/rpc.ts'
+import { RecentRegistry } from '../src/host/recent.ts'
 import type { OmtService } from '../src/host/service.ts'
 import { createRuntimeFixture, type RuntimeFixture } from './mocks/runtime-fixture.ts'
 
@@ -38,12 +39,17 @@ it('initializes an absent .omt only for explicit workspace Epic creation', async
   mkdirSync(cwd)
   const path = join(cwd, '.omt')
   const sessionId = 'new-session'
-  const call = createOmtRpcHandler(service, { agents: {
+  const recent = new RecentRegistry()
+  const call = createOmtRpcHandler(service, { recent, agents: {
     get: id => id === sessionId ? { session: { header: { cwd } } } : undefined,
   } })
   const scope = 'workspace'
   const id = 'EPIC-0001'
+  const expectedHomeId = fixture.globalHome.homeId
   expect((await call('tree', { sessionId })).ok).toBe(true)
+  expect(await call('search', { sessionId })).toMatchObject({ ok: true, value: expect.arrayContaining([
+    expect.objectContaining({ id, homeId: expectedHomeId }),
+  ]) })
   expect((await call('create', { sessionId, scope: 'global', type: 'epic', title: 'Global' })).ok).toBe(true)
   expect((await call('create', { sessionId: 'unavailable', scope, type: 'epic', title: 'Stale' })).ok).toBe(false)
   expect((await call('get', { sessionId, scope, id })).ok).toBe(false)
@@ -51,11 +57,16 @@ it('initializes an absent .omt only for explicit workspace Epic creation', async
   expect(existsSync(path)).toBe(false)
   const created = await call('create', { type: 'epic', title: 'Local', scope, sessionId })
   expect(created).toMatchObject({ ok: true, value: { id } })
+  recent.touch(sessionId, 'OTHER')
+  expect((await call('get', { id, sessionId, expectedHomeId })).ok).toBe(false)
+  expect((await call('update', { id, sessionId, expectedHomeId, title: 'Wrong' })).ok).toBe(false)
+  expect(recent.list(sessionId)[0]).toBe('OTHER')
+  const workspaceHomeId = (await service.homeFor(cwd)).homeId
   expect(await call('get', { id, sessionId })).toMatchObject({
-    ok: true, value: { scope, home: path, node: { title: 'Local' } },
+    ok: true, value: { scope, home: path, homeId: workspaceHomeId, node: { title: 'Local' } },
   })
-  expect(await call('get', { id, sessionId, scope: 'global' })).toMatchObject({
-    ok: true, value: { node: { title: '用户体系' } },
+  expect(await call('get', { id, sessionId, scope: 'global', expectedHomeId })).toMatchObject({
+    ok: true, value: { homeId: expectedHomeId, node: { title: '用户体系' } },
   })
 })
 

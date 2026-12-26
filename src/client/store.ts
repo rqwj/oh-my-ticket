@@ -33,6 +33,8 @@ export interface NodeSummary {
 export interface DocData {
   /** Returned by the daemon for tickets excluded from ordinary execution. */
   readonly executionRestricted?: boolean
+  /** Daemon-issued owner. A recreated library may reuse its predecessor's path. */
+  readonly homeId?: string
   /** OMT home of the owning core (absolute path copy). */
   readonly home?: string
   /** Owning home kind, used to qualify later mutations when ids collide. */
@@ -56,14 +58,15 @@ export type TreeState =
 
 export type DocState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading'; readonly id: string; readonly sessionId?: string; readonly scope?: DocData['scope'] }
+  | { readonly status: 'loading'; readonly id: string; readonly sessionId?: string; readonly scope?: DocData['scope']; readonly homeId?: string }
   | { readonly status: 'ready'; readonly data: DocData; readonly sessionId?: string }
-  | { readonly status: 'error'; readonly id: string; readonly message: string; readonly sessionId?: string; readonly scope?: DocData['scope'] }
+  | { readonly status: 'error'; readonly id: string; readonly message: string; readonly sessionId?: string; readonly scope?: DocData['scope']; readonly homeId?: string }
 
 /** The active ticket fact shown in the composer dock strip. */
 export interface ActiveInfo {
   readonly sessionId?: string
   readonly home?: string
+  readonly homeId?: string
   readonly id: string
   readonly title: string
   readonly status: OmtTreeNode['status']

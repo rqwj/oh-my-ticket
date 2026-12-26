@@ -121,6 +121,20 @@ export interface HomeRef {
   readonly path?: string
 }
 
+/** A path can be reused by a different home after a restart. Only compare
+ * against an owner already resolved by the host, never route by a client id. */
+export function checkTicketHome(home: HomeRef, expectedHomeId?: string): void {
+  if (expectedHomeId !== undefined && home.homeId !== expectedHomeId) {
+    throw new OmtError('INVALID_INPUT', 'Ticket home changed. Reopen the ticket before continuing.')
+  }
+}
+
+interface TicketContext {
+  cwd?: string
+  sessionId?: string
+  expectedHomeId?: string
+}
+
 /** home/declare deduplicates canonical paths but the handshake retains the
  * original spelling. Aliases must still point to that directory on reuse. */
 function matchesHomePath(home: HomeRef, local: string): boolean {
@@ -1031,7 +1045,7 @@ export class OmtService {
 
   async updateNode(
     input: NodeUpdateInput,
-    context: { cwd?: string; sessionId?: string } = {},
+    context: TicketContext = {},
   ): Promise<{ node: OmtNode; home: HomeRef }> {
     const { home } = await this.resolveNodeHome(input.id, context.cwd)
     return await this.updateNodeIn(home, input, context)
@@ -1040,8 +1054,9 @@ export class OmtService {
   async updateNodeIn(
     home: HomeRef,
     input: NodeUpdateInput,
-    context: { cwd?: string; sessionId?: string } = {},
+    context: TicketContext = {},
   ): Promise<{ node: OmtNode; home: HomeRef }> {
+    checkTicketHome(home, context.expectedHomeId)
     try {
       const result = await this.rpc<{ node: NodeView }>('node/update', {
         homeId: home.homeId,
@@ -1069,9 +1084,10 @@ export class OmtService {
     }
   }
 
-  async executeNode(id: string, context: { cwd?: string; sessionId?: string; expectedHome?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
+  async executeNode(id: string, context: TicketContext & { expectedHome?: string } = {}): Promise<{ node: OmtNode; home: HomeRef }> {
     const { home } = await this.resolveNodeHome(id, context.cwd)
     // Resolve on the host. The caller can constrain the result, never select a path.
+    checkTicketHome(home, context.expectedHomeId)
     if (context.expectedHome !== undefined && home.path !== context.expectedHome) {
       throw new OmtError('INVALID_INPUT', 'Ticket home changed. Reopen the ticket before executing.')
     }

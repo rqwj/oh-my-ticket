@@ -5,7 +5,7 @@
  * by index.ts through attachDetailsShadow (dynamic register/dispose).
  */
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { RpcCaller } from './trigger/source.ts'
+import { parseTicketRef, type RpcCaller } from './trigger/source.ts'
 import type { FloatPos, FloatSize } from './float-geometry.ts'
 import type { RunControlCommand } from './run-view.ts'
 import { DEFAULT_SAVED_FILTERS, type SavedFilters } from './saved-filters.ts'
@@ -47,6 +47,10 @@ function errorMessage(result: RpcValue): string {
   return result.ok ? '' : result.error.message
 }
 
+function sameDocument(base: DocData, next: DocData): boolean {
+  return base.node.id === next.node.id && base.scope === next.scope && base.home === next.home && base.homeId === next.homeId
+}
+
 export class OmtController {
   readonly drawerOpen: SnapshotStore<boolean> = createSnapshotStore(false)
   /** Drawer width in px (persisted; drag-clamped 240–480). */
@@ -64,7 +68,7 @@ export class OmtController {
   readonly active: SnapshotStore<ActiveInfo | undefined> = createSnapshotStore(undefined)
   /** Per-session related tickets backing the turn-tail list. */
   readonly related: SnapshotStore<Record<string, readonly NodeSummary[]>> = createSnapshotStore({})
-  /** id → summary cache (reference bar needs live title/status by bare ref). */
+  /** Keep the full reference as key. Ticket numbers repeat across libraries. */
   readonly summaries: SnapshotStore<Record<string, NodeSummary>> = createSnapshotStore({})
   /** Run list snapshot backing the Runs 区块 (TICKET-0068). */
   readonly runs: SnapshotStore<RunListState> = createSnapshotStore({ status: 'idle' })
@@ -223,26 +227,21 @@ export class OmtController {
     }, 300)
   }
 
-  /** Merge summaries into the id cache. */
-  noteSummaries = (summaries: readonly NodeSummary[]): void => {
-    if (summaries.length === 0) return
-    this.summaries.update(draft => {
-      for (const summary of summaries) draft[summary.id] = summary
-    })
-  }
-
   /** Fetch any uncached summaries (reference bar display data). */
-  ensureSummaries = async (sessionId: string, ids: readonly string[]): Promise<void> => {
+  ensureSummaries = async (sessionId: string, refs: readonly string[]): Promise<void> => {
     if (!this.isStaged(sessionId)) return
     const session = this.sessionRevision
-    const missing = ids.filter(id => this.summaries.getSnapshot()[id] === undefined)
-    for (const id of missing) {
-      const result = await this.rpc.call('/omt', 'get', { sessionId, id }).catch(() => undefined)
+    for (const ref of refs) {
+      if (this.summaries.getSnapshot()[ref] !== undefined) continue
+      const { id, homeId } = parseTicketRef(ref)
+      if (!id || homeId === '') continue
+      const result = await this.readDocument(id, sessionId, undefined, homeId)
       if (session !== this.sessionRevision) return
-      if (result?.ok) {
-        const { node } = result.value as { node: NodeSummary }
-        this.noteSummaries([{ id: node.id, type: node.type, title: node.title, status: node.status, archived: node.archived, priority: node.priority }])
-      }
+      if (!result.ok || result.value.homeId !== homeId) continue
+      const { type, title, status, archived, priority } = result.value.node
+      this.summaries.update(draft => {
+        draft[ref] = { id, type, title, status, archived, priority }
+      })
     }
   }
 
@@ -372,7 +371,7 @@ export class OmtController {
     await this.refreshTree(sessionId)
     const doc = this.doc.getSnapshot()
     if (doc.status === 'ready' && !this.bodyEditing && doc.sessionId === sessionId) {
-      await this.select(doc.data.node.id, sessionId, doc.data.scope)
+      await this.select(doc.data.node.id, sessionId, doc.data.scope, doc.data.homeId)
     }
   }
 
@@ -391,14 +390,20 @@ export class OmtController {
     await this.rpc.call('/omt', 'filters-set', { sessionId, filters })
   }
 
-  private readDocument(id: string, sessionId?: string, scope?: DocData['scope']): Promise<RpcValue> {
-    return this.rpc.call('/omt', 'get', { sessionId, id, ...(scope !== undefined ? { scope } : {}) })
+  private async readDocument(id: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string) {
+    const result = await this.rpc.call('/omt', 'get', { sessionId, id, scope, expectedHomeId })
       .catch(() => ({ ok: false as const, error: { message: 'OMT connection interrupted' } }))
+    if (!result.ok) return result
+    const data = result.value as DocData
+    if (data.node?.id !== id || (expectedHomeId !== undefined && data.homeId !== expectedHomeId)) {
+      return { ok: false as const, error: { message: 'Ticket home changed. Reopen the ticket before continuing.' } }
+    }
+    return { ok: true as const, value: data }
   }
 
   private pin(data: DocData, sessionId?: string): void {
     const { id, title, status, priority } = data.node
-    this.active.set({ id, title, status, priority, sessionId, scope: data.scope, home: data.home })
+    this.active.set({ id, title, status, priority, sessionId, scope: data.scope, home: data.home, homeId: data.homeId })
   }
 
   private showDocument(data: DocData, sessionId?: string): void {
@@ -430,11 +435,11 @@ export class OmtController {
     const read = { pending: false }
     this.documentRead = read
     try {
-      const result = await this.readDocument(pin.id, pin.sessionId, pin.scope)
+      const result = await this.readDocument(pin.id, pin.sessionId, pin.scope, pin.homeId)
       if (!result.ok || this.documentRead !== read || this.bodyEditing
         || this.doc.getSnapshot() !== doc || this.active.getSnapshot() !== pin) return
-      const data = result.value as DocData
-      if (data.node.id !== pin.id || data.scope !== pin.scope || data.home !== pin.home) return
+      const data = result.value
+      if (data.homeId !== pin.homeId || data.scope !== pin.scope || data.home !== pin.home) return
       if (doc.status === 'ready') this.showDocument(data, pin.sessionId)
       else this.pin(data, pin.sessionId)
     } finally {
@@ -443,23 +448,33 @@ export class OmtController {
   }
 
   /** Select a node: load its doc, pin it active, shadow the details panel. */
-  select = async (id: string, sessionId?: string, scope?: DocData['scope']): Promise<void> => {
+  select = async (ref: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
+    const { id, homeId } = parseTicketRef(ref)
+    if (!id || homeId === '' || (homeId !== undefined && expectedHomeId !== undefined && homeId !== expectedHomeId)) return
+    expectedHomeId ??= homeId
     ++this.selectRevision
     const read = { pending: false }
     this.documentRead = read
     const doc = this.doc.getSnapshot()
-    if (doc.status !== 'ready' || doc.data.node.id !== id || doc.sessionId !== sessionId || doc.data.scope !== scope) {
-      this.doc.set({ status: 'loading', id, sessionId, scope })
+    const same = doc.status === 'ready' && doc.data.node.id === id && doc.sessionId === sessionId
+      && (scope === undefined || doc.data.scope === scope)
+      && (expectedHomeId === undefined || doc.data.homeId === expectedHomeId)
+    if (same && this.bodyEditing) expectedHomeId ??= doc.data.homeId
+    if (!same) {
+      this.doc.set({ status: 'loading', id, sessionId, scope, homeId: expectedHomeId })
     }
     if (!this.layout) this.ensureDetailsShadow()
     try {
-      const result = await this.readDocument(id, sessionId, scope)
-      if (this.documentRead !== read) return
+      const result = await this.readDocument(id, sessionId, scope, expectedHomeId)
+      if (this.documentRead !== read || (same && this.doc.getSnapshot() !== doc)) return
+      // An editor can be opened while the read is in flight. Keep its raw
+      // base and revision mounted through failures or a concurrent body edit.
+      if (same && this.bodyEditing && (!result.ok || !sameDocument(doc.data, result.value) || doc.data.body !== result.value.body)) return
       if (!result.ok) {
-        this.doc.set({ status: 'error', id, sessionId, scope, message: errorMessage(result) })
+        this.doc.set({ status: 'error', id, sessionId, scope, homeId: expectedHomeId, message: errorMessage(result) })
         return
       }
-      this.showDocument(result.value as DocData, sessionId)
+      this.showDocument(result.value, sessionId)
       this.ensureDetailsShadow()
       this.layout?.openDetails()
     } finally {
@@ -524,23 +539,23 @@ export class OmtController {
   }
 
   /** Only an acknowledged claim for the still-visible document can trigger a send. */
-  executeTicket = async (id: string, sessionId?: string): Promise<boolean> => {
+  executeTicket = async (id: string, sessionId?: string, expectedHomeId?: string): Promise<boolean> => {
     const doc = this.doc.getSnapshot()
     if (!sessionId || !this.isStaged(sessionId) || doc.status !== 'ready' || doc.sessionId !== sessionId
       || doc.data.node.id !== id || doc.data.scope === 'global' || doc.data.executionRestricted
-      || doc.data.node.archived || doc.data.running || !doc.data.home) return false
+      || doc.data.node.archived || doc.data.running || !doc.data.home
+      || (expectedHomeId !== undefined && expectedHomeId !== doc.data.homeId)) return false
 
     const session = this.sessionRevision
     const selection = this.selectRevision
-    const result = await this.rpc.call('/omt', 'execute', { sessionId, id, expectedHome: doc.data.home })
+    const result = await this.rpc.call('/omt', 'execute', { sessionId, id, expectedHome: doc.data.home, expectedHomeId: doc.data.homeId })
       .catch(() => undefined)
     if (!result?.ok || (result.value as NodeSummary | undefined)?.id !== id) return false
 
     // The claim itself may have refreshed the running mark through SSE.
     const current = this.doc.getSnapshot()
     if (session !== this.sessionRevision || selection !== this.selectRevision
-      || current.status !== 'ready' || current.sessionId !== sessionId || current.data.node.id !== id
-      || current.data.home !== doc.data.home || current.data.scope !== doc.data.scope
+      || current.status !== 'ready' || current.sessionId !== sessionId || !sameDocument(doc.data, current.data)
       || current.data.executionRestricted || current.data.node.archived
       || (current.data.running && current.data.running.sessionId !== sessionId)) return false
     void this.refreshTree(sessionId)
@@ -548,26 +563,22 @@ export class OmtController {
     return true
   }
 
-  rename = async (id: string, title: string, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
+  rename = async (id: string, title: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
     const trimmed = title.trim()
     if (trimmed === '') return
-    await this.rpc.call('/omt', 'update', { sessionId, id, title: trimmed, ...(scope !== undefined ? { scope } : {}) })
-    await this.afterMutation(id, sessionId, scope)
+    await this.updateDocument(id, { title: trimmed }, sessionId, scope, expectedHomeId)
   }
 
-  setPriority = async (id: string, priority: number, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
-    await this.rpc.call('/omt', 'update', { sessionId, id, priority, ...(scope !== undefined ? { scope } : {}) })
-    await this.afterMutation(id, sessionId, scope)
+  setPriority = async (id: string, priority: number, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
+    await this.updateDocument(id, { priority }, sessionId, scope, expectedHomeId)
   }
 
-  setArchived = async (id: string, archived: boolean, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
-    await this.rpc.call('/omt', 'update', { sessionId, id, archived, ...(scope !== undefined ? { scope } : {}) })
-    await this.afterMutation(id, sessionId, scope)
+  setArchived = async (id: string, archived: boolean, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
+    await this.updateDocument(id, { archived }, sessionId, scope, expectedHomeId)
   }
 
-  setStatus = async (id: string, status: ActiveInfo['status'], sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
-    await this.rpc.call('/omt', 'update', { sessionId, id, status, ...(scope !== undefined ? { scope } : {}) })
-    await this.afterMutation(id, sessionId, scope)
+  setStatus = async (id: string, status: ActiveInfo['status'], sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
+    await this.updateDocument(id, { status }, sessionId, scope, expectedHomeId)
   }
 
   private bodyEditing = false
@@ -576,17 +587,8 @@ export class OmtController {
     this.bodyEditing = editing
   }
 
-  saveBody = async (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
-    const selection = this.selectRevision
-    const result = await this.rpc.call('/omt', 'update', {
-      sessionId,
-      id,
-      body,
-      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-      ...(scope !== undefined ? { scope } : {}),
-    })
-    if (!result.ok) throw new Error(result.error.message)
-    await this.afterMutation(id, sessionId, scope, selection)
+  saveBody = async (id: string, body: string, expectedRevision: number | undefined, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
+    await this.updateDocument(id, { body, expectedRevision }, sessionId, scope, expectedHomeId)
   }
 
   createNode = async (
@@ -600,11 +602,10 @@ export class OmtController {
     return created.id
   }
 
-  appendNote = async (id: string, text: string, sessionId?: string, scope?: 'workspace' | 'global'): Promise<void> => {
+  appendNote = async (id: string, text: string, sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string): Promise<void> => {
     const trimmed = text.trim()
     if (trimmed === '') return
-    await this.rpc.call('/omt', 'update', { sessionId, id, append: trimmed, ...(scope !== undefined ? { scope } : {}) })
-    await this.afterMutation(id, sessionId, scope)
+    await this.updateDocument(id, { append: trimmed }, sessionId, scope, expectedHomeId)
   }
 
   private ensureDetailsShadow(): void {
@@ -624,35 +625,49 @@ export class OmtController {
     }
   }
 
-  private async afterMutation(id: string, sessionId?: string, scope?: 'workspace' | 'global', savedSelection?: number): Promise<void> {
-    const base = this.doc.getSnapshot()
+  private async updateDocument(
+    id: string,
+    changes: { title?: string; status?: ActiveInfo['status']; priority?: number; archived?: boolean; append?: string; body?: string; expectedRevision?: number },
+    sessionId?: string, scope?: DocData['scope'], expectedHomeId?: string,
+  ): Promise<void> {
     const selection = this.selectRevision
     const session = this.sessionRevision
+    const selected = this.doc.getSnapshot()
+    if (selected.status === 'ready' && selected.sessionId === sessionId && selected.data.node.id === id && selected.data.scope === scope) {
+      expectedHomeId ??= selected.data.homeId
+    }
+    const updated = await this.rpc.call('/omt', 'update', { sessionId, id, scope, expectedHomeId, ...changes })
+      .catch(error => {
+        if (changes.body !== undefined) throw error
+        return { ok: false as const, error: { message: 'OMT connection interrupted' } }
+      })
+    if (!updated.ok) {
+      if (changes.body !== undefined) throw new Error(updated.error.message)
+      if (session === this.sessionRevision && selection === this.selectRevision) this.setNotice({ kind: 'error', text: updated.error.message })
+      return
+    }
     await this.refreshTree(sessionId)
-    if (selection !== this.selectRevision || (savedSelection !== undefined && savedSelection !== selection)) return
-    if (this.bodyEditing && savedSelection === undefined) {
-      if (base.status !== 'ready' || base.data.node.id !== id || base.sessionId !== sessionId
-        || (this.currentSessionId !== undefined && this.currentSessionId !== sessionId)
-        || (scope !== undefined && base.data.scope !== scope)) return
+    if (selection !== this.selectRevision || session !== this.sessionRevision) return
+    const base = this.doc.getSnapshot()
+    if (base.status !== 'ready' || base.data.node.id !== id || base.sessionId !== sessionId
+      || (scope !== undefined && base.data.scope !== scope)
+      || (expectedHomeId !== undefined && base.data.homeId !== expectedHomeId)) return
+    if (this.bodyEditing) {
+      if (!this.isStaged(sessionId)) return
       // Stay ready so DocPanel retains its draft. A new revision is safe only
       // when the server's raw body still equals the editor's committed base.
       const unchanged = (): boolean => this.bodyEditing && this.doc.getSnapshot() === base
         && this.selectRevision === selection && this.sessionRevision === session
       if (!unchanged()) return
-      const result = await this.rpc.call('/omt', 'get', { sessionId, id, scope: base.data.scope }).catch(() => undefined)
-      if (!result?.ok || !unchanged()) return
-      const data = result.value as DocData
-      if (data.node.id !== id || data.scope !== base.data.scope || data.home !== base.data.home
-        || data.body !== base.data.body) return
+      const result = await this.readDocument(id, sessionId, base.data.scope, base.data.homeId)
+      if (!result.ok || !unchanged()) return
+      const data = result.value
+      if (!sameDocument(base.data, data) || (changes.body === undefined && data.body !== base.data.body)) return
       this.doc.set({ status: 'ready', data, sessionId })
       this.pin(data, sessionId)
       return
     }
-    const doc = this.doc.getSnapshot()
-    if (doc.status === 'ready' && doc.data.node.id === id && doc.sessionId === sessionId
-      && (scope === undefined || doc.data.scope === scope)) {
-      await this.select(id, sessionId, doc.data.scope)
-    }
+    await this.select(id, sessionId, base.data.scope, base.data.homeId)
   }
 
   // ── run flows (STORY-0013) ─────────────────────────────────────────────
@@ -801,8 +816,9 @@ export class OmtController {
     // confirm → ticket done; reject → the 待确认 badge clears. Reload the
     // ticket doc when it is the one on stage.
     const doc = this.doc.getSnapshot()
-    if (doc.status === 'ready' && doc.data.node.id === nodeId && doc.sessionId === sessionId && !this.bodyEditing) {
-      await this.select(nodeId, sessionId, doc.data.scope)
+    if (doc.status === 'ready' && doc.data.node.id === nodeId && doc.sessionId === sessionId && !this.bodyEditing
+      && (expectedHomeId === undefined || doc.data.homeId === expectedHomeId)) {
+      await this.select(nodeId, sessionId, doc.data.scope, doc.data.homeId)
     }
   }
 
@@ -821,18 +837,18 @@ export class OmtController {
    * joinRun sets `joining` before its first await and a concurrent call
    * returns immediately (guard-first, like pickRun).
    */
-  joinRun = async (nodeId: string, sessionId?: string): Promise<void> => {
+  joinRun = async (nodeId: string, sessionId?: string, expectedHomeId?: string): Promise<void> => {
     const session = this.sessionRevision
     if (this.joining === session) return
     this.joining = session
     try {
-      await this.joinRunInner(nodeId, sessionId)
+      await this.joinRunInner(nodeId, sessionId, expectedHomeId)
     } finally {
       if (this.joining === session) this.joining = undefined
     }
   }
 
-  private async joinRunInner(nodeId: string, sessionId?: string): Promise<void> {
+  private async joinRunInner(nodeId: string, sessionId?: string, expectedHomeId?: string): Promise<void> {
     if (!this.isStaged(sessionId)) return
     const session = this.sessionRevision
     const result = await this.rpc.call('/omt', 'run-list', sessionId === undefined ? {} : { sessionId })
@@ -842,6 +858,10 @@ export class OmtController {
       return
     }
     const { homeId, runs } = result.value as RunListData
+    if (expectedHomeId !== undefined && homeId !== expectedHomeId) {
+      this.setNotice({ kind: 'error', text: 'Ticket home changed. Reopen the ticket before continuing.' })
+      return
+    }
     this.runs.set({ status: 'ready', homeId, runs })
     const active = runs.filter(entry => entry.active)
     if (active.length === 0) {

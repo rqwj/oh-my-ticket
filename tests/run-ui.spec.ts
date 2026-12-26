@@ -40,6 +40,7 @@ function makeController(extra?: Record<string, RpcResultLike>): OmtController {
         return {
           ok: true,
           value: {
+            homeId: 'run-home',
             node: { id: payload.id, type: 'ticket', title: '登录接口', status: 'open', priority: 0, path: 'p', created_at: '', updated_at: '', children: [] },
             children: [],
             body: '## 描述',
@@ -156,7 +157,7 @@ describe('runControl / runConfirm', () => {
     expect(calls.some(call => call.endpoint === 'run-show')).toBe(false)
     expect(calls.some(call => call.endpoint === 'run-list')).toBe(false)
     // The confirmed ticket's doc reloads (item done → ticket done).
-    expect(calls.some(call => call.endpoint === 'get' && call.payload.id === 'TICKET-0002')).toBe(true)
+    expect(calls.find(call => call.endpoint === 'get')?.payload).toMatchObject({ id: 'TICKET-0002', expectedHomeId: 'run-home' })
   })
 
   it('runConfirm surfaces conflicts as an error notice', async () => {

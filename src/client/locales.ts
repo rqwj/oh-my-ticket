@@ -175,6 +175,7 @@ export const zh = {
   'show.empty': '（无内容）',
 
   'serialize.sessionChanged': '请回到原会话，确认引用 {ref} 后再发送。',
+  'serialize.unverified': '无法确认 {ref} 所属的工单库。请删除引用并重新选择工单。',
   'serialize.failed': '无法序列化 ticket 引用 {ref}: {message}',
   'serialize.parentLine': '父节点: {id} {title}',
   'serialize.parentRoot': '父节点: （根节点）',
@@ -396,6 +397,7 @@ export const en: Record<OmtKey, string> = {
   'show.empty': '(No content)',
 
   'serialize.sessionChanged': 'Return to the session and check {ref} before sending.',
+  'serialize.unverified': 'Could not verify the ticket library for {ref}. Remove the reference and select the ticket again.',
   'serialize.failed': 'Failed to serialize ticket reference {ref}: {message}',
   'serialize.parentLine': 'Parent: {id} {title}',
   'serialize.parentRoot': 'Parent: (root)',

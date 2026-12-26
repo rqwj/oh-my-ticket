@@ -19,6 +19,7 @@ import { TicketPanel } from '../src/client/components/TicketPanel.tsx'
 import { OmtController } from '../src/client/controller.ts'
 import type { RpcResultLike } from '../src/client/trigger/source.ts'
 import { DocOverlay, DocPanel, type DocPanelProps } from '../src/client/components/DocPanel.tsx'
+import { ActiveDock } from '../src/client/components/ActiveDock.tsx'
 import { zh, type OmtKey, type Translate } from '../src/client/locales.ts'
 import type {
   DocData,
@@ -256,7 +257,10 @@ describe('RunsView detail (TICKET-0068/0069/0070)', () => {
 
   it('renders items with states, lineage, attempts, error, and markers', () => {
     const { bindings } = makeBindings({ runDetail: detailReady })
-    const container = render(createElement(RunsView, { bindings, select: () => {}, sessionId: 's1', t }))
+    const select = vi.fn()
+    const container = render(createElement(RunsView, { bindings, select, sessionId: 's1', t }))
+    click(byText(container, 'TICKET-0003 丙')!)
+    expect(select).toHaveBeenCalledWith('TICKET-0003', 's1', undefined, 'run-home')
     // 谱系「父会话 ↳ subagent」
     expect(container.textContent).toContain('↳ 子任务会话（子代理）')
     // attempts (failed item: attempts 2 → 尝试 3 次)
@@ -714,12 +718,15 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     expect(inputActions.submit).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['denied', 'closed', 'same-id-other-home'])('drops an execution reply when %s', async reason => {
+  it.each(['denied', 'closed', 'same-id-other-home', 'same-path-new-owner'])('drops an execution reply when %s', async reason => {
     const { execute, inputActions, doc, answer } = withComposer()
     click(execute)
     if (reason === 'closed') act(() => doc.set({ status: 'idle' }))
     if (reason === 'same-id-other-home') {
       act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ home: '/other' }) }))
+    }
+    if (reason === 'same-path-new-owner') {
+      act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ homeId: 'replacement' }) }))
     }
     await act(async () => answer(reason !== 'denied'))
     expect(inputActions.setDraft).not.toHaveBeenCalled()
@@ -737,12 +744,12 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
 
   it('keeps the close button while loading and retries in the original global home', () => {
     const { container, doc, selected } = renderDoc()
-    const target = { id: 'TICKET-0001', sessionId: 's1', scope: 'global' }
+    const target = { id: 'TICKET-0001', sessionId: 's1', scope: 'global', homeId: 'original' }
     act(() => doc.set({ status: 'loading', ...target }))
     expect(container.querySelector('button[title="' + zh['doc.close'] + '"]')).not.toBeNull()
     act(() => doc.set({ status: 'error', ...target, message: 'network' }))
     click(byText(container, zh['doc.retry'])!)
-    expect(selected).toEqual([['TICKET-0001', 's1', 'global']])
+    expect(selected).toEqual([['TICKET-0001', 's1', 'global', 'original']])
     act(() => doc.set({ status: 'ready', sessionId: 's1', data: docData({ scope: 'global' }) }))
     const link = Array.from(container.querySelectorAll('button')).find(el => el.textContent?.includes('批次 RUN-2'))
     expect(link?.disabled).toBe(true)
@@ -841,20 +848,37 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     expect(container.textContent).toContain('正文')
   })
 
+  it('drops progress and body drafts on replacement of the library at the same path and revision', () => {
+    const data = docData({ home: '/same', homeId: 'original', scope: 'workspace', node: { ...treeNode('TICKET-0001', 'open'), revision: 1 } })
+    const { container, doc } = renderDoc(data)
+    const progress = () => container.querySelector<HTMLTextAreaElement>('textarea[rows="2"]')!
+    setValue(progress(), 'old note')
+    click(byText(container, zh['doc.editBody'])!)
+    setValue(container.querySelector<HTMLTextAreaElement>('textarea[rows="12"]')!, 'old draft')
+    act(() => doc.set({ status: 'ready', sessionId: 's1', data: { ...data, homeId: 'replacement' } }))
+    expect(progress().value).toBe('')
+    expect(container.querySelector('textarea[rows="12"]')).toBeNull()
+  })
+
   it.each([
     ['priority', 'none'], ['status', 'none'],
     ['priority', 'before'], ['status', 'before'], ['priority', 'after'],
+    ['dock', 'none'], ['dock', 'before'], ['dock', 'after'],
   ] as const)('keeps an unsaved body through %s refresh with external body change %s', async (field, externalChange) => {
-    let data = docData({ scope: 'workspace', node: { ...treeNode('TICKET-0001', 'in_progress'), revision: 1 } })
+    let data = docData({ scope: 'workspace', homeId: 'original', node: { ...treeNode('TICKET-0001', 'in_progress'), revision: 1 } })
     let deferGet = false
     let finishGet: (() => void) | undefined
+    const reads: unknown[] = []
+    const writes: unknown[] = []
     const controller = new OmtController({
       async call(_channel: string, endpoint: string, payload: any): Promise<RpcResultLike> {
         if (endpoint === 'get') {
+          reads.push(payload)
           if (deferGet) await new Promise<void>(resolve => { finishGet = resolve })
           return { ok: true, value: data }
         }
         if (endpoint === 'update') {
+          writes.push(payload)
           if (payload.expectedRevision !== undefined && payload.expectedRevision !== data.node.revision) {
             return { ok: false, error: { message: 'revision conflict' } }
           }
@@ -890,9 +914,18 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }
     if (externalChange === 'before') externalWrite()
     deferGet = true
-    const select = container.querySelectorAll('select')[field === 'status' ? 0 : 1]!
-    setValue(select, field === 'status' ? 'done' : '2')
+    if (field === 'dock') {
+      if (externalChange !== 'before') data = { ...data, node: { ...data.node, priority: 2, revision: 2 } }
+      const dock = render(createElement(ActiveDock, {
+        useActive: useStore(controller.active), select: controller.select, clearActive: controller.clearActive, sessionId: 's1', t,
+      }))
+      click(dock.querySelector('button')!)
+    } else {
+      const select = container.querySelectorAll('select')[field === 'status' ? 0 : 1]!
+      setValue(select, field === 'status' ? 'done' : '2')
+    }
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(reads.at(-1)).toMatchObject({ id: data.node.id, scope: 'workspace', expectedHomeId: 'original' })
     expect((container.querySelector('textarea[rows="12"]') as HTMLTextAreaElement | null)?.value).toBe('unsaved draft')
     // A metadata refresh stays ready, then adopts only an unchanged body's revision.
     if (finishGet !== undefined) await act(async () => { finishGet!() })
@@ -901,6 +934,7 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     finishGet = undefined
     click(byText(container, zh['doc.saveBody'])!)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(writes.at(-1)).toMatchObject({ body: 'unsaved draft', expectedHomeId: 'original', expectedRevision: externalChange === 'before' ? 1 : 2 })
     if (externalChange !== 'none') {
       expect(container.textContent).toContain('revision conflict')
       expect((container.querySelector('textarea[rows="12"]') as HTMLTextAreaElement).value).toBe('unsaved draft')
@@ -910,7 +944,8 @@ describe('DocPanel (TICKET-0067/0068/0070)', () => {
     }
     expect(finishGet).toBeTypeOf('function')
     await act(async () => { finishGet!() })
-    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'ready', data: { body: 'unsaved draft', node: { revision: 3, [field]: field === 'status' ? 'done' : 2 } } })
+    const metadata = field === 'status' ? { status: 'done' } : { priority: 2 }
+    expect(controller.doc.getSnapshot()).toMatchObject({ status: 'ready', data: { body: 'unsaved draft', node: { revision: 3, ...metadata } } })
     expect(container.querySelector('textarea[rows="12"]')).toBeNull()
     expect(container.textContent).toContain('unsaved draft')
   })
