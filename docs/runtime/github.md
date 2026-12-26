@@ -21,7 +21,9 @@
 4. 在 GitHub → 项目填写 `owner/repo`、默认父项和代码根目录的绝对路径。核对仓库、可见性、工单库及代码路径后再启用。OMT 不会猜测这些目录与 Git 远端的对应关系。
 5. 要派工时，在 Harnesses 中启用可信、已登录的 Pi，确保程序位于仓库外且能解析到绝对路径。此流程要求没有附加参数和自定义环境。适用本机执行策略，包括允许 CLI、允许 Pi、并发上限和时限。GitHub 入口只实现 macOS 的受限补丁流程，依赖 `/usr/bin/git`、`/usr/bin/sandbox-exec` 与 `/bin/sh`。宿主侧 Git 优先使用已安装的 Apple Command Line Tools，不向 Pi 或验收脚本转交开发者工具目录。
 
-**兼容性**　启用项目会把这个工单库升级到数据格式 v5。重建索引时应用已有的 GitHub 关联标记也可能启用 v5。未启用且没有标记的 v4 库只读查询后仍为 v4。v0.7.0 和 v0.7.1 均拒绝打开 v5，停用项目或解绑都不会降级。若必须复用已有库，先退出使用它的客户端，停止对应 daemon，备份完整工单库和运行目录。回退使用独立旧库或恢复升级前的一致备份，保留新库和证据供比对。不要手改 SQLite 版本号。详见[配置解析](config.md)与[迁移指南](migrations.md)。
+**兼容性**　启用项目会把这个工单库升级到数据格式 v5。重建索引时应用已有的 GitHub 关联标记也可能启用 v5。未启用且没有标记的 v4 库只读查询后仍为 v4。v0.7.0 和 v0.7.1 均拒绝打开 v5，停用项目或解绑都不会降级。
+
+**备份与回退**　关闭桌面或运行 `daemon-stop` 都不会停止独立运行的执行进程（shim）。备份或回退前，用 `omt exec list --all-homes` 和 GitHub 派工记录核对相关执行，等待完成或明确停止，确认相关 shim 均已退出，再关闭客户端并停止 daemon。复用已有库前，备份完整工单库和运行目录。回退使用独立旧库或恢复升级前的一致备份，保留新库和证据供比对。不要手改 SQLite 版本号。详见[配置解析](config.md)与[迁移指南](migrations.md)。
 
 **备份副本的身份。** 同一工单库的完整备份会保留原工作区 ID。若两个路径下的副本同时加载到一个 daemon，它无法根据这个 ID 唯一确定写入对象，会拒绝指向该 ID 的操作。先核对两个实际目录，保留备份，使用隔离的运行目录只打开目标副本。不要删除数据库或手改 ID。
 
@@ -45,7 +47,7 @@ mkdir "$tickets"  # 此步成功后再继续，若已存在请换用新副本
 "$omt_dev" --home "$tickets" github configure owner/repo --parent STORY-0001 --code-dir "$repo" --confirm RECEIPT
 ```
 
-桌面试用也应从设置了上述两个环境变量的终端启动同批开发构建，再打开该副本的工作区。不要把开发进程连接到稳定版的 socket。在该终端中完成试用后运行 `"$omt_dev" --home "$tickets" daemon-stop`，关闭终端即可结束这些临时环境设置。
+桌面试用也应从设置了上述两个环境变量的终端启动同批开发构建，再打开该副本的工作区。不要把开发进程连接到稳定版的 socket。试用结束后，先确认相关执行均已结束并退出客户端，再在该终端中运行 `"$omt_dev" --home "$tickets" daemon-stop`，关闭终端即可结束这些临时环境设置。
 
 ## 导入或关联
 
@@ -69,7 +71,7 @@ omt_issue accept --ticket TICKET-0001 --confirm RECEIPT
 - 自选父项时，给预览和创建都传 `--parent STORY-0002`，与 `--ticket` 二选一。不能直接挂到根或 Epic。PR、其他主机、非法编号和来源冲突均会拒绝。
 - 关联依据本地库、仓库 ID 和 Issue ID，同号的不同仓库互不混淆。重复创建会定位原票或提示重新核对。仓库更名可按身份复核。仓库转移、访问丢失、票文件缺失或标记冲突应先处理来源，避免手工复制标记。
 - 远端标题和正文仅供本次核对。终端可见明文，注意录屏、日志和重定向。数据库保存来源身份、仓库名、编号、开关状态、标签状态、可见性和内容摘要。Markdown 保存不透明标记。新票的公开标题采用仓库与编号，私有来源用通用标题。原票笔记不会因来源刷新被覆盖。
-- `receipt` 用于比较预览与确认时的实际状态。仓库、父项、目标版本或改写内容发生变化时需重新核对。不要把预览输出自动接到确认命令。
+- `receipt` 用于比较预览与确认时的实际状态。仓库、父项、目标版本或改写内容发生变化时需重新核对。不要把预览输出自动接到确认命令。若确认后未收到回复，写入可能已生效。先用 `omt_issue state` 核对项目和关联，必要时查看工单内容。若仍需操作，重新预览并核对新回执。
 
 ## 确认一次派工
 
@@ -94,7 +96,7 @@ omt_issue inbox owner/repo
 omt_issue plan 'owner/repo#42' --stdin < "$lab/task.json"
 ```
 
-核对 `preview` 内的来源、票或父项、Git 基线、任务、文件、验收脚本、模型与时限。预览有效期 10 分钟，daemon 重启后重新拟定。下列命令的 `PREVIEW_ID` 是 `preview.previewId`，确认后同一个值也是 `attempt.attemptId`。
+核对 `preview` 内的来源、票或父项、Git 基线、任务、文件、验收脚本、模型与时限。保存 `preview.previewId` 作为下列命令的 `PREVIEW_ID`。未确认的预览有效期 10 分钟，daemon 重启后需重新拟定。
 
 ```sh
 # 放弃时只执行这一行
@@ -102,11 +104,22 @@ omt_issue discard PREVIEW_ID
 
 # 决定运行时，在未撤销的预览上执行
 omt_issue run PREVIEW_ID --confirm
-omt_issue status PREVIEW_ID
+```
+
+收到 `run` 回执后，比较 `attempt.attemptId` 与提交的 `PREVIEW_ID`。
+
+- `created=true` 时编号相同，已登记新尝试。启动结果看 `attempt.state`。
+- `created=false` 且编号相同，返回的是该预览已登记的尝试，没有重复启动。
+- `created=false` 且编号不同，同一 Issue 的另一份预览先获确认，**本次提交的任务未启动**。先核对返回的 `attempt.nodeId`、`attempt.preview.source` 和 `attempt.preview.spec`，确认要操作的是那次派工再使用它的编号。
+
+查询或停止时，将 `ATTEMPT_ID` 换成核对过的 `attempt.attemptId`。未收到回执时，先按下节步骤用原预览编号查询。
+
+```sh
+omt_issue status ATTEMPT_ID
 
 # 需要停止时
-omt_issue stop PREVIEW_ID --confirm
-omt_issue status PREVIEW_ID
+omt_issue stop ATTEMPT_ID --confirm
+omt_issue status ATTEMPT_ID
 ```
 
 - 从本机用自己的话填写 `goal`，最多 4096 字节。模型可用 `model` 指定，时限为 60–3600 秒且不高于本机策略，默认策略上限 1800 秒。默认最多 4 个并发执行，受本机现有任务占用影响。
@@ -117,17 +130,21 @@ omt_issue status PREVIEW_ID
 
 ## 验收、重试与停止
 
-派工使用单成员 Run，关闭桌面窗口不代表撤销。再次打开派工记录或使用 `status` 查询同一编号。桌面列表显示最近 100 条尝试。原始工作树不会被应用补丁，工单不会因为脚本退出码为零而自动完成。
+派工使用单成员 Run，关闭桌面窗口不代表撤销。桌面派工记录和 `omt_issue state` 列出最近 100 条尝试，也会列出更早仍未结束的尝试，包括 `unknown`。更早已结束的派工可凭编号用 `status` 查询。原始工作树不会被应用补丁，工单不会因为脚本退出码为零而自动完成。
 
 | 观察结果 | 处理方式 |
 | --- | --- |
-| `queued` / `running` / `reported` | 分别对应排队、执行和已收到候选。需要等待独立验收。重发同一个确认只会返回原尝试或拒绝过期操作 |
+| `queued` / `running` / `reported` | 分别对应排队、执行和已收到候选。等待独立验收，用 `status` 复查进度 |
 | `verified` | 查看 `attempt.evidence`、`attempt.candidateHash` 和 `patchPath`。先人工审查。若文件缺失或摘要不一致，显示 `patchUnavailable`，不要应用 |
 | `failed` / `verificationFailed` | 区分执行失败与验收失败，查看原因及退出码。排查后在原票上重新拟定，再次确认才会新建尝试 |
 | `stopping` / `stopped` | 前者仅表示已撤销接纳，后者表示已确认停止。停止动作根据受管执行身份核对进程 |
 | `unknown` | 用同一编号复查。希望取消时可明确请求停止。只有确认执行从未领取、或已收到执行端的终止回执，才能释放这张票。已经领取且无法确认终止的尝试会继续阻止重派 |
 
-如果确认后连接断开，先用 `omt_issue status PREVIEW_ID` 查询。执行器有 10 秒注册宽限期，超过后若仍没有可核实的执行记录，查询可能显示 `unknown`。需要取消时使用派工记录中的停止确认，或 `omt_issue stop PREVIEW_ID --confirm`。随后重新查询，确认已变为 `stopped` 才重新拟定。通用的单个停止和批量停止会拒绝 GitHub 派工，并保留派工记录。批次中其他执行仍可停止。请保留工单库和运行目录，不要删除记录强制重试。
+**确认后未收到回执**　不要重发 `run`。先用 `omt_issue status PREVIEW_ID` 查询原预览编号。若返回 `attempt`，核对任务并保存 `attempt.attemptId`。若只返回 `preview` 或查不到该编号，用 `omt_issue state` 按 Issue 核对是否有其他预览获确认。仅有预览时不能用它停止派工。
+
+**NSH 断线**　点「重新连接」后在原工作区核对派工记录。重连不会重放操作。「启动结果未知」提醒只保留在当前应用进程内，隐藏提醒或退出应用前请保存编号。隐藏提醒不会停止派工。
+
+**停止与复查**　执行器有 10 秒注册宽限期，超过后若仍没有可核实的执行记录，查询可能显示 `unknown`。需要取消时，核对派工后在记录中确认停止，或用 `omt_issue stop ATTEMPT_ID --confirm`。随后重新查询，以最终回执为准。若验收先完成，按返回的验收结果处理。仍为 `stopping` 或 `unknown` 时不要重派。通用的单个停止和批量停止会拒绝 GitHub 派工，并保留派工记录。批次中其他执行仍可停止。请保留工单库和运行目录，不要删除记录强制重试。
 
 核对补丁时先切到原项目目录，比较实际 HEAD 与 `attempt.preview.base`，比较摘要与本次 `candidateHash`。将 `patch_path` 设为本次 `status` 返回的 `patchPath`。以下命令只检查补丁。
 
@@ -147,6 +164,8 @@ git -C "$repo" apply --check "$patch_path"
 ## 恢复工单和批次
 
 从 Markdown 重建索引时，OMT 会根据父项声明及目录结构核实层级。保留了子票却丢失 GitHub 父票，或父项与目录不一致时，请先从备份恢复缺失的文件并核对层级。无法确认父项的子票不能加入普通执行。普通批次因还原或切换源码而包含受保护的票时，可在 Runs 中取消批次，整理工单后再重新安排。GitHub 专用批次仍需从派工记录停止。
+
+若祖先和子项改标题后都需要重命名各自的目录，`reindex` 会拒绝同时移动。先恢复子项的原标题，离线重建索引，让子目录随父目录一起移动。再给子项改标题，单独做第二次离线重建。
 
 ## 停用与解除关联
 
