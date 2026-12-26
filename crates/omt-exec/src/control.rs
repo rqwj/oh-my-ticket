@@ -131,16 +131,57 @@ pub fn active_exec_counts(runtime_dir: &Path) -> ActiveExecCounts {
     try_active_exec_counts(runtime_dir).unwrap_or_default()
 }
 
+// A GitHub shim gives each worker and validator its own group. A lost
+// shim can leave that group alive even after startup marks the agent Failed.
+// Count it once, without granting any authority to signal it.
+fn github_orphan_active(agent: &AgentRecord, exec: &ExecRecord) -> bool {
+    if exec.mode != agents::ExecMode::Headless
+        || !(is_active(agent)
+            || agent.attachment == AgentAttachment::Orphan
+            || exec.kill_reason.as_deref() == Some("orphan")
+            || exec.failure_detail.as_deref() == Some(agents::SHIM_LOST_MARKER))
+        || !exec
+            .exec_id
+            .strip_prefix("exec-gh-")
+            .is_some_and(omt_domain::github::dispatch::valid_attempt_id)
+        || agent.id != layout::new_agent_id(&exec.exec_id)
+    {
+        return false;
+    }
+    let (Some(pid), Some(expected)) = (exec.pid, exec.process_start_id.as_deref()) else {
+        return false;
+    };
+    let Ok(group) = i32::try_from(pid) else {
+        return false;
+    };
+    if group <= 1 || expected.is_empty() {
+        return false;
+    }
+    if let Ok(actual) = crate::executor::process_start_identity(pid) {
+        // A reused leader PID is never an orphan from this execution.
+        return actual == expected;
+    }
+    // Only a gone leader can leave a surviving group behind. An unreadable
+    // identity on a still-present process is not evidence of ownership.
+    // SAFETY: signal zero only probes the recorded PID and group.
+    unsafe {
+        libc::kill(group, 0) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && libc::kill(-group, 0) == 0
+    }
+}
+
 fn try_active_exec_counts(runtime_dir: &Path) -> Result<ActiveExecCounts, String> {
     let mut counts = ActiveExecCounts::default();
     for home_id in layout::home_ids(runtime_dir) {
         let (agents, _) = agents::list_agents(runtime_dir, &home_id)
             .map_err(|err| format!("home {home_id}: {err}"))?;
-        for agent in agents.iter().filter(|a| is_active(a)) {
+        for agent in &agents {
             let Some(exec) = latest_exec(agent) else {
                 continue;
             };
-            if !(shim_alive(exec) || within_launch_grace(exec)) {
+            let active = is_active(agent) && (shim_alive(exec) || within_launch_grace(exec));
+            if !active && !github_orphan_active(agent, exec) {
                 continue;
             }
             if exec.mode == crate::agents::ExecMode::Interactive {
@@ -453,6 +494,50 @@ mod tests {
             e.started_at = "1000000000000".into();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn github_capacity_tracks_verified_orphan_through_group_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path();
+        let exec = "exec-gh-0123456789abcdef01234567";
+        let agent = reg(rt, exec);
+        backdate(rt, &agent, exec);
+        let mut leader = Command::new("/bin/sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        let mut sibling = Command::new("/bin/sleep")
+            .arg("10")
+            .process_group(pid as i32)
+            .spawn()
+            .unwrap();
+        let record = |identity| {
+            update_exec(rt, "h_t", &agent, exec, |e| {
+                e.pid = Some(pid);
+                e.process_start_id = identity;
+            })
+            .unwrap();
+        };
+        record(None);
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
+        record(Some("reused".into()));
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
+        record(Some(crate::executor::process_start_identity(pid).unwrap()));
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        assert_eq!(reconcile_on_startup(rt), 1);
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(try_active_exec_count(rt).unwrap(), 1);
+        sibling.kill().unwrap();
+        sibling.wait().unwrap();
+        assert_eq!(try_active_exec_count(rt).unwrap(), 0);
     }
 
     #[test]

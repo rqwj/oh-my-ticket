@@ -12,7 +12,10 @@ pub(super) fn fingerprint(node: &NodeRow, text: &str) -> Result<String> {
         || attrs.status.as_deref() != Some(&node.status.to_string())
         || attrs.archived.unwrap_or_default() != node.archived
     {
-        return Err(conflict("工单文件和索引不一致，请先核对"));
+        return Err(rejected(
+            "ticket-index-mismatch",
+            "工单文件和索引不一致，请先核对",
+        ));
     }
     Ok(sha256_hex(&encode(&(node, &file.body, attrs.parent))?))
 }
@@ -49,7 +52,7 @@ fn linked_target(ctx: &Ctx, binding: &links::Binding, require_idle: bool) -> Res
     let node = require_node(ctx.storage.conn(), &binding.node_id)?;
     let usage = ticket_usage(ctx.storage.conn(), &node)?;
     if require_idle && usage.active {
-        return Err(conflict("关联工单仍被其他 Run 占用"));
+        return Err(rejected("ticket-busy", "关联工单仍被其他 Run 占用"));
     }
     let parent_id = plan_parent(ctx, &node, usage.leaf, &mut BTreeSet::new())?;
     snapshot(ctx, node, parent_id, &text)
@@ -63,20 +66,23 @@ fn target(
     requested: Option<&str>,
 ) -> Result<Target> {
     if !source.open {
-        return Err(conflict("Issue 已关闭"));
+        return Err(rejected("issue-closed", "Issue 已关闭"));
     }
     let conn = ctx.storage.conn();
     if entry == Entry::Inbox {
-        let inbox: Inbox = read_meta(conn, &inbox_key(&source.repository_id))?
-            .ok_or_else(|| conflict("请先刷新收件箱"))?;
+        // An individual Issue read can create an empty inbox before the
+        // operator has ever requested a full refresh.
+        let inbox = read_meta::<Inbox>(conn, &inbox_key(&source.repository_id))?
+            .filter(|i| i.available)
+            .ok_or_else(|| rejected("inbox-required", "请先刷新收件箱"))?;
         if !source.ready
-            || !inbox.available
             || !inbox
                 .sources
                 .iter()
                 .any(|i| i.number == source.number && source.same_revision(i, true))
         {
-            return Err(conflict(
+            return Err(rejected(
+                "inbox-candidate-missing",
                 "收件箱缺少此版本的开放候选，请刷新并核对 omt:ready",
             ));
         }
@@ -124,7 +130,7 @@ pub(in crate::dispatch) fn plan(ctx: &mut Ctx, params: &Value) -> Result<Value> 
     let previous_attempt_id: Option<String> = read_meta(ctx.storage.conn(), &latest_key(&source))?;
     if let Some(id) = &previous_attempt_id {
         if !required_record(ctx, id)?.attempt.state.terminal() {
-            return Err(conflict("上次派工状态尚未核实"));
+            return Err(rejected("attempt-pending", "上次派工状态尚未核实"));
         }
     }
     let preview = Preview {
@@ -145,7 +151,10 @@ pub(in crate::dispatch) fn plan(ctx: &mut Ctx, params: &Value) -> Result<Value> 
     };
     let mut book = pending(ctx)?;
     if book.items.len() >= 128 {
-        return Err(conflict("待确认预览过多，请取消旧预览或等待其失效"));
+        return Err(rejected(
+            "preview-limit",
+            "待确认预览过多，请取消旧预览或等待其失效",
+        ));
     }
     book.items.push(preview.clone());
     store::set_meta(ctx.storage.conn(), PREVIEWS, &encode(&book)?)?;
@@ -158,7 +167,10 @@ fn check_preview(ctx: &Ctx, preview: &Preview, params: &Value) -> Result<Option<
         || params["base"] != preview.base
         || params["policyHash"] != preview.policy_hash
     {
-        return Err(conflict("Issue、基线或派工策略已变化，请重新预览"));
+        return Err(rejected(
+            "approval-changed",
+            "Issue、基线或派工策略已变化，请重新预览",
+        ));
     }
     let p = project_for(ctx, &current, &preview.project_revision, false)?;
     let request = (preview.entry == Entry::Ticket).then_some(preview.target_id.as_str());
@@ -173,7 +185,10 @@ fn check_preview(ctx: &Ctx, preview: &Preview, params: &Value) -> Result<Option<
         || preview.revision != revision
         || preview.target_hash != hash
     {
-        return Err(conflict("工单版本或目标已变化，请重新预览"));
+        return Err(rejected(
+            "target-changed",
+            "工单版本或目标已变化，请重新预览",
+        ));
     }
     Ok((node.node_type == NodeType::Ticket).then_some(node))
 }
@@ -196,7 +211,7 @@ pub(in crate::dispatch) fn confirm(ctx: &mut Ctx, params: &Value) -> Result<Valu
         .items
         .iter()
         .position(|p| p.preview_id == id)
-        .ok_or_else(|| conflict("预览已失效，请重新核对后确认"))?;
+        .ok_or_else(|| rejected("preview-expired", "预览已失效，请重新核对后确认"))?;
     let preview = book.items.remove(index);
     let conn = ctx.storage.conn();
     let latest = latest_key(&preview.source);

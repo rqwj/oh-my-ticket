@@ -114,6 +114,7 @@ impl LocalTools for LocalImpl {
             if caller != LocalCaller::Cli || actor_from_argv().is_some() {
                 return Err(Problem::new("FORBIDDEN", "GitHub 操作只允许本机用户发起"));
             }
+            omt_runtime::signal::install(Box::new(omt_exec::github::cancel_cli));
             return omt_exec::github::operator::call(ctx, args);
         }
         // 每次调用都重新校验（KTD6）：agent 记录与会话存活状态会变，启动时

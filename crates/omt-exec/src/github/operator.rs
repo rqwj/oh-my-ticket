@@ -2,6 +2,7 @@
 //! normalized IssueSource can enter the daemon, even when creating a ticket.
 mod dispatch;
 mod observe;
+mod poll;
 use super::remote::{self, IssuePreview, RemoteError};
 use super::sha256_hex;
 use crate::{daemon_link::DaemonLink, local, policy::LaunchOrigin};
@@ -128,11 +129,37 @@ fn reviewed(args: &Value, mut preview: Value, receipt: String) -> Result<Option<
     Ok(Some(preview))
 }
 
+// This is also the allowlist for reporting a GitHub rejection reason. Never
+// use the daemon's free-form message, even for a known reason.
+fn rejection_message(reason: &Value) -> Option<&'static str> {
+    Some(match reason.as_str()? {
+        "inbox-required" => "请先刷新 GitHub 收件箱，再从收件箱预览派工",
+        "inbox-candidate-missing" => "请刷新收件箱，确认 Issue 仍处于开放状态且带有 omt:ready 标签",
+        "issue-closed" => "Issue 已关闭，无法派工",
+        "ticket-busy" => "这张工单或其子票仍被 Run 占用，请先处理现有执行",
+        "ticket-ineligible" => "请选择未归档、未完成且没有子项的 Ticket",
+        "ticket-index-mismatch" => "工单文件和索引不一致，请先核对本地文件和索引",
+        "attempt-pending" => "请先核对上次派工的执行状态",
+        "preview-limit" => "待确认预览过多，请取消旧预览或等待其失效",
+        "preview-expired" => "预览已失效，请重新预览并确认",
+        "project-changed" => "项目映射已变化，请核对仓库和工作区后重新预览",
+        "approval-changed" => "Issue、代码基线或派工策略已变化，请重新预览并确认",
+        "target-changed" => "工单版本或目标已变化，请核对工单内容和父项后重新预览",
+        "rewrite-required" => "请同时改写本地标题和正文，正文中不要包含子项标记，然后重新确认",
+        _ => return None,
+    })
+}
+
 // Daemon messages and extensible details can include file paths, credentials
 // or request data. Only pass through bounded protocol identifiers, enum
 // values and counters that the operator UI and CLI can safely report.
 fn daemon_problem(method: &str, mut problem: Problem) -> Problem {
     let mut details = problem.details.take().unwrap_or_default();
+    let rejection = if problem.code == "CONFLICT" && details["rule"] == "github" {
+        rejection_message(&details["reason"])
+    } else {
+        None
+    };
     if let Some(fields) = details.as_object_mut() {
         fields.retain(|key, value| match key.as_str() {
             "transport" | "requiresRehandshake" | "retryable" => value.is_boolean(),
@@ -188,6 +215,7 @@ fn daemon_problem(method: &str, mut problem: Problem) -> Problem {
                         | "evidence"
                 )
             ),
+            "reason" if rejection.is_some() => true,
             "rule" | "reason" => matches!(
                 value.as_str(),
                 Some(
@@ -223,7 +251,7 @@ fn daemon_problem(method: &str, mut problem: Problem) -> Problem {
         "CONFLICT" if details["rule"] == "ambiguous-home-id" => {
             return omt_domain::error::ambiguous_home_id()
         }
-        "CONFLICT" => "工单或项目状态有冲突，请核对后重新预览",
+        "CONFLICT" => rejection.unwrap_or("工单或项目状态有冲突，请核对后重新预览"),
         "INVALID_INPUT" => "请核对 GitHub 操作参数",
         "FORBIDDEN" | "UNAUTHORIZED" => "当前会话无权执行此操作",
         "RATE_LIMITED" | "QUOTA_EXCEEDED" => "daemon 已达到资源限制，请稍后重试",
@@ -278,6 +306,12 @@ impl Session {
         })
     }
     pub(super) fn rpc(&mut self, method: &str, mut params: Value) -> Result<Value> {
+        // Do not turn an interrupted read into an unavailable inbox or
+        // discard a preview. A confirmed launch may still need its failure
+        // receipt if starting the detached shim failed.
+        if super::cli_canceled() && !(method == "github/attempt" && params["action"] == "failed") {
+            return Err(Problem::new("CANCELED", "操作已取消"));
+        }
         params["homeId"] = json!(self.home_id);
         self.link
             .call_problem(method, params)
@@ -584,6 +618,9 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
         return Err(Problem::new("FORBIDDEN", "GitHub 操作需要本机用户发起"));
     }
     let action = validate_request(&args)?;
+    if action == "status" && args.get("homeId").is_some() {
+        return poll::status(ctx, &args);
+    }
     let mut session = Session::open(ctx, &args)?;
     let mut query = json!({});
     if matches!(
@@ -606,7 +643,14 @@ pub fn call(ctx: &local::Ctx, args: Value) -> Result<Value> {
         "inbox" => session.inbox(&args, &state),
         "plan" => session.plan(ctx, &args, &state),
         "run" => session.run(ctx, &args, &state),
-        "stop" | "status" => session.status(ctx, &state, action == "stop"),
+        "stop" | "status" => dispatch::status(
+            &ctx.runtime_dir,
+            &session.home_id.clone(),
+            required(&args, "previewId")?,
+            &state,
+            action == "stop",
+            |p| session.rpc("github/attempt", p),
+        ),
         "configure" | "disable" => session.configure(&args, &state, action == "configure"),
         "unlink" | "localize" => session.offline(&args, &state),
         _ => session.link(&args, &state),
@@ -646,6 +690,19 @@ mod tests {
         assert!(!invalid.message.contains("升级"));
         assert!(!invalid.message.contains("secret"));
         assert_eq!(invalid.details, Some(json!({"field":"body"})));
+        let busy = error(
+            "CONFLICT",
+            json!({"rule":"github","reason":"ticket-busy","diagnostic":"secret"}),
+        );
+        assert!(busy.message.contains("占用"));
+        assert!(!busy.message.contains("secret"));
+        assert_eq!(
+            busy.details,
+            Some(json!({"rule":"github","reason":"ticket-busy"}))
+        );
+        let unknown = error("CONFLICT", json!({"rule":"github","reason":"secret"}));
+        assert_eq!(unknown.message, "工单或项目状态有冲突，请核对后重新预览");
+        assert_eq!(unknown.details, Some(json!({"rule":"github"})));
         let write = error("IO", json!({"transport":true,"phase":"write"}));
         assert_eq!(
             write.details,

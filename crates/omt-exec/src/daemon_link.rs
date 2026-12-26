@@ -95,9 +95,10 @@ fn spawn_daemon(bin: &Path, runtime_dir: &Path) -> Result<omt_client::Descriptor
 }
 
 impl DaemonLink {
-    fn enroll(runtime_dir: &Path, kind: &str, timeout: Duration) -> Result<Self, String> {
-        let descriptor =
-            omt_client::live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
+    fn timed_client(
+        descriptor: &omt_client::Descriptor,
+        timeout: Duration,
+    ) -> Result<omt_client::Client, String> {
         // F-EXEC-10：自行 connect 并先在 socket 上装读写超时，再经 omt_client
         // 公开的 from_stream + enroll 组装连接——`connect_and_enroll` 不带
         // 超时，直接用会被 wedged daemon（accept 但永不回复）挂死。超时装在
@@ -112,7 +113,19 @@ impl DaemonLink {
         stream
             .set_write_timeout(Some(timeout))
             .map_err(|err| format!("set write timeout: {err}"))?;
-        let mut client = omt_client::Client::from_stream(stream);
+        Ok(omt_client::Client::from_stream(stream))
+    }
+
+    pub(crate) fn desktop_client(
+        descriptor: &omt_client::Descriptor,
+    ) -> Result<omt_client::Client, String> {
+        Self::timed_client(descriptor, rpc_timeout())
+    }
+
+    fn enroll(runtime_dir: &Path, kind: &str, timeout: Duration) -> Result<Self, String> {
+        let descriptor =
+            omt_client::live_descriptor(runtime_dir).ok_or("daemon descriptor 不可用")?;
+        let mut client = Self::timed_client(&descriptor, timeout)?;
         let options = omt_client::EnrollOptions {
             kind: kind.into(),
             name: Some(format!("omt-exec-{kind}")),

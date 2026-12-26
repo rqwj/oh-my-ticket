@@ -133,6 +133,8 @@ fn real_run_with(local: Option<&dyn crate::local_tools::LocalTools>) -> i32 {
     // `mcp` 保留优雅取消路径（shutdown 活动 socket + CANCELED）。
     // （`omt exec-shim` is dispatched in cli_main.rs BEFORE this runs — the
     // shim keeps the default signal mask for its own handler, F1.)
+    // GitHub arms its own cooperative cancellation in LocalImpl, after any
+    // blocking --stdin input and before the first helper is spawned.
     let local_verb = split_globals(&args)
         .ok()
         .and_then(|split| split.rest.first().cloned())
@@ -169,7 +171,7 @@ fn real_run_with(local: Option<&dyn crate::local_tools::LocalTools>) -> i32 {
         Err(CliError::Canceled) => {
             eprintln!(
                 "{}",
-                serde_json::json!({"code": "CANCELED", "message": "call canceled by SIGINT"})
+                serde_json::json!({"code": "CANCELED", "message": "call canceled by signal"})
             );
             EXIT_CANCELED
         }
@@ -414,7 +416,13 @@ fn dispatch_args(
                     "github/operator",
                     args,
                 )
-                .map_err(CliError::Problem)?;
+                .map_err(|problem| {
+                    if crate::signal::SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                        CliError::Canceled
+                    } else {
+                        CliError::Problem(problem)
+                    }
+                })?;
             github::print_result(result, split.globals.json)
         }
         "harness" | "exec" => {

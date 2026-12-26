@@ -13,6 +13,10 @@ fn conflict(message: impl Into<String>) -> Problem {
     conflict_rule("github", message, json!({}))
 }
 
+fn rejected(reason: &'static str, message: &'static str) -> Problem {
+    conflict_rule("github", message, json!({"reason":reason}))
+}
+
 fn field<T: serde::de::DeserializeOwned>(params: &Value, name: &str) -> Result<T> {
     serde_json::from_value(params[name].clone())
         .map_err(|_| invalid_input(name, "invalid GitHub field"))
@@ -202,7 +206,7 @@ fn project_for(
         .remove(&source.repository_id)
         .ok_or_else(|| conflict("请先为此仓库选择工作区和默认 Story 或 Substory"))?;
     if project.revision != revision {
-        return Err(conflict("项目映射已变化，请重新预览"));
+        return Err(rejected("project-changed", "项目映射已变化，请重新预览"));
     }
     if !allow_disabled && (!project.enabled || !project.matches(source)) {
         return Err(conflict("项目已停用或可见性变化，请重新确认项目映射"));
@@ -371,7 +375,8 @@ fn plan_parent(
         || matches!(node.status, NodeStatus::Done | NodeStatus::Skipped)
         || !leaf
     {
-        return Err(conflict(
+        return Err(rejected(
+            "ticket-ineligible",
             "只能派发未归档、未完成且没有子项的 Ticket，请核对工单层级和目录",
         ));
     }
@@ -561,7 +566,10 @@ fn checkout(ctx: &Ctx, node_id: &str) -> Result<NodeRow> {
         return Err(conflict("请选择未归档的 Ticket"));
     }
     if ticket_usage(ctx.storage.conn(), &node)?.active {
-        return Err(conflict("这张票或其子票仍有活动 Run，请先处理现有执行"));
+        return Err(rejected(
+            "ticket-busy",
+            "这张票或其子票仍有活动 Run，请先处理现有执行",
+        ));
     }
     Ok(node)
 }
@@ -583,7 +591,10 @@ fn local_rewrite(ctx: &Ctx, node: &NodeRow, params: &Value) -> Result<(String, S
         || body.contains(omt_domain::markdown::CHILDREN_BEGIN)
         || body.contains(omt_domain::markdown::CHILDREN_END)
     {
-        return Err(conflict("请重写本地标题和任务正文并重新确认"));
+        return Err(rejected(
+            "rewrite-required",
+            "请重写本地标题和任务正文并重新确认",
+        ));
     }
     let block = ctx.storage.render_children_block_for(node)?;
     Ok((

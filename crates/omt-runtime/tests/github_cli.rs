@@ -167,6 +167,15 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn assert_rejection(out: Output, reason: &str, hint: &str) {
+    assert!(!out.status.success());
+    let problem: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(problem["code"], "CONFLICT");
+    assert_eq!(problem["details"], json!({"rule":"github","reason":reason}));
+    assert!(problem["message"].as_str().unwrap().contains(hint));
+    assert!(!problem.to_string().contains("private-"));
+}
+
 #[test]
 fn github_missing_ticket_returns_the_daemon_problem() {
     let rig = Rig::new();
@@ -479,6 +488,15 @@ fn attach_refresh_relink_and_local_rewrite_are_explicit() {
         child.wait_with_output().unwrap()
     };
     let body = "new local body";
+    let unchanged = success(rewrite(None, "note two amended"));
+    assert_rejection(
+        rewrite(
+            Some(unchanged["receipt"].as_str().unwrap()),
+            "note two amended",
+        ),
+        "rewrite-required",
+        "同时改写本地标题和正文",
+    );
     let receipt = || {
         success(rewrite(None, body))["receipt"]
             .as_str()
@@ -1249,7 +1267,9 @@ exec /bin/sleep 30
             Duration::from_secs(5),
         )
         .expect("shim did not exit");
+        assert_eq!(control::try_active_exec_count(rt).unwrap(), 2);
         assert_eq!(control::reconcile_on_startup(rt), 1);
+        assert_eq!(control::try_active_exec_count(rt).unwrap(), 2);
         assert!(work.join("candidate/scratch/ready").exists());
         assert!(sibling.join("candidate/scratch/ready").exists());
         executor::kill_orphan(rt, &lost.home_id, &lost.agent.id, &lost.exec.exec_id).unwrap();
@@ -1261,6 +1281,7 @@ exec /bin/sleep 30
             Duration::from_secs(5),
         )
         .expect("scratch was not reclaimed after orphan exit");
+        assert_eq!(control::try_active_exec_count(rt).unwrap(), 1);
         assert_eq!(fs::read(&patch).unwrap(), bytes);
         assert!(control::shim_alive(&live.exec));
         assert!(sibling.join("candidate/root/src/counter.js").is_file());
@@ -1311,7 +1332,7 @@ exec /bin/sleep 30
         let replay = rig.start(&id);
         assert_eq!(replay["created"], false);
         assert_eq!(replay["attempt"], unknown["attempt"]);
-        assert!(!rig.spec(true, "approved-local-goal").status.success());
+        assert_rejection(rig.spec(true, "approved-local-goal"), "ticket-busy", "占用");
         rig.fail(&["github", "stop", &id]);
         // Polling the same missing identity must not advance the ledger clock.
         assert_eq!(rig.ok(&["github", "status", &id]), unknown);
@@ -1354,6 +1375,43 @@ exec /bin/sleep 30
         assert_eq!(s["bindings"].as_array().unwrap().len(), 1);
         assert_eq!(s["attempts"].as_array().unwrap().len(), 5);
         rig.assert_untouched();
+    }
+
+    #[test]
+    fn dispatch_rejections_identify_missing_inbox_and_changed_approval_inputs() {
+        let rig = setup(false);
+        labeled(&rig, true);
+        assert_rejection(
+            rig.spec(false, "approved-local-goal"),
+            "inbox-required",
+            "刷新",
+        );
+        let run = |id: &str| {
+            rig.cmd()
+                .args(["github", "run", id, "--confirm"])
+                .output()
+                .unwrap()
+        };
+        let id = rig.plan(true);
+        rig.ok(&["update", "TICKET-0001", "--body", "updated locally"]);
+        assert_rejection(run(&id), "target-changed", "工单版本");
+        let id = rig.plan(true);
+        let repo = rig.ctx.home.parent().unwrap();
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "new base",
+            ],
+        );
+        assert_rejection(run(&id), "approval-changed", "代码基线");
+        assert_eq!(rig.starts(), 0);
     }
 
     #[test]

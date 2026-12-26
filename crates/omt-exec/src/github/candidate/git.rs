@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use omt_domain::github::dispatch::{validate_base, validator_path, TicketSpec};
 
 use super::{sandbox_available, system_git, Scratch};
+use crate::github::{cli_canceled, wait_output};
 
 const MAX_META: usize = 4 * 1024 * 1024;
 const MAX_TREE: usize = 64 * 1024 * 1024;
@@ -38,6 +39,9 @@ fn git(
     exit: i32,
     scratch: Option<&Scratch>,
 ) -> Result<Vec<u8>, String> {
+    if cli_canceled() {
+        return Err(GIT_ERROR.into());
+    }
     let mut command = system_git();
     if let Some(scratch) = scratch {
         scratch.protect(&mut command)?;
@@ -93,14 +97,16 @@ fn git(
                 let _ = tx.send(read.map(|_| bytes));
             })
             .map_err(|_| GIT_ERROR)?;
-        let bytes = rx
-            .recv_timeout(timeout)
-            .map_err(|_| GIT_ERROR)?
+        let bytes = wait_output(rx, start + timeout)
+            .ok_or(GIT_ERROR)?
             .map_err(|_| GIT_ERROR)?;
         if bytes.len() > limit {
             return Err(UNSUPPORTED);
         }
         loop {
+            if cli_canceled() {
+                return Err(GIT_ERROR);
+            }
             if let Some(status) = child.try_wait().map_err(|_| GIT_ERROR)? {
                 return Ok((status.code(), bytes));
             }
@@ -258,6 +264,9 @@ pub(super) fn snapshot(repo: &Path, spec: &TicketSpec, retain: Retain) -> Result
     let mut blobs = raw.as_slice();
     let mut files = BTreeMap::new();
     for (path, executable, oid, len) in entries {
+        if cli_canceled() {
+            return Err(GIT_ERROR.into());
+        }
         blobs = blobs
             .strip_prefix(format!("{oid} blob {len}\n").as_bytes())
             .ok_or(GIT_ERROR)?;

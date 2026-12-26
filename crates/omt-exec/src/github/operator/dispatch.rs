@@ -6,7 +6,7 @@ use crate::{
     github::{candidate, managed},
     layout,
 };
-use omt_domain::github::dispatch::{Attempt, Entry, Preview, TicketSpec};
+use omt_domain::github::dispatch::{Attempt, Entry, Phase, Preview, TicketSpec};
 use omt_harness::atomic_json::lock_exclusive;
 use std::path::Path;
 use std::time::Duration;
@@ -117,45 +117,113 @@ impl Session {
         }
         Ok(result)
     }
-    pub(super) fn status(&mut self, ctx: &local::Ctx, state: &Value, stop: bool) -> Result<Value> {
-        if state["preview"].is_object() && !stop {
-            return Ok(json!({"preview":state["preview"]}));
+}
+
+pub(super) fn status(
+    rt: &Path,
+    home: &str,
+    id: &str,
+    state: &Value,
+    stop: bool,
+    mut advance: impl FnMut(Value) -> Result<Value>,
+) -> Result<Value> {
+    if state["homeId"] != home {
+        return Err(conflict("工作区 ID 已变化"));
+    }
+    if state["preview"].is_object() && !stop {
+        let p = &state["preview"];
+        if p["homeId"] != home || p["previewId"] != id {
+            return Err(conflict("派工预览身份不匹配"));
         }
-        let a: Attempt = serde_json::from_value(state["attempt"].clone())
+        return Ok(json!({"preview":p}));
+    }
+    let decode = |reply: &Value| {
+        let a: Attempt = serde_json::from_value(reply["attempt"].clone())
             .map_err(|_| conflict("没有此派工，或预览已失效"))?;
-        if !managed::matches_attempt(&a, &self.home_id) {
+        if a.attempt_id != id || !managed::matches_attempt(&a, home) {
             return Err(conflict("派工身份不匹配"));
         }
-        let rt = &ctx.runtime_dir;
-        let mut result = json!({"attempt":a});
-        if !a.state.terminal() {
-            if stop {
-                result = self.rpc(
-                    "github/attempt",
-                    json!({"attemptId":a.attempt_id,"action":"stop"}),
-                )?;
-                // The ledger invalidates acceptance first. A missing or lost
-                // signal is never sufficient evidence of actual termination.
-                if managed::same_execution(rt, &a) {
-                    let _ = control::stop_exec_signaled(rt, &a.exec_id);
-                }
-            }
-            if remote::now_ms().saturating_sub(a.created_at_ms) > 10_000
-                && !managed::supervised(rt, &a)
-            {
-                result = self.rpc(
-                    "github/attempt",
-                    json!({"attemptId":a.attempt_id,"action":"unknown"}),
-                )?;
-            }
+        Ok(a)
+    };
+    let mut a = decode(state)?;
+    // Verification may win the race against stop or unknown. The returned
+    // ledger entry governs both process control and review artifacts.
+    if stop && !a.state.terminal() {
+        a = decode(&advance(json!({"attemptId":id,"action":"stop"}))?)?;
+        if matches!(a.state, Phase::Stopping | Phase::Stopped) && managed::same_execution(rt, &a) {
+            let _ = control::stop_exec_signaled(rt, &a.exec_id);
         }
-        if a.state == omt_domain::github::dispatch::Phase::Verified {
-            if let Some(path) = managed::verified_path(rt, &a) {
-                result["patchPath"] = json!(path);
-            } else {
-                result["patchUnavailable"] = json!(true);
-            }
+    }
+    if !a.state.terminal()
+        && a.state != Phase::Unknown
+        && remote::now_ms().saturating_sub(a.created_at_ms) > 10_000
+        && !managed::supervised(rt, &a)
+    {
+        a = decode(&advance(json!({"attemptId":id,"action":"unknown"}))?)?;
+    }
+    let mut result = json!({"attempt":a});
+    if a.state == Phase::Verified {
+        if let Some(path) = managed::verified_path(rt, &a) {
+            result["patchPath"] = json!(path);
+        } else {
+            result["patchUnavailable"] = json!(true);
         }
-        Ok(result)
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_verified_receipt_controls_patch_availability_even_after_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let home = "h_example";
+        let id = "a".repeat(24);
+        let exec = format!("exec-gh-{id}");
+        let initial = json!({"homeId":home,"attempt":{
+            "homeId":home, "attemptId":id, "execId":exec, "agentId":layout::new_agent_id(&exec),
+            "runId":"RUN-0001", "nodeId":"TICKET-0001", "approvedBy":"cli:1",
+            "state":"reported", "createdAtMs":1, "updatedAtMs":2,
+            "preview":{
+                "homeId":home,"previewId":id,"entry":"inbox","projectRevision":"revision",
+                "source":{"repositoryId":"1","repository":"acme/app","issueId":"2",
+                    "number":1,"open":true,"ready":true,"private":false,"contentHash":"1".repeat(64)},
+                "spec":{"goal":"test","paths":["app.js"],"check":"test.sh","maxDurationSec":60},
+                "base":"2".repeat(40),"policyHash":"3".repeat(64),"targetHash":"4".repeat(64),
+                "parentId":"STORY-0001","targetId":"TICKET-0001","revision":1,"expiresAtMs":3000
+            }
+        }});
+        let mut verified = initial.clone();
+        verified["attempt"]["state"] = json!("verified");
+        verified["attempt"]["candidateHash"] = json!(sha256_hex(b"candidate"));
+        let reconcile = |stop: bool, reply: &Value| {
+            status(root.path(), home, &id, &initial, stop, |params| {
+                assert_eq!(params["action"], if stop { "stop" } else { "unknown" });
+                Ok(reply.clone())
+            })
+        };
+        assert_eq!(
+            reconcile(false, &verified).unwrap()["patchUnavailable"],
+            true
+        );
+        let dir = layout::agent_dir(
+            &root.path().canonicalize().unwrap(),
+            home,
+            &layout::new_agent_id(&exec),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let patch = dir.join(layout::GITHUB_PATCH);
+        std::fs::write(&patch, "candidate").unwrap();
+        for stop in [true, false] {
+            let result = reconcile(stop, &verified).unwrap();
+            assert_eq!(result["attempt"], verified["attempt"]);
+            assert_eq!(result["patchPath"], json!(patch));
+            assert!(result.get("patchUnavailable").is_none());
+        }
+        verified["attempt"]["homeId"] = json!("h_other");
+        assert!(reconcile(false, &verified).is_err());
     }
 }

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::sha256_hex;
+use super::{cli_canceled, sha256_hex, wait_output};
 use omt_domain::github::{validate_repository, IssueSource, Repository};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,7 @@ impl fmt::Debug for IssuePreview {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteError {
     InvalidInput,
+    Canceled,
     Unavailable,
     Timeout,
     TooLarge,
@@ -89,6 +90,7 @@ impl RemoteError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput => "GITHUB_INVALID_INPUT",
+            Self::Canceled => "CANCELED",
             Self::Unavailable => "GITHUB_UNAVAILABLE",
             Self::Timeout => "GITHUB_TIMEOUT",
             Self::TooLarge => "GITHUB_TOO_LARGE",
@@ -333,6 +335,9 @@ fn fetch_missing(
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 let mut rows = Vec::new();
                 while let Some(old) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if cli_canceled() {
+                        return Err(RemoteError::Canceled);
+                    }
                     rows.push(fetch(old).inspect_err(|_| stop())?);
                 }
                 Ok(rows)
@@ -666,6 +671,9 @@ fn get(path: &str) -> Result<Response, RemoteError> {
 }
 
 fn get_until(path: &str, deadline: Instant) -> Result<Response, RemoteError> {
+    if cli_canceled() {
+        return Err(RemoteError::Canceled);
+    }
     if Instant::now() >= deadline {
         return Err(RemoteError::Timeout);
     }
@@ -687,6 +695,9 @@ fn get_until(path: &str, deadline: Instant) -> Result<Response, RemoteError> {
 }
 
 fn run(mut cmd: Command, deadline: Instant) -> Result<Response, RemoteError> {
+    if cli_canceled() {
+        return Err(RemoteError::Canceled);
+    }
     if Instant::now() >= deadline {
         return Err(RemoteError::Timeout);
     }
@@ -701,15 +712,23 @@ fn run(mut cmd: Command, deadline: Instant) -> Result<Response, RemoteError> {
                 let _ = tx.send(result.map(|_| buf));
             })
             .map_err(|_| RemoteError::Unavailable)?;
-        let output = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| RemoteError::Timeout)?
+        let output = wait_output(rx, deadline)
+            .ok_or_else(|| {
+                if cli_canceled() {
+                    RemoteError::Canceled
+                } else {
+                    RemoteError::Timeout
+                }
+            })?
             .map_err(|_| RemoteError::Unavailable)?;
         if output.len() > MAX_RESPONSE {
             return Err(RemoteError::TooLarge);
         }
         // EOF alone isn't completion. A hung child can close stdout early.
         loop {
+            if cli_canceled() {
+                return Err(RemoteError::Canceled);
+            }
             if let Some(status) = child.try_wait().map_err(|_| RemoteError::Unavailable)? {
                 return Ok((output, status.code()));
             }
