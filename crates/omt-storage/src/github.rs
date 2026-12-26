@@ -10,7 +10,7 @@
 use crate::files::sha256_hex;
 use crate::{store, DbChange, FileOp, PreparedMutation, Problem, Result, Storage};
 use omt_domain::error;
-use omt_domain::github::IssueSource;
+use omt_domain::github::{dispatch::digest, IssueSource};
 use omt_domain::markdown;
 use omt_domain::types::{NodeRow, NodeType};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -73,7 +73,8 @@ pub(crate) fn enable_in_tx(tx: &Connection) -> Result<()> {
         .map_err(store::sql_err("github bindings schema"))?;
     tx.execute_batch("CREATE INDEX github_children ON edges(child_id, parent_id)")
         .map_err(store::sql_err("github child guard index"))?;
-    tx.execute_batch("CREATE INDEX github_pending ON journal(op_id) WHERE phase IN ('prepared', 'files_applied')")
+    // Match recovery::pending_commands, including rows awaiting acknowledgement.
+    tx.execute_batch("CREATE INDEX github_pending ON journal(op_id) WHERE phase != 'acknowledged'")
         .map_err(store::sql_err("github recovery guard index"))?;
     tx.execute(
         "INSERT INTO migrations_ledger(version,name,checksum,applied_at)
@@ -119,12 +120,6 @@ fn keys(source: &IssueSource) -> Result<(String, String)> {
     ))
 }
 
-fn fingerprint(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
 impl Binding {
     fn marker(&self) -> String {
         let state = if self.detached { "detached" } else { "linked" };
@@ -132,9 +127,7 @@ impl Binding {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.node_id.trim().is_empty()
-            || !fingerprint(&self.issue_key)
-            || !fingerprint(&self.location_key)
+        if self.node_id.trim().is_empty() || !digest(&self.issue_key) || !digest(&self.location_key)
         {
             return Err(conflict("invalid GitHub marker"));
         }
@@ -534,12 +527,19 @@ pub(crate) fn prepare<'a>(
         {
             // A canceled journal can still commit on the next open. Never
             // supersede its reservation while its database changes are pending.
-            if storage.conn().query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal WHERE phase IN ('prepared','files_applied'))",
-                [],
-                |row| row.get::<_,bool>(0),
-            ).map_err(store::sql_err("github recovery check"))? {
-                return Err(conflict("pending journal recovery; reopen the home before linking"));
+            if storage
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal WHERE phase != 'acknowledged'
+                 AND phase IN ('prepared','files_applied'))",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(store::sql_err("github recovery check"))?
+            {
+                return Err(conflict(
+                    "pending journal recovery; reopen the home before linking",
+                ));
             }
             validate_change(
                 storage.conn(),

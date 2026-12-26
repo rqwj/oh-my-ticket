@@ -75,6 +75,21 @@ fn setup(script: &str) -> (TempDir, TicketSpec) {
 }
 
 #[test]
+fn baseline_checks_keep_only_approved_files_but_validation_gets_support_files() {
+    use super::git::{snapshot, Retain};
+    let (dir, spec) = setup("exit 0\n");
+    let probe = snapshot(dir.path(), &spec, Retain::Approved).unwrap();
+    let full = snapshot(dir.path(), &spec, Retain::ValidatorTree).unwrap();
+    assert_eq!(probe.base, full.base);
+    assert_eq!(probe.files.len(), spec.paths.len() + 1);
+    for path in spec.paths.iter().chain([&spec.check]) {
+        assert_eq!(probe.files[path].bytes, full.files[path].bytes);
+    }
+    assert!(full.files.contains_key("support.txt"));
+    assert!(!full.files.contains_key("credentials.json"));
+}
+
+#[test]
 fn exact_root_index_worktree_and_head_required_even_for_unselected_files() {
     let (dir, spec) = setup("exit 0\n");
     let repo = dir.path();

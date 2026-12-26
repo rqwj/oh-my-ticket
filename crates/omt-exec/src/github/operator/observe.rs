@@ -2,7 +2,7 @@
 //! A partial page, a disappearing binding or an offline response is never
 //! a new successful inbox snapshot, and remote text never enters the RPC.
 use super::*;
-pub(super) use remote::now_ms;
+use remote::now_ms;
 use std::collections::BTreeMap;
 
 fn backoff(state: &Value, project: &Project) -> Result<()> {

@@ -52,7 +52,7 @@ fn sandbox_available() -> Result<(), String> {
 }
 
 pub fn baseline(repo: &Path, spec: &TicketSpec) -> Result<String, String> {
-    Ok(git::snapshot(repo, spec)?.base)
+    Ok(git::snapshot(repo, spec, git::Retain::Approved)?.base)
 }
 
 struct PrivateDir(PathBuf);
@@ -125,7 +125,7 @@ impl Workspace {
         base: &str,
         scratch: Scratch,
     ) -> Result<Self, String> {
-        let source = git::snapshot(repo, spec)?;
+        let source = git::snapshot(repo, spec, git::Retain::ValidatorTree)?;
         if source.base != base {
             return Err("基线已变化，请重新确认".into());
         }

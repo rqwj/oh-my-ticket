@@ -3,12 +3,12 @@
 mod dispatch;
 mod observe;
 use super::remote::{self, IssuePreview, RemoteError};
+use super::sha256_hex;
 use crate::{daemon_link::DaemonLink, local, policy::LaunchOrigin};
 use omt_domain::error::{Problem, Result};
 use omt_domain::github::{parse_issue_ref, validate_repository, IssueSource, Project, Repository};
 use omt_domain::types::{hierarchy_allows, id_matches_pattern, NodeType};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 fn invalid(message: &str) -> Problem {
@@ -74,7 +74,7 @@ pub fn validate_request(args: &Value) -> Result<&str> {
             "nodeId" | "parentId" if !id_matches_pattern(s) => {
                 return Err(invalid("无效的工单 ID"))
             }
-            "previewId" if s.len() != 24 || !omt_domain::github::dispatch::hex(s) => {
+            "previewId" if !omt_domain::github::dispatch::valid_attempt_id(s) => {
                 return Err(invalid("无效的派工编号"))
             }
             "homeId" if !s.starts_with("h_") || s.contains('/') => {
@@ -114,7 +114,7 @@ pub fn validate_request(args: &Value) -> Result<&str> {
 // It is not a credential. Daemon-side revision and identity checks still apply.
 fn receipt(params: &Value, target: &Value) -> Result<String> {
     let frozen = serde_json::to_vec(&(params, target)).map_err(|_| conflict("无法计算预览版本"))?;
-    Ok(format!("{:x}", Sha256::digest(frozen)))
+    Ok(sha256_hex(&frozen))
 }
 
 fn reviewed(args: &Value, mut preview: Value, receipt: String) -> Result<Option<Value>> {

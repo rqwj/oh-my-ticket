@@ -130,12 +130,7 @@ impl IssueSource {
         positive_decimal(&self.repository_id)?;
         positive_decimal(&self.issue_id)?;
         validate_location(&self.repository, self.number)?;
-        if self.content_hash.len() != 64
-            || !self
-                .content_hash
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
+        if !dispatch::digest(&self.content_hash) {
             return Err("invalid GitHub issue content hash".into());
         }
         Ok(())

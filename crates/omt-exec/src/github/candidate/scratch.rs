@@ -19,10 +19,7 @@ pub(super) struct Scratch {
 
 fn agent_dir(rt: &Path, home: &str, agent: &str, exec: &str) -> Option<PathBuf> {
     let id = exec.strip_prefix("exec-gh-")?;
-    if id.len() != 24
-        || !omt_domain::github::dispatch::hex(id)
-        || agent != layout::new_agent_id(exec)
-    {
+    if !omt_domain::github::dispatch::valid_attempt_id(id) || agent != layout::new_agent_id(exec) {
         return None;
     }
     let dir = layout::agent_dir(&rt.canonicalize().ok()?, home, agent).ok()?;

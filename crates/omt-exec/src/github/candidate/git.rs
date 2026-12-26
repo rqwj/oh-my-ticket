@@ -193,7 +193,12 @@ fn metadata_path(path: &str) -> bool {
     path == ".omt" || path.starts_with(".omt/")
 }
 
-pub(super) fn snapshot(repo: &Path, spec: &TicketSpec) -> Result<Snapshot, String> {
+pub(super) enum Retain {
+    Approved,
+    ValidatorTree,
+}
+
+pub(super) fn snapshot(repo: &Path, spec: &TicketSpec, retain: Retain) -> Result<Snapshot, String> {
     spec.validate()?;
     sandbox_available()?;
     if !repo.is_absolute()
@@ -259,7 +264,13 @@ pub(super) fn snapshot(repo: &Path, spec: &TicketSpec) -> Result<Snapshot, Strin
         let (bytes, tail) = blobs.split_at_checked(len).ok_or(GIT_ERROR)?;
         blobs = tail.strip_prefix(b"\n").ok_or(GIT_ERROR)?;
         clean(&repo.join(path), bytes, executable)?;
-        if validator_path(path) {
+        // A baseline probe still validates every entry but needs no second
+        // copy of the full validator tree.
+        if validator_path(path)
+            && (matches!(retain, Retain::ValidatorTree)
+                || path == spec.check
+                || spec.paths.iter().any(|p| p == path))
+        {
             files.insert(
                 path.to_owned(),
                 File {

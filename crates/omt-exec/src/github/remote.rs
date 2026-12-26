@@ -9,10 +9,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::sha256_hex;
 use omt_domain::github::{validate_repository, IssueSource, Repository};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 100;
@@ -425,7 +425,7 @@ impl ApiIssue {
             },
             ready: self.labels.iter().any(|l| l.name == "omt:ready"),
             private: repo.private,
-            content_hash: format!("{:x}", Sha256::digest(content)),
+            content_hash: sha256_hex(&content),
         };
         source
             .validate()

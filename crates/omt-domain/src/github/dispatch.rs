@@ -8,7 +8,11 @@ pub fn digest(value: &str) -> bool {
     value.len() == 64 && hex(value)
 }
 
-pub fn hex(value: &str) -> bool {
+pub fn valid_attempt_id(value: &str) -> bool {
+    value.len() == 24 && hex(value)
+}
+
+fn hex(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()

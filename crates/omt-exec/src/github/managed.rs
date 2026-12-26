@@ -4,6 +4,7 @@
 mod supervisor;
 pub(crate) use supervisor::run;
 
+use super::sha256_hex;
 use crate::{
     agents::{self, AgentAttachment, AgentRecordStatus, ExecMode, ExecRole, NewExec},
     control, launch,
@@ -17,7 +18,6 @@ use omt_domain::{
     github::dispatch::{Attempt, Phase, TicketSpec},
 };
 use omt_harness::harness;
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
@@ -103,23 +103,18 @@ pub(super) fn rules(rt: &Path, repo: &Path, spec: &TicketSpec) -> Result<Rules, 
     ))
     .map_err(|_| unavailable())?;
     Ok(Rules {
-        hash: hash(&frozen),
+        hash: sha256_hex(&frozen),
         capacity: policy.max_concurrent as usize,
         program,
         path,
     })
 }
 
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 pub(super) fn matches_attempt(a: &Attempt, home: &str) -> bool {
     a.home_id == home
         && a.preview.home_id == home
         && a.attempt_id == a.preview.preview_id
-        && a.attempt_id.len() == 24
-        && omt_domain::github::dispatch::hex(&a.attempt_id)
+        && omt_domain::github::dispatch::valid_attempt_id(&a.attempt_id)
         && a.exec_id == format!("exec-gh-{}", a.attempt_id)
         && a.agent_id == layout::new_agent_id(&a.exec_id)
 }
@@ -208,7 +203,7 @@ pub(super) fn verified_path(rt: &Path, a: &Attempt) -> Option<PathBuf> {
     file.take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (hash(&bytes) == *expected).then_some(path)
+    (sha256_hex(&bytes) == *expected).then_some(path)
 }
 
 pub(super) fn start(

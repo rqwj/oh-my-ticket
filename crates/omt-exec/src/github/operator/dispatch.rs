@@ -77,7 +77,7 @@ impl Session {
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| conflict("无法创建派工凭据"))?;
         let proof = bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
-        let hash = format!("{:x}", Sha256::digest(proof.as_bytes()));
+        let hash = sha256_hex(proof.as_bytes());
         // Keep network reads outside the shared capacity lock. It protects
         // admission + registration, and is released before the worker runs.
         let rt = &ctx.runtime_dir;
@@ -140,7 +140,7 @@ impl Session {
                     let _ = control::stop_exec_signaled(rt, &a.exec_id);
                 }
             }
-            if observe::now_ms().saturating_sub(a.created_at_ms) > 10_000
+            if remote::now_ms().saturating_sub(a.created_at_ms) > 10_000
                 && !managed::supervised(rt, &a)
             {
                 result = self.rpc(

@@ -19,7 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 type Outcome<T> = Result<T, &'static str>;
 const LOST: &str = "receiptLost";
@@ -126,7 +126,10 @@ impl Guard<'_> {
             }
             unavailable => {
                 obs["mode"] = json!("unavailable");
-                if let Some(at) = unavailable.err().and_then(|err| err.retry_at_ms(now_ms())) {
+                if let Some(at) = unavailable
+                    .err()
+                    .and_then(|err| err.retry_at_ms(remote::now_ms()))
+                {
                     obs["retryAtMs"] = json!(at);
                 }
                 "sourceUnavailable"
@@ -212,7 +215,7 @@ impl Guard<'_> {
         let path = patch_path(self.rt, &a, true).ok_or("workspaceUnavailable")?;
         let patch = std::str::from_utf8(&bytes).map_err(|_| "proposalRejected")?;
         omt_harness::atomic_json::write_atomic(&path, patch).map_err(|_| "workspaceUnavailable")?;
-        let candidate_hash = hash(&bytes);
+        let candidate_hash = sha256_hex(&bytes);
         let reported = self.submit(&a, repo, "report", json!({"candidateHash":candidate_hash}))?;
         if reported.state != Phase::Reported || verified_path(self.rt, &reported).is_none() {
             return Err("proposalRejected");
@@ -332,15 +335,8 @@ fn wait(
     })
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
 fn remaining(a: &Attempt) -> Duration {
-    let now = now_ms();
+    let now = remote::now_ms();
     if now < a.created_at_ms {
         return Duration::ZERO;
     }

@@ -2,7 +2,7 @@ use super::*;
 
 // Compare the exact local task, including manual Markdown edits. The only
 // write-time change is the opaque marker added by the journal. It is checked
-// separately by links::verify, including after a checkout or recovery.
+// on the same bytes by links::verified_file, including after a checkout or recovery.
 pub(super) fn fingerprint(node: &NodeRow, text: &str) -> Result<String> {
     let file = omt_domain::markdown::parse_node_file(text)?;
     let attrs = file.attrs;
@@ -16,31 +16,32 @@ pub(super) fn fingerprint(node: &NodeRow, text: &str) -> Result<String> {
     }
     Ok(sha256_hex(&encode(&(node, &file.body, attrs.parent))?))
 }
-pub(super) fn snapshot(ctx: &Ctx, node: &NodeRow) -> Result<(i64, String)> {
-    let text = ctx
-        .storage
-        .files()
-        .read_optional(&node.path)?
-        .ok_or_else(|| conflict("工单文件缺失"))?;
-    Ok((
-        store::current_revision(ctx.storage.conn(), &node.id)?,
-        fingerprint(node, &text)?,
-    ))
+
+pub(super) struct Target {
+    node: NodeRow,
+    pub(super) parent_id: String,
+    pub(super) revision: i64,
+    pub(super) hash: String,
 }
 
-pub(super) fn ensure_leaf(
-    ctx: &Ctx,
-    source: &IssueSource,
-    node_id: &str,
-) -> Result<(NodeRow, String)> {
+fn snapshot(ctx: &Ctx, node: NodeRow, parent_id: String, text: &str) -> Result<Target> {
+    Ok(Target {
+        revision: store::current_revision(ctx.storage.conn(), &node.id)?,
+        hash: fingerprint(&node, text)?,
+        node,
+        parent_id,
+    })
+}
+
+pub(super) fn ensure_leaf(ctx: &Ctx, source: &IssueSource, node_id: &str) -> Result<Target> {
     let conn = ctx.storage.conn();
     let binding = links::find(conn, source)?
         .filter(|b| !b.detached && b.source.is_some() && b.node_id == node_id)
         .ok_or_else(|| conflict("请先确认 Issue 与此票的关联"))?;
-    links::verify(ctx.storage, &binding)?;
+    let text = links::verified_file(ctx.storage, &binding)?;
     let node = require_node(conn, node_id)?;
     let parent_id = plan_parent(ctx, &node, store::children_of(conn, node_id)?.is_empty())?;
-    Ok((node, parent_id))
+    snapshot(ctx, node, parent_id, &text)
 }
 
 fn target(
@@ -49,7 +50,7 @@ fn target(
     source: &IssueSource,
     entry: Entry,
     requested: Option<&str>,
-) -> Result<(NodeRow, String)> {
+) -> Result<Target> {
     if !source.open {
         return Err(conflict("Issue 已关闭"));
     }
@@ -83,7 +84,13 @@ fn target(
     if requested.is_some() || entry != Entry::Inbox {
         return Err(conflict("此来源尚未关联，请重新确认"));
     }
-    Ok((destination(ctx, &p.parent_id)?, p.parent_id.clone()))
+    let node = destination(ctx, &p.parent_id)?;
+    let text = ctx
+        .storage
+        .files()
+        .read_optional(&node.path)?
+        .ok_or_else(|| conflict("工单文件缺失"))?;
+    snapshot(ctx, node, p.parent_id.clone(), &text)
 }
 
 pub(in crate::dispatch) fn plan(ctx: &mut Ctx, params: &Value) -> Result<Value> {
@@ -97,8 +104,12 @@ pub(in crate::dispatch) fn plan(ctx: &mut Ctx, params: &Value) -> Result<Value> 
         return Err(invalid_input("base", "invalid baseline or policy"));
     }
     let entry: Entry = field(params, "entry")?;
-    let (node, parent_id) = target(ctx, &p, &source, entry, opt_str(params, "nodeId"))?;
-    let (revision, target_hash) = snapshot(ctx, &node)?;
+    let Target {
+        node,
+        parent_id,
+        revision,
+        hash: target_hash,
+    } = target(ctx, &p, &source, entry, opt_str(params, "nodeId"))?;
     let previous_attempt_id: Option<String> = read_meta(ctx.storage.conn(), &latest_key(&source))?;
     if let Some(id) = &previous_attempt_id {
         if !required_record(ctx, id)?.attempt.state.terminal() {
@@ -140,8 +151,12 @@ fn check_preview(ctx: &Ctx, preview: &Preview, params: &Value) -> Result<Option<
     }
     let p = project_for(ctx, &current, &preview.project_revision, false)?;
     let request = (preview.entry == Entry::Ticket).then_some(preview.target_id.as_str());
-    let (node, parent) = target(ctx, &p, &current, preview.entry, request)?;
-    let (revision, hash) = snapshot(ctx, &node)?;
+    let Target {
+        node,
+        parent_id: parent,
+        revision,
+        hash,
+    } = target(ctx, &p, &current, preview.entry, request)?;
     if preview.target_id != node.id
         || preview.parent_id != parent
         || preview.revision != revision

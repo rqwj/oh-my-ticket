@@ -4,7 +4,8 @@
 use super::*;
 use crate::problem::entropy::short_id;
 use omt_domain::github::dispatch::{
-    digest, hex, validate_base, Attempt, Entry, Evidence, Inbox, Phase, Preview, TicketSpec,
+    digest, valid_attempt_id, validate_base, Attempt, Entry, Evidence, Inbox, Phase, Preview,
+    TicketSpec,
 };
 use omt_domain::types::{RunConfigValue, RunRow};
 use omt_storage::files::sha256_hex;
@@ -110,7 +111,7 @@ fn run_key(id: &str) -> String {
     format!("github.run.{id}")
 }
 fn valid_id(id: &str) -> Result<()> {
-    if id.len() != 24 || !hex(id) {
+    if !valid_attempt_id(id) {
         Err(invalid_input("id", "invalid GitHub preview or attempt id"))
     } else {
         Ok(())

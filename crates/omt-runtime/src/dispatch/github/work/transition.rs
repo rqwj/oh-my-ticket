@@ -11,9 +11,11 @@ fn live(ctx: &Ctx, r: &Record) -> Result<()> {
         return Err(conflict("派工或确认已到期"));
     }
     project_for(ctx, &p.source, &p.project_revision, false)?;
-    let (node, parent) = queue::ensure_leaf(ctx, &p.source, &a.node_id)?;
-    let (revision, hash) = queue::snapshot(ctx, &node)?;
-    if parent != p.parent_id || revision != r.revision || hash != r.node_hash {
+    let current = queue::ensure_leaf(ctx, &p.source, &a.node_id)?;
+    if current.parent_id != p.parent_id
+        || current.revision != r.revision
+        || current.hash != r.node_hash
+    {
         return Err(conflict("工单、父项或任务版本已变化"));
     }
     let conn = ctx.storage.conn();
