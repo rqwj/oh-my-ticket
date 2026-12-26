@@ -607,6 +607,16 @@ pub(crate) fn prepare<'a>(
             ));
         }
         if let Some(binding) = target {
+            // Reindex can rewrite only the parent's child links while
+            // retaining the full original header, including BOM and CRLF.
+            if let Some(existing) = marker_from(content)? {
+                if !binding.matches(Some(&existing)) {
+                    return Err(conflict(
+                        "prepared GitHub marker does not match the binding",
+                    ));
+                }
+                continue;
+            }
             let FileOp::Write {
                 content, after_sha, ..
             } = &mut result.to_mut().files[index]

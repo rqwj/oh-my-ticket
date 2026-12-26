@@ -6,7 +6,7 @@
 //!   execute inserts their rows (frontmatter-driven, hand-edit tolerant).
 //! * **moves** — active nodes whose stored `path` no longer matches the
 //!   canonical `<parent-dir>/<ID>-<slug(title)>/<type>.md` layout; execute
-//!   renames the node directory and updates the row.
+//!   journals each directory rename, all relocated rows and parent links.
 //! * **conflicts** — ambiguous situations (duplicate ids on disk, two nodes
 //!   targeting one directory, an import colliding with an existing path);
 //!   ANY conflict fails execution CLOSED before a single write.
@@ -25,7 +25,7 @@ use crate::files::{sha256_hex, DiskFiles};
 use crate::github;
 use crate::outbox;
 use crate::store;
-use crate::{Problem, Result};
+use crate::{DbChange, FileOp, NodePatch, OpenConfig, PreparedMutation, Problem, Result, Storage};
 use omt_domain::error;
 use omt_domain::markdown;
 use omt_domain::types::{hierarchy_allows, NodeRow, NodeType};
@@ -48,7 +48,7 @@ pub struct ImportCandidate {
     pub parent_id: Option<String>,
 }
 
-/// One canonical-layout repair.
+/// One relocated row, including rows carried along by a directory rename.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MoveAction {
     #[serde(rename = "nodeId")]
@@ -134,6 +134,78 @@ fn canonical_move_target(node: &NodeRow) -> String {
         "tickets".to_string()
     };
     format!("{base}/{dir_name}/{}.md", node.node_type)
+}
+
+/// Only a change to the node's own directory needs a physical rename.
+/// Descendants already travel with the enclosing directory.
+fn renamed_dirs(plan: &ReindexPlan) -> BTreeMap<String, String> {
+    plan.moves
+        .iter()
+        .map(|m| (markdown::dirname(&m.from), markdown::dirname(&m.to)))
+        .filter(|(from, to)| from.rsplit('/').next() != to.rsplit('/').next())
+        .collect()
+}
+
+fn relocated(path: &str, dirs: &BTreeMap<String, String>) -> Option<String> {
+    let mut current = path;
+    while let Some((dir, _)) = current.rsplit_once('/') {
+        if let Some(to) = dirs.get(dir) {
+            return Some(format!("{to}{}", &path[dir.len()..]));
+        }
+        current = dir;
+    }
+    None
+}
+
+/// Journal recovery requires disjoint move endpoints. Reject overlapping
+/// renames and occupied targets before marker recovery or any other writes.
+fn plan_subtrees(
+    plan: &mut ReindexPlan,
+    files: &DiskFiles,
+    nodes: &[NodeRow],
+    claimed: &BTreeSet<String>,
+) -> Result<()> {
+    let dirs = renamed_dirs(plan);
+    for action in &plan.moves {
+        let from = markdown::dirname(&action.from);
+        let to = markdown::dirname(&action.to);
+        let reason = if from == "tickets"
+            || markdown::dirname(&from) != markdown::dirname(&to)
+            || action.from.rsplit('/').next() != action.to.rsplit('/').next()
+        {
+            Some("restore the expected node directory and Markdown filename before reindexing")
+        } else if relocated(&from, &dirs).is_some() {
+            Some("rename the ancestor and child separately; restore one title before reindexing")
+        } else {
+            match files.resolve(&to)?.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(Problem::new(error::IO, format!("cannot check {to}: {err}")))
+                }
+                Ok(_) => Some("move the existing destination aside before reindexing"),
+            }
+        };
+        if let Some(reason) = reason {
+            plan.conflicts.push(Conflict {
+                kind: "move-collision".into(),
+                detail: format!("cannot move {from} to {to}: {reason}"),
+            });
+        }
+    }
+    for node in nodes.iter().filter(|n| claimed.contains(&n.path)) {
+        let dir = markdown::dirname(&node.path);
+        if dirs.contains_key(&dir) {
+            continue;
+        }
+        if let Some(to) = relocated(&node.path, &dirs) {
+            plan.moves.push(MoveAction {
+                node_id: node.id.clone(),
+                from: node.path.clone(),
+                to,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Build the zero-write dry-run plan for one opened home.
@@ -224,6 +296,10 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
         }
     }
 
+    if !plan.moves.is_empty() {
+        plan_subtrees(&mut plan, files, &nodes, &claimed_paths)?;
+    }
+
     // Quarantining a bound Ticket must never sever a surviving Subticket's
     // only link to the reservation. Restore the Ticket or remove both files.
     for missing in &plan.quarantines {
@@ -266,7 +342,7 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
 
     // Stray Markdown files no active row claims.
     for rel_path in files.list_markdown_under_tickets() {
-        if claimed_paths.contains(&rel_path) || plan.moves.iter().any(|m| m.to == rel_path) {
+        if claimed_paths.contains(&rel_path) {
             continue;
         }
         // A quarantined candidate's path must NOT be re-imported as a stray.
@@ -294,15 +370,22 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
                 }) => {}
             _ => plan.conflicts.push(marker_conflict(&rel_path)),
         };
-        if let (Some(id), Some(attrs)) = (&id, &attrs) {
-            if let Ok(kind) = attrs
-                .node_type
+        let kind = attrs.as_ref().and_then(|a| {
+            a.node_type
                 .as_deref()
                 .unwrap_or("ticket")
                 .parse::<NodeType>()
-            {
-                register(&mut plan, &rel_path, id, kind);
-            }
+                .ok()
+        });
+        if let (Some(id), Some(kind)) = (&id, kind) {
+            register(&mut plan, &rel_path, id, kind);
+        } else if !plan.moves.is_empty() {
+            plan.conflicts.push(Conflict {
+                kind: "invalid-import".into(),
+                detail: format!(
+                    "repair the node id and type in {rel_path} before moving directories"
+                ),
+            });
         }
         plan.imports.push(ImportCandidate {
             path: rel_path,
@@ -311,7 +394,7 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
         });
     }
 
-    if plan.imports.is_empty() {
+    if plan.imports.is_empty() && plan.moves.is_empty() {
         return Ok(plan);
     }
     for node in nodes.iter().filter(|n| claimed_paths.contains(&n.path)) {
@@ -341,6 +424,104 @@ pub fn dry_run(conn: &Connection, files: &DiskFiles) -> Result<ReindexPlan> {
     Ok(plan)
 }
 
+/// Use the same recovery journal as node/move. The reindex caller already
+/// owns the home lock. Check its identity and never replay unrelated work
+/// between the dry-run and this batch.
+fn prepare_moves(
+    conn: &Connection,
+    files: &DiskFiles,
+    plan: &ReindexPlan,
+    dirs: &BTreeMap<String, String>,
+    clock: &dyn MillisClock,
+) -> Result<(Storage, PreparedMutation)> {
+    if !crate::recovery::pending_commands(conn)?.is_empty() {
+        return Err(drift_problem(
+            "reopen the home to recover pending writes before reindexing",
+        ));
+    }
+    let home_id =
+        store::get_home_id(conn)?.ok_or_else(|| drift_problem("missing home identity"))?;
+    let mut config = OpenConfig::new(files.root());
+    config.recover_on_open = false;
+    config.clock = std::sync::Arc::new(crate::FixedClock::at_ms(clock.now_ms()));
+    let storage = Storage::open_checked(config, Some(&home_id), || Ok(()))?;
+    let key = format!("reindex-{}", crate::files::entropy_token());
+    let mut mutation = PreparedMutation::new(&key, "reindex", sha256_hex(&key)).recovery_only();
+    for (from, to) in dirs {
+        // The journal must be able to snapshot every file before moving any
+        // directory. In particular, raw binary attachments cannot be replayed.
+        for path in files.list_files_under(from) {
+            files.read(&path)?;
+        }
+        mutation.push_file(FileOp::MoveDir {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    let mut parents = BTreeMap::new();
+    for action in &plan.moves {
+        mutation.push_change(DbChange::NodePatch {
+            patch: NodePatch {
+                id: action.node_id.clone(),
+                set_path: Some(action.to.clone()),
+                ..NodePatch::default()
+            },
+        });
+        let from = markdown::dirname(&action.from);
+        if !dirs.contains_key(&from) {
+            continue;
+        }
+        if let Some(parent) = store::parent_of(conn, &action.node_id)? {
+            if markdown::dirname(&parent.path) != markdown::dirname(&from) {
+                return Err(drift_problem(&format!(
+                    "restore the parent directory for {} before reindexing",
+                    action.node_id
+                )));
+            }
+            parents.insert(parent.id.clone(), parent);
+        }
+    }
+    // Relative links inside a relocated tree are unchanged. Rewrite each
+    // enclosing parent only once, even when several siblings were renamed.
+    for parent in parents.into_values() {
+        let Some(raw) = files.read_optional(&parent.path)? else {
+            continue; // planned quarantine
+        };
+        let parsed = markdown::parse_node_file(&raw)?;
+        if parsed.attrs.id.as_deref() != Some(&parent.id) {
+            return Err(drift_problem(
+                "restore the parent file identity before reindexing",
+            ));
+        }
+        let children = store::children_of(conn, &parent.id)?
+            .into_iter()
+            .map(|child| {
+                let dir = markdown::dirname(&child.path);
+                let target = dirs.get(&dir).unwrap_or(&dir);
+                markdown::ChildEntry {
+                    id: child.id,
+                    title: child.title,
+                    dir_name: target.rsplit('/').next().unwrap_or_default().to_owned(),
+                    node_type: child.node_type.to_string(),
+                    status: child.status.to_string(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let block = markdown::render_children_entries(&children);
+        let body = markdown::replace_children_block(&parsed.body, &block);
+        let header = &raw[..raw.len() - parsed.body.len()];
+        // Child links are body-only edits. Keep the exact frontmatter bytes.
+        let content = format!("{header}{body}");
+        mutation.push_file(FileOp::Write {
+            path: parent.path,
+            before_sha: Some(sha256_hex(&raw)),
+            after_sha: sha256_hex(&content),
+            content,
+        });
+    }
+    Ok((storage, mutation))
+}
+
 /// Execute exactly what the plan lists. Fails CLOSED (REINDEX_REQUIRED /
 /// CONFLICT, zero writes) when reality drifted from the dry-run or when the
 /// plan carries conflicts.
@@ -350,10 +531,10 @@ pub fn execute(
     plan: &ReindexPlan,
     clock: &dyn MillisClock,
 ) -> Result<ExecutedReindex> {
-    if !plan.conflicts.is_empty() {
+    if let Some(first) = plan.conflicts.first() {
         return Err(Problem::with_details(
             error::INVALID_INPUT,
-            "reindex plan carries conflicts; refusing closed",
+            format!("reindex plan carries conflicts: {}", first.detail),
             |d| {
                 d.insert(
                     "conflicts".into(),
@@ -390,6 +571,7 @@ pub fn execute(
             )));
         }
     }
+    let mut importing = BTreeSet::new();
     for import in &plan.imports {
         if files.read_optional(&import.path)?.is_none() {
             return Err(drift_problem(&format!(
@@ -397,10 +579,30 @@ pub fn execute(
                 import.path
             )));
         }
+        // Detect duplicate ids before a successful move can be followed by
+        // a failed import. An unbound missing row leaves the active set first.
+        let Some(id) = &import.id else { continue };
+        if !importing.insert(id)
+            || (store::get_node(conn, id)?.is_some()
+                && !plan.quarantines.iter().any(|q| q.id == *id))
+        {
+            return Err(Problem::with_details(
+                error::CONFLICT,
+                "import candidate duplicates an active node id",
+                |d| {
+                    d.insert("id".into(), id.clone().into());
+                    d.insert("path".into(), import.path.clone().into());
+                },
+            ));
+        }
     }
 
     let mut executed = ExecutedReindex::default();
     let home_id = store::get_home_id(conn)?;
+    let dirs = renamed_dirs(plan);
+    let moves = (!plan.moves.is_empty())
+        .then(|| prepare_moves(conn, files, plan, &dirs, clock))
+        .transpose()?;
 
     // Existing tickets may have acquired markers via a checkout. New files
     // are reserved below in the transaction that imports their node row.
@@ -420,26 +622,9 @@ pub fn execute(
         })?;
     }
 
-    // ── moves: rename directory, then update the row ──
-    for action in &plan.moves {
-        let from_dir = markdown::dirname(&action.from);
-        let to_dir = markdown::dirname(&action.to);
-        if from_dir != to_dir {
-            let abs_from = files.root().join(&from_dir);
-            let abs_to = files.root().join(&to_dir);
-            std::fs::create_dir_all(files.root().join(markdown::dirname(&to_dir)))
-                .map_err(|err| Problem::new(error::IO, format!("reindex mkdir: {err}")))?;
-            std::fs::rename(&abs_from, &abs_to)
-                .map_err(|err| Problem::new(error::IO, format!("reindex rename: {err}")))?;
-        }
-        executed.moved += 1;
-    }
-    for action in &plan.moves {
-        conn.execute(
-            "UPDATE nodes SET path = ?2 WHERE id = ?1",
-            rusqlite::params![action.node_id, action.to],
-        )
-        .map_err(store::sql_err("reindex path update"))?;
+    if let Some((mut storage, mutation)) = moves {
+        storage.execute(&mutation)?;
+        executed.moved = plan.moves.len();
     }
 
     // ── quarantines: snapshot + deactivate + durable event, atomically ──
@@ -503,8 +688,9 @@ pub fn execute(
     let mut imports: Vec<_> = plan.imports.iter().collect();
     imports.sort_by_key(|import| import.path.matches('/').count());
     for import in imports {
+        let path = relocated(&import.path, &dirs).unwrap_or_else(|| import.path.clone());
         let text = files
-            .read_optional(&import.path)?
+            .read_optional(&path)?
             .ok_or_else(|| drift_problem("import file vanished mid-execute"))?;
         let parsed = markdown::parse_node_file(&text).map_err(|_| {
             Problem::with_details(
@@ -524,16 +710,6 @@ pub fn execute(
                 },
             ));
         };
-        if store::get_node(conn, &id)?.is_some() {
-            return Err(Problem::with_details(
-                error::CONFLICT,
-                "import candidate duplicates an active node id",
-                |d| {
-                    d.insert("id".into(), id.clone().into());
-                    d.insert("path".into(), import.path.clone().into());
-                },
-            ));
-        }
         let now_iso = crate::clock::iso_from_ms(clock.now_ms());
         let node_type = parsed
             .attrs
@@ -566,7 +742,7 @@ pub fn execute(
                 .unwrap_or(omt_domain::types::NodeStatus::Open),
             archived: parsed.attrs.archived == Some(true),
             priority: parsed.attrs.priority.map(|p| p as i64).unwrap_or(0),
-            path: import.path.clone(),
+            path,
             created_at: parsed
                 .attrs
                 .created_at

@@ -13,10 +13,11 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use omt_domain::{github::IssueSource, markdown, types::NodeRow};
 use omt_storage::clock::MillisClock;
 use omt_storage::files::DiskFiles;
 use omt_storage::reindex::{dry_run, execute, ReindexPlan};
-use omt_storage::{FixedClock, Storage};
+use omt_storage::{github, store, FixedClock, Storage};
 
 fn disk_files(home: &std::path::Path) -> DiskFiles {
     DiskFiles::new(home)
@@ -240,6 +241,225 @@ fn move_mapping_renames_directory_and_updates_row() {
     assert!(plan2.is_empty(), "rerun stable: {plan2:?}");
 }
 
+fn rename(storage: &mut Storage, node: &NodeRow, title: &str) {
+    let parent = store::parent_of(storage.conn(), &node.id).unwrap();
+    let plan = storage
+        .plan_update(
+            &format!("rename-{}", node.id),
+            node,
+            Some(title.into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            parent.as_ref(),
+            vec![],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    storage.execute(&plan).unwrap();
+}
+
+#[test]
+fn reindex_preserves_bound_descendants_edges_and_parent_links_across_renames() {
+    let clock = fixed_clock();
+    let (_dir, home) = temp_home();
+    let mut s = open_storage(&home, &clock);
+    github::enable(s.conn()).unwrap();
+    let story = node_row(
+        "STORY-0001",
+        "story",
+        "story",
+        "open",
+        "tickets/STORY-0001-story/story.md",
+    );
+    execute_simple(&mut s, "story", &story, None, "story notes");
+    let ticket = node_row(
+        "TICKET-0001",
+        "ticket",
+        "local",
+        "open",
+        &markdown::path_for("ticket", "TICKET-0001", "local", Some(&story.path)),
+    );
+    let source = IssueSource {
+        repository_id: "123".into(),
+        issue_id: "456".into(),
+        repository: "acme/project".into(),
+        number: 1,
+        open: true,
+        ready: false,
+        private: true,
+        content_hash: "ab".repeat(32),
+    };
+    let mut create = s
+        .plan_create("ticket", &ticket, Some(&story), "local notes", false)
+        .unwrap();
+    github::attach(&s, &mut create, &ticket, &source, false).unwrap();
+    s.execute(&create).unwrap();
+    let child = node_row(
+        "SUBTICKET-0001",
+        "subticket",
+        "child",
+        "open",
+        &markdown::path_for("subticket", "SUBTICKET-0001", "child", Some(&ticket.path)),
+    );
+    execute_simple(&mut s, "child", &child, Some(&ticket), "child notes");
+    let binding = github::find(s.conn(), &source).unwrap().unwrap();
+    let mut conn = exec_conn(&home);
+
+    // A moved Story carries a linked Ticket. A renamed Ticket carries its
+    // child. Renaming just the child rewrites a GitHub-marked parent.
+    for (id, title, count) in [
+        (&story.id, "renamed", 3),
+        (&ticket.id, "本地化标题", 2),
+        (&child.id, "new child", 1),
+    ] {
+        let before = store::get_node(&conn, id).unwrap().unwrap();
+        rename(&mut s, &before, title);
+        // Rewriting a parent's child links must preserve its original header
+        // including a checkout's BOM, CRLF and the exact single GitHub marker.
+        let original_header = if id == &child.id {
+            let path = store::get_node(&conn, &ticket.id).unwrap().unwrap().path;
+            let original = s.files().read(&path).unwrap();
+            let checkout = format!("\u{feff}{}", original.replace('\n', "\r\n"));
+            s.files()
+                .atomic_write(&path, &checkout, "checkout")
+                .unwrap();
+            let (_, body) = markdown::split_frontmatter(&checkout).unwrap();
+            Some((path, checkout[..checkout.len() - body.len()].to_owned()))
+        } else {
+            None
+        };
+        let plan = dry_run(&conn, s.files()).unwrap();
+        assert_eq!(plan.moves.len(), count, "{plan:?}");
+        let result = execute(&mut conn, s.files(), &plan, clock.as_ref()).unwrap();
+        assert_eq!(result.moved, count);
+        if let Some((path, header)) = original_header {
+            assert!(s.files().read(&path).unwrap().starts_with(&header));
+        }
+        let second = dry_run(&conn, s.files()).unwrap();
+        assert!(second.is_empty(), "{second:?}");
+        execute(&mut conn, s.files(), &second, clock.as_ref()).unwrap();
+        assert_eq!(
+            github::find(&conn, &source).unwrap().as_ref(),
+            Some(&binding)
+        );
+        github::verify(&s, &binding).unwrap();
+        assert!(github::protected(&conn, &child.id).unwrap());
+        for (parent_id, child_id) in [(&story.id, &ticket.id), (&ticket.id, &child.id)] {
+            let parent = store::parent_of(&conn, child_id).unwrap().unwrap();
+            assert_eq!(&parent.id, parent_id);
+            let row = store::get_node(&conn, child_id).unwrap().unwrap();
+            let link = row
+                .path
+                .strip_prefix(&format!("{}/", markdown::dirname(&parent.path)))
+                .unwrap();
+            assert!(s
+                .files()
+                .read(&parent.path)
+                .unwrap()
+                .contains(&format!("]({link})")));
+            assert!(s.files().read(&row.path).unwrap().contains("notes"));
+        }
+    }
+}
+
+#[test]
+fn nested_import_follows_renamed_directory() {
+    let clock = fixed_clock();
+    let (_dir, home, mut s) = seed_home(&clock);
+    let ticket = store::get_node(s.conn(), "TICKET-0001").unwrap().unwrap();
+    rename(&mut s, &ticket, "renamed");
+    let stray = markdown::path_for("subticket", "SUBTICKET-0001", "work", Some(&ticket.path));
+    s.files().atomic_write(&stray,
+        "---\nid: SUBTICKET-0001\ntype: subticket\ntitle: work\nparent: TICKET-0001\n---\nwork notes", "checkout").unwrap();
+    let mut conn = exec_conn(&home);
+    let plan = dry_run(&conn, s.files()).unwrap();
+    assert_eq!(plan.imports[0].path, stray);
+    let result = execute(&mut conn, s.files(), &plan, clock.as_ref()).unwrap();
+    assert_eq!((result.moved, result.imported), (1, 1));
+    let children = store::children_of(&conn, &ticket.id).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_ne!(children[0].path, stray);
+    assert!(s
+        .files()
+        .read(&children[0].path)
+        .unwrap()
+        .ends_with("work notes"));
+    assert!(dry_run(&conn, s.files()).unwrap().is_empty());
+}
+
+#[test]
+fn overlapping_moves_refuse_before_upgrading_or_touching_files() {
+    let clock = fixed_clock();
+    let (_dir, home, mut s) = seed_home(&clock);
+    let mut conn = exec_conn(&home);
+    for id in ["EPIC-0001", "TICKET-0001"] {
+        let node = store::get_node(&conn, id).unwrap().unwrap();
+        rename(&mut s, &node, "renamed");
+    }
+    let marker = format!(
+        "---\ngithubIssue: v1:linked:{}:{}\n",
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    let raw = s
+        .files()
+        .read(&ticket_path())
+        .unwrap()
+        .replacen("---\n", &marker, 1);
+    s.files()
+        .atomic_write(&ticket_path(), &raw, "checkout")
+        .unwrap();
+    let plan = dry_run(&conn, s.files()).unwrap();
+    assert_eq!(plan.github_markers.len(), 1);
+    assert!(plan.conflicts.iter().any(|c| c.kind == "move-collision"));
+    let problem = expect_problem(
+        execute(&mut conn, s.files(), &plan, clock.as_ref()),
+        "INVALID_INPUT",
+    );
+    assert!(problem.message.contains("restore one title"));
+    assert!(!github::enabled(&conn).unwrap());
+    assert!(home.join(epic_path()).is_file());
+    assert_eq!(s.files().read(&ticket_path()).unwrap(), raw);
+}
+
+#[test]
+fn interrupted_subtree_move_recovers_all_rows_after_reopening() {
+    let clock = fixed_clock();
+    let (_dir, home, mut s) = seed_home(&clock);
+    let mut conn = exec_conn(&home);
+    let epic = store::get_node(&conn, "EPIC-0001").unwrap().unwrap();
+    rename(&mut s, &epic, "renamed");
+    let plan = dry_run(&conn, s.files()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER interrupt_move BEFORE UPDATE OF path ON nodes
+        WHEN OLD.id = 'TICKET-0001' BEGIN SELECT RAISE(ABORT, 'interrupt'); END;",
+    )
+    .unwrap();
+    assert!(execute(&mut conn, s.files(), &plan, clock.as_ref()).is_err());
+    assert_eq!(
+        store::get_node(&conn, &epic.id).unwrap().unwrap().path,
+        epic.path
+    );
+    assert!(!home.join(&epic.path).exists());
+    conn.execute_batch("DROP TRIGGER interrupt_move").unwrap();
+    drop(conn);
+    drop(s);
+    let reopened = open_storage(&home, &clock);
+    assert!(dry_run(reopened.conn(), reopened.files())
+        .unwrap()
+        .is_empty());
+    for action in plan.moves {
+        let row = store::get_node(reopened.conn(), &action.node_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.path, action.to);
+        assert!(home.join(row.path).is_file());
+    }
+}
+
 /// Stray Markdown files import; conflicts fail CLOSED without writing.
 #[test]
 fn imports_apply_and_conflicts_fail_closed() {
@@ -288,6 +508,7 @@ fn imports_apply_and_conflicts_fail_closed() {
 
     let plan2 = dry_run(storage.conn(), &files).expect("dry run 2");
     assert_eq!(plan2.imports.len(), 1);
+    assert_eq!(plan2.moves.len(), 1);
     let before_count: i64 = storage
         .conn()
         .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
@@ -302,6 +523,11 @@ fn imports_apply_and_conflicts_fail_closed() {
         .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
         .expect("count after");
     assert_eq!(before_count, after_count, "failed execute wrote NOTHING");
+    assert!(
+        stray_dir.join("ticket.md").is_file(),
+        "failed import moved the original directory"
+    );
+    assert!(!home.join(&plan2.moves[0].to).exists());
 }
 
 /// State changed between dry-run and execute → REINDEX_REQUIRED, no writes.
