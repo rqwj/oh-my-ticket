@@ -15,12 +15,8 @@ fn prepare(repo: &Path, spec: &TicketSpec, base: &str) -> Result<(TempDir, Works
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    assert!(Command::new("/usr/bin/git")
+    assert!(super::system_git()
         .current_dir(repo)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-c",
             "user.name=fixture",
@@ -35,6 +31,20 @@ fn git(repo: &Path, args: &[&str]) {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn only_the_system_git_process_selects_an_installed_apple_toolchain() {
+    let git = super::system_git();
+    assert_eq!(git.get_program(), "/usr/bin/git");
+    let vars: std::collections::BTreeMap<_, _> = git.get_envs().collect();
+    let read = |key: &str| vars.get(std::ffi::OsStr::new(key)).copied().flatten();
+    assert_eq!(read("PATH"), Some("/usr/bin:/bin".as_ref()));
+    assert_eq!(read("GIT_CONFIG_GLOBAL"), Some("/dev/null".as_ref()));
+    assert_eq!(read("GIT_TERMINAL_PROMPT"), Some("0".as_ref()));
+    let clt = "/Library/Developer/CommandLineTools";
+    let installed = cfg!(target_os = "macos") && Path::new(clt).join("usr/bin/git").is_file();
+    assert_eq!(read("DEVELOPER_DIR"), installed.then(|| clt.as_ref()));
 }
 
 fn save(repo: &Path) {
@@ -332,6 +342,7 @@ exit 0
     work.apply(OK).unwrap();
     let mut command = work.validator().unwrap();
     assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
+    assert!(!command.get_envs().any(|(key, _)| key == "DEVELOPER_DIR"));
     let result = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

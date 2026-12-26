@@ -813,11 +813,8 @@ printf '{"files":[{"path":"src/counter.js","content":"%s\\n"}]}' "$mode"
 "#;
 
     fn git(repo: &Path, args: &[&str]) -> String {
-        let out = Command::new("/usr/bin/git")
+        let out = omt_exec::github::candidate::system_git()
             .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(repo)
             .output()
             .unwrap();

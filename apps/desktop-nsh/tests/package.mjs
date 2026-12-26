@@ -30,7 +30,10 @@ function verifyBundle() {
   assert.match(readFileSync(join(resources, 'NSH-LICENSE-APACHE'), 'utf8'), /Apache License/)
   for (const exe of ['omt', 'omt-daemon', 'omt-nsh-bridge', 'nsh-host', plist('CFBundleExecutable')]) {
     run('codesign', ['--verify', '--strict', join(bin, exe)])
-    run('/usr/bin/lipo', [join(bin, exe), '-verify_arch', 'arm64'])
+    // Use the build's toolchain only for the host inspection, never the app.
+    run('/usr/bin/lipo', [join(bin, exe), '-verify_arch', 'arm64'], {
+      env: { ...env, DEVELOPER_DIR: process.env.DEVELOPER_DIR },
+    })
   }
   assert.equal(run(join(bin, 'omt'), ['--version']), 'omt ' + version)
   // CI must use the same signed sidecars as the standalone archive.

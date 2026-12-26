@@ -6,12 +6,12 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use omt_domain::github::dispatch::{validate_base, validator_path, TicketSpec};
 
-use super::{sandbox_available, Scratch, PATH};
+use super::{sandbox_available, system_git, Scratch};
 
 const MAX_META: usize = 4 * 1024 * 1024;
 const MAX_TREE: usize = 64 * 1024 * 1024;
@@ -38,18 +38,12 @@ fn git(
     exit: i32,
     scratch: Option<&Scratch>,
 ) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("/usr/bin/git");
+    let mut command = system_git();
     if let Some(scratch) = scratch {
         scratch.protect(&mut command)?;
     }
     let mut child = command
         .current_dir(root)
-        .env_clear()
-        .env("PATH", PATH)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CEILING_DIRECTORIES", root.parent().ok_or(GIT_ERROR)?)
         .args([
             "--no-optional-locks",

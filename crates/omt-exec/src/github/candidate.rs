@@ -24,6 +24,26 @@ const PRIVATE: &str = "无法准备隔离的临时工作区";
 const INVALID: &str = "候选内容不符合授权范围或格式要求";
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
+/// Host-side Git for preparing a candidate. Do not inherit a developer
+/// directory, search path, credentials or user configuration from the caller.
+pub fn system_git() -> Command {
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .env("PATH", PATH)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // The Apple Git shim may point to an Xcode installation that isn't ready.
+    // Prefer the standalone Apple tools when installed. Never forward this to Pi.
+    #[cfg(target_os = "macos")]
+    if Path::new("/Library/Developer/CommandLineTools/usr/bin/git").is_file() {
+        command.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
+    }
+    command
+}
+
 fn sandbox_available() -> Result<(), String> {
     if !cfg!(target_os = "macos") || !Path::new(SANDBOX).is_file() {
         return Err("仅支持具有系统验收沙箱的 macOS".into());
