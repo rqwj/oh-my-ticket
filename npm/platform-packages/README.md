@@ -17,32 +17,28 @@ They are NOT a primary product channel — brew tap and install.sh are (KD1).
 
 ## Fill contract (release.yml job `npm-platform-packages`)
 
-Templates in this directory are the source of truth; the workflow must agree
-with them. On a `v*` tag push the job:
+On a stable release tag, the workflow uses the `darwin-arm64` template.
 
-1. downloads job1's `release-binaries-<tag>` artifact and verifies
-   `SHA256SUMS` first (KTD8 — nothing unverified is ever packed);
-2. extracts each `omt-<triple>-v<version>.tar.gz`;
-3. per template dir: copies `<archive>/{omt-daemon,omt}` into
-   `<dir>/bin/` (creating `bin/`), so the layout after filling is exactly:
+1. Download `release-binaries-<tag>` and verify `SHA256SUMS`.
+2. Extract `omt-aarch64-apple-darwin-<tag>.tar.gz`.
+3. Copy both executables from the archive into the platform package.
 
    ```
-   npm/platform-packages/<dir>/
+   npm/platform-packages/darwin-arm64/
    ├── package.json   (template)
    ├── bin/
    │   ├── omt-daemon
    │   └── omt
    ```
 
-4. stamps THIS tag's product version into each package:
-   `(cd <dir> && npm version $version --allow-same-version --no-git-tag-version)`
-   — the committed version placeholder is `0.0.0-semantically-released`
-   (R22: platform packages track the workspace product version; the npm root
-   package keeps its own independent SemVer line);
-5. runs `npm pack --dry-run` per package (`files: ["bin"]` → tarball contains
-   `bin/omt-daemon`, `bin/omt`, plus auto-included package.json/README);
-6. publishes with `npm publish --access public` only when `NPM_TOKEN` is set;
-   otherwise an explicit notice records the clean skip.
+4. Set the package version from the tag with `npm version`.
+   The template version stays `0.0.0-semantically-released` in Git.
+5. Pack once with lifecycle scripts disabled. Compare both packed executables
+   byte for byte with the originals.
+6. Use npm trusted publishing from `rqwj/oh-my-ticket` and `release.yml`.
+   Configure both npm packages for direct publishing from this workflow.
+   The plugin job follows verification of the platform package. A rerun
+   accepts an existing package only when its version and integrity match.
 
 ## Template invariants
 

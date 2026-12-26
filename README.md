@@ -1,11 +1,11 @@
 # Oh-My-Ticket (OMT)
 
-![version](https://img.shields.io/badge/version-0.7.0-blue)
+![version](https://img.shields.io/badge/version-0.7.1-blue)
 ![tests](https://img.shields.io/badge/tests-root%20%2B%20desktop-brightgreen)
 ![platform](https://img.shields.io/badge/platform-DeepSeek%20Harness-purple)
 ![dsh](https://img.shields.io/badge/DeepSeek%20Harness%20tested-0.2.1--rc.2-blue)
 
-**Oh My Ticket 是本地优先的工单与 Agent 执行工具。** 用默认 Tauri 桌面、NSH 原生桌面、CLI、MCP 或 DSH 插件访问同一个工作区。[下载 v0.7.0](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0) · [选择安装包和升级](docs/runtime/distribution.md) · [本版变化与限制](docs/releases/v0.7.0.md)
+**Oh My Ticket 是本地优先的工单与 Agent 执行工具。** 用默认 Tauri 桌面、NSH 原生桌面、CLI、MCP 或 DSH 插件访问同一个工作区。[下载 v0.7.1](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.1) · [选择安装包和升级](docs/runtime/distribution.md) · [本版变化与限制](docs/releases/v0.7.1.md)
 
 OMT 采用 `Epic → Story → [SubStory] → Ticket → [SubTicket]` 五级任务体系。
 SQLite 存元数据与层级关系，Markdown 存正文。ticket 随项目走（`.omt/` 目录可直接进 git），
@@ -109,7 +109,7 @@ macOS Apple 芯片用户可在 [Releases](https://github.com/rqwj/oh-my-ticket/r
 
 ### DSH 插件
 
-**v0.7.0 的公开插件有 Web 兼容问题。** 见 [GitHub 发布说明](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0)。以下步骤使用含修复的源码构建。也可直接使用与该源码匹配的本地包。请先确认 `omt` 和 `omt-daemon` 是同版并且都在 PATH 中。
+**请使用 v0.7.1 的 DSH 插件。** 它修复了 [v0.7.0](https://github.com/rqwj/oh-my-ticket/releases/tag/v0.7.0) 的 Web 兼容问题。下载 [dsh-oh-my-ticket-0.7.1.tgz](https://github.com/rqwj/oh-my-ticket/releases/download/v0.7.1/dsh-oh-my-ticket-0.7.1.tgz)，或按下列步骤构建。请先确认 `omt` 和 `omt-daemon` 是同版并且都在 PATH 中。
 
 ```sh
 pnpm install --frozen-lockfile

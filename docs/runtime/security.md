@@ -32,8 +32,7 @@ declare/open 失败不留半成品 actor。
 - workflow：仅 tag 触发 release；permissions 最小化；无
   pull_request_target；第三方 action bootstrap 期以 tag 引用、稳定前
   必须钉 SHA（distribution.md 供应链节）。
-- npm 平台包：填充前必验 SHA256SUMS；`NPM_TOKEN` 未配置时干净跳过发布
-  但保留 pack 验证。
+- npm 发布前核验平台归档 SHA256SUMS 和插件资产摘要。只有两个发布作业有 `id-token: write`。各包分别信任本仓库的 `release.yml`，不读取长期发布密钥。注册表回执与归档不符时终止。
 
 ## 桌面渲染进程加固（U8 基线）
 

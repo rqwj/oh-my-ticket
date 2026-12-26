@@ -1,24 +1,24 @@
 # 安装、升级与发布
 
-[GitHub Releases](https://github.com/rqwj/oh-my-ticket/releases) 提供 macOS Apple 芯片版。Intel Mac、Linux、Windows 暂无对应制品。版本与文件名示例见 [v0.7.0 说明](../releases/v0.7.0.md)。领域与分发的早期决策见[多端运行时计划](../plans/2026-08-25-2209-feat-multi-surface-runtime-desktop-distribution-plan.md)。
+[GitHub Releases](https://github.com/rqwj/oh-my-ticket/releases) 提供 macOS Apple 芯片版。Intel Mac、Linux、Windows 暂无对应制品。版本与文件名示例见 [v0.7.1 说明](../releases/v0.7.1.md)。领域与分发的早期决策见[多端运行时计划](../plans/2026-08-25-2209-feat-multi-surface-runtime-desktop-distribution-plan.md)。
 
 ## 选择入口
 
 | 入口 | 安装与核对 |
 | --- | --- |
 | 默认 Tauri 桌面 | 从同一 Release 选择 `.dmg` 或 `.app.tar.gz`，用 GitHub 资产摘要核对文件。应用内含 `omt` 和 `omt-daemon`。 |
-| [NSH 桌面](../../apps/desktop-nsh/README.md) | macOS 14+。下载 `.app.zip` 与同名 `.sha256`，在下载目录执行 `shasum -a 256 -c Oh.My.Ticket.NSH_0.7.0_aarch64.app.zip.sha256` 再解压。保留独立的应用名。 |
-| CLI 与 daemon | 下载 `omt-aarch64-apple-darwin-v0.7.0.tar.gz` 与 `SHA256SUMS`，运行 `shasum -a 256 -c SHA256SUMS`，解包后两个程序位于同名顶层目录。也可用下方脚本。 |
+| [NSH 桌面](../../apps/desktop-nsh/README.md) | macOS 14+。下载 `.app.zip` 与同名 `.sha256`，在下载目录执行 `shasum -a 256 -c Oh.My.Ticket.NSH_0.7.1_aarch64.app.zip.sha256` 再解压。保留独立的应用名。 |
+| CLI 与 daemon | 下载 `omt-aarch64-apple-darwin-v0.7.1.tar.gz` 与 `SHA256SUMS`，运行 `shasum -a 256 -c SHA256SUMS`，解包后两个程序位于同名顶层目录。也可用下方脚本。 |
 | DSH | 使用含 Web 兼容修复的包，先在[独立配置](#独立-web-配置试用)中验证。[README](../../README.md#dsh-插件)提供构建命令。 |
 
-CLI 和两款桌面默认采用 ad-hoc 签名。Tauri 使用[显式临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，只有配置了 Apple 身份及凭据才走 Developer ID 签名与公证。v0.7.0 未公证。若系统拒绝打开，请先核对来源和摘要，遵循本机的安全策略。不要全局关闭系统防护。
+CLI 和两款桌面默认采用 ad-hoc 签名。Tauri 使用[显式临时签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，只有配置了 Apple 身份及凭据才走 Developer ID 签名与公证。若系统拒绝打开，请先核对来源和摘要，遵循本机的安全策略。不要全局关闭系统防护。
 
 ## 安装 CLI
 
 可从目标版本源代码中审阅并运行 [install.sh](../../scripts/install.sh)。默认选择最新的正式版本。指定版本和独立目录时可使用以下命令。
 
 ```sh
-sh scripts/install.sh --version v0.7.0 --bin-dir "$HOME/.local/bin"
+sh scripts/install.sh --version v0.7.1 --bin-dir "$HOME/.local/bin"
 "$HOME/.local/bin/omt" --version
 "$HOME/.local/bin/omt" doctor
 ```
@@ -31,7 +31,7 @@ sh scripts/install.sh --version v0.7.0 --bin-dir "$HOME/.local/bin"
 
 v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-rc.4 中接口可以工作，浏览器仍会等待缺失的配置服务。不要将公开的 0.7.0 插件用于这两个环境。CLI、daemon 和桌面不依赖 DSH Web。
 
-下列命令需要含修复的插件包，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。本机验收使用 0.7.0 的 CLI 与 daemon。若没有 npm 平台包，按上文下载并解压它们。先把首行改成插件包的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
+下列命令需要 v0.7.1 的插件包，以及 PATH 中的 `dsh`、`omt`、`omt-daemon`。CLI 和 daemon 也建议同时更新至 0.7.1。若没有 npm 平台包，按上文下载并解压它们。先把首行改成插件包的绝对路径。新的配置、默认数据和进程都只在本次临时目录中使用。
 
 ```sh
 (
@@ -71,5 +71,5 @@ v0.7.0 的原始插件在 DSH Web 0.2.1-rc.2 中注册接口失败。在 0.3.0-r
 3. PR 检查通过后合并。等 **main 的合并提交** 上 CI 成功，再在该 SHA 创建同版 `vX.Y.Z` 标签并推送。确认没有重名公开版本。不要把 tag 指向 PR 分支或未验证的后续提交。
 4. [Release 工作流](../../.github/workflows/release.yml) 校验 main CI、tag 和包版本，构建 CLI 与 daemon，运行 [assemble-release-archive.sh](../../scripts/assemble-release-archive.sh)。NSH 和 Tauri 使用这一份归档的 sidecar。先创建 GitHub 草稿，上传 CLI 归档、校验清单、NSH 两项、Tauri 两项以及经测试的 DSH 包。
 5. [草稿校验](../../scripts/verify-release-assets.mjs) 要求版本、草稿 ID、七个文件名、上传状态、非空大小及 DSH 包摘要符合预期。通过才公开。失败时检查具体 job 和草稿，保留现有公开版本。若源码需要变更，重新走 PR 和新版本流程。
-6. 公开后从同一份构建归档填充 [darwin-arm64 平台包](../../npm/platform-packages/README.md)。已配置 `NPM_TOKEN` 时先发布平台包，再复核并发布从 Release 下载的原始插件包。未配置时保留打包校验，跳过上传。npm 失败只重跑失败的作业，先核对已发布的版本和内容，避免重建公开资产。
+6. 从构建归档填充 [darwin-arm64 平台包](../../npm/platform-packages/README.md)。在两个包的 npm 设置中分别启用 [GitHub 可信发布](https://docs.npmjs.com/trusted-publishers/)，仓库填 `rqwj/oh-my-ticket`，工作流填 `release.yml`，允许直接发布，环境名留空。只有两个上传作业请求 OIDC 身份，无需长期令牌。先发布平台包，再发布从 Release 下载的插件原包。两者均核对注册表上的包名、版本和 SHA-512。失败时先核对可信发布配置与公开内容，仅重跑失败的作业。遇到同版不同内容时停止，保留已发布归档。
 7. 在临时目录下载公开资产，复核 SHA-256、签名、`omt --version`、两款桌面的 sidecar 和隔离工单读写。分别查询 npm 两个包的版本和完整性。GitHub 公开状态与 npm 状态分开记录。外部 tap 更新需要独立授权和真实制品摘要。
